@@ -53,6 +53,10 @@ version() {
   api GET /panel | jq -r .version
 }
 
+visit() {
+  curl -kfsS -m 5 --resolve site.localhost:443:127.0.0.1 https://site.localhost/ -o /dev/null
+}
+
 # publish <version> <binary>
 publish() {
   mkdir -p "releases/download/v$1"
@@ -67,7 +71,8 @@ publish() {
 mkdir releases
 python3 -m http.server --bind 127.0.0.1 --directory releases 8099 >/dev/null 2>&1 &
 SERVER=$!
-trap 'kill "$SERVER"' EXIT
+trap 'kill "$SERVER" $VISITOR' EXIT
+VISITOR=
 export PLAINSHIP_RELEASES=http://127.0.0.1:8099
 
 tar -xzf "$ARCHIVE"
@@ -75,7 +80,7 @@ mv plainship this-version
 THIS="$(./this-version version)"
 publish "$THIS" this-version
 
-step "Data from $BEFORE, which had no installer"
+step "Data from $BEFORE, without the installer"
 curl -fsSL "https://github.com/guimilreu/Plainship/releases/download/v$BEFORE/$NAME" | tar -xz
 mv plainship before
 ./before serve --data "$DATA" 2>log &
@@ -124,7 +129,14 @@ fi
 wait_for 'the version from before' version "$THIS"
 [ "$(docker ps -q --filter name=plainship-site-)" = "$SITE" ]
 
-step 'An upgrade that works, and the way back'
+step 'An upgrade that works, and the way back, with someone visiting an app'
+api POST /apps/site/domains -d '{"domain":"site.localhost"}'
+wait_for 'the domain' 'visit && echo yes' yes
+while true; do
+  if visit 2>>failures; then echo >>visits; fi
+  sleep 0.05
+done &
+VISITOR=$!
 LC_ALL=C sed "s/$(echo "$THIS" | sed 's/\./\\./g')/9.9.9/g" this-version >newer
 publish 9.9.9 newer
 plainship upgrade
@@ -138,6 +150,11 @@ if plainship revert; then
 fi
 [ "$(rows)" = 1000 ]
 [ "$(docker ps -q --filter name=plainship-site-)" = "$SITE" ]
+kill "$VISITOR"
+VISITOR=
+echo "$(wc -l <visits) visits, and these failed:"
+cat failures
+[ ! -s failures ]
 
 step 'A damaged download changes nothing'
 echo damaged >>"releases/download/v9.9.9/$NAME"
@@ -154,7 +171,15 @@ fi
 api POST /sign-in -d "{\"email\":\"ana@example.com\",\"password\":\"$PASSWORD\"}"
 [ "$(version)" = "$THIS" ]
 
-step 'Memory of the panel'
-ps -o rss= -C plainship | awk '{ printf "%.0f MB\n", $1 / 1024 }'
+step 'Memory of the panel, with 20 apps'
+for number in $(seq 1 17); do # There are three already.
+  api POST /apps -d "{\"name\":\"app-$number\",\"image\":\"nginx:1.29-alpine\",\"memory_mb\":64}"
+done
+wait_for 'the apps' 'curl -fsS -N -m 2 -b cookies "$PANEL/api/live" 2>/dev/null | grep -m1 "^data:" |
+  sed "s/^data: //" | jq "[.apps[] | select(.state == \"running\")] | length"' 20
+sleep 120
+MEMORY="$(ps -o rss= -C plainship | awk '{ total += $1 } END { printf "%d", total / 1024 }')"
+echo "$MEMORY MB"
+[ "$MEMORY" -lt 50 ]
 echo
 echo 'Everything works.'

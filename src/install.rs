@@ -87,7 +87,9 @@ pub async fn install() -> io::Result<()> {
     let installed = Path::new(UNIT).exists().then(installed_version).flatten();
     let previous = Previous::new();
     // Installing the same version again repairs it, and the one before stays.
-    let is_upgrade = installed.as_ref().is_some_and(|version| version != VERSION);
+    // Both programs are asked in the same way, because tests change the version
+    // of a finished one, where a comparison with a constant would not notice.
+    let is_upgrade = installed.is_some() && installed != version_of(&env::current_exe()?);
     if installed.is_some() {
         run("systemctl", &["stop", "plainship"])?;
     }
