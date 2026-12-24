@@ -1,6 +1,6 @@
 # Plainship
 
-[![CI](https://github.com/guimilreu/plainship/actions/workflows/ci.yml/badge.svg)](https://github.com/guimilreu/plainship/actions/workflows/ci.yml)
+[![CI](https://github.com/guimilreu/Plainship/actions/workflows/ci.yml/badge.svg)](https://github.com/guimilreu/Plainship/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
 Plainship is a self-hosted panel for deploying apps and databases to your own server. Connect a repository or choose a Docker image, and Plainship builds it, runs it, gives it a domain with HTTPS, and shows you how it is doing.
@@ -111,7 +111,7 @@ A deployment panel controls Docker, and access to Docker is equivalent to root o
 - The panel listens only on the local machine unless you choose to expose it.
 - Every endpoint requires authentication unless it is explicitly listed as public.
 
-There is no release to protect yet, so please report problems as [issues](https://github.com/guimilreu/plainship/issues). A security policy and a security review are part of the road to 1.0.0.
+There is no release to protect yet, so please report problems as [issues](https://github.com/guimilreu/Plainship/issues). A security policy and a security review are part of the road to 1.0.0.
 
 ## Roadmap
 
@@ -134,8 +134,8 @@ There are no dates. The [plan](docs/PLAN.md#road-to-100) says exactly what "done
 You need macOS or Linux, Git, and [rustup](https://rustup.rs), which installs the pinned Rust version on first use.
 
 ```sh
-git clone https://github.com/guimilreu/plainship.git
-cd plainship
+git clone https://github.com/guimilreu/Plainship.git
+cd Plainship
 cargo run -- serve
 ```
 
@@ -180,7 +180,7 @@ cargo test --locked
 
 The project is young, so opinions are as useful as code.
 
-- **Ideas and questions:** open an [issue](https://github.com/guimilreu/plainship/issues). Describing the problem you have with your current setup helps more than a feature name.
+- **Ideas and questions:** open an [issue](https://github.com/guimilreu/Plainship/issues). Describing the problem you have with your current setup helps more than a feature name.
 - **Code:** open an issue before anything larger than a small fix, so nobody works on something that is about to change.
 - **Scope:** new ideas go to "After 1.0.0" unless something else leaves 1.0.0.
 - **Dependencies:** each one needs a reason, and is added in the commit that first uses it.
