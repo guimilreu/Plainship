@@ -10,6 +10,7 @@ mod telemetry;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use axum::{
@@ -20,7 +21,7 @@ use axum::{
     response::Response,
     routing::{delete, get, post, put},
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, time::sleep};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -114,11 +115,12 @@ pub fn router(panel: Arc<Panel>) -> Router {
     let public = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/api/session", get(account::session))
-        .route("/api/setup", post(account::set_up))
-        .route("/api/sign-in", post(account::sign_in))
+        .route("/api/setup", post(account::set_up).layer(small()))
+        .route("/api/sign-in", post(account::sign_in).layer(small()))
         .route(
             "/api/github/webhook",
-            post(github::webhook).layer(DefaultBodyLimit::max(github::MAX_WEBHOOK)),
+            // It decides by itself how much to read, and of what.
+            post(github::webhook).layer(DefaultBodyLimit::disable()),
         )
         .fallback(assets::serve);
     private
@@ -126,6 +128,29 @@ pub fn router(panel: Arc<Panel>) -> Router {
         .layer(middleware::from_fn(refuse_other_sites))
         .layer(middleware::from_fn(security_headers))
         .with_state(panel)
+}
+
+/// For what anyone can send.
+fn small() -> DefaultBodyLimit {
+    DefaultBodyLimit::max(16 * 1024)
+}
+
+/// Resolves when an open stream has to end: the panel stops, or whoever opened
+/// it is no longer signed in.
+async fn over(panel: Arc<Panel>, session: Option<String>) {
+    let signed_out = async {
+        let session = session.unwrap_or_default();
+        loop {
+            sleep(Duration::from_secs(30)).await;
+            if !matches!(panel.auth.session(&session).await, Ok(Some(_))) {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        () = panel.closing.cancelled() => {}
+        () = signed_out => {}
+    }
 }
 
 /// Marks requests that came through the proxy, over HTTPS.
@@ -147,7 +172,12 @@ async fn describe_visitor(mut request: Request, next: Next) -> Response {
     let extensions = request.extensions_mut();
     extensions.insert(ConnectInfo(SocketAddr::new(visitor, 0)));
     extensions.insert(BehindProxy);
-    next.run(request).await
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::STRICT_TRANSPORT_SECURITY,
+        HeaderValue::from_static("max-age=31536000"),
+    );
+    response
 }
 
 async fn require_session(
@@ -155,7 +185,7 @@ async fn require_session(
     request: Request,
     next: Next,
 ) -> Result<Response> {
-    let signed_in = match account::token(request.headers()) {
+    let signed_in = match account::token(request.headers(), request.extensions()) {
         Some(token) => panel.auth.session(token).await?.is_some(),
         None => false,
     };

@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    net::IpAddr,
+    net::{IpAddr, Ipv6Addr},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -13,7 +13,10 @@ use argon2::{
 };
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
-use tokio::sync::Semaphore;
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    time::timeout,
+};
 
 use crate::{
     db::now,
@@ -72,7 +75,6 @@ impl Auth {
         })?;
         // Comparing hashes takes the same time wherever the values differ.
         if hash(token) != hash(&expected) {
-            self.attempts.failed(ip);
             return Err(Error::Forbidden(
                 "This setup link is not valid. Use the one in the latest Plainship output.",
             ));
@@ -91,6 +93,7 @@ impl Auth {
         .await?
         .ok_or_else(|| Error::Conflict("Plainship is already set up. Sign in instead.".into()))?;
         *self.setup_token.lock().unwrap() = None;
+        self.attempts.succeeded(ip);
         self.open_session(inserted).await
     }
 
@@ -111,7 +114,6 @@ impl Auth {
         let password_matches =
             password.len() <= MAX_PASSWORD && self.verify_password(password, password_hash).await?;
         if !password_matches || !known_email.eq_ignore_ascii_case(email.trim()) {
-            self.attempts.failed(ip);
             return Err(Error::Unauthorized("Wrong email or password."));
         }
         self.attempts.succeeded(ip);
@@ -150,7 +152,6 @@ impl Auth {
         .fetch_one(&self.db)
         .await?;
         if current.len() > MAX_PASSWORD || !self.verify_password(current, password_hash).await? {
-            self.attempts.failed(ip);
             return Err(Error::Invalid("The current password is not right.".into()));
         }
         self.attempts.succeeded(ip);
@@ -212,8 +213,14 @@ impl Auth {
         Ok(token)
     }
 
+    /// Many addresses can guess at once, and nobody should wait behind them.
+    async fn hashing_turn(&self) -> Result<SemaphorePermit<'_>> {
+        let turn = timeout(Duration::from_secs(5), self.hashing.acquire()).await;
+        turn.map_err(|_| Error::TooManyAttempts)?.map_err(internal)
+    }
+
     async fn hash_password(&self, password: &str) -> Result<String> {
-        let _permit = self.hashing.acquire().await.map_err(internal)?;
+        let _turn = self.hashing_turn().await?;
         let password = password.to_owned();
         tokio::task::spawn_blocking(move || {
             Argon2::default()
@@ -226,7 +233,7 @@ impl Auth {
     }
 
     async fn verify_password(&self, password: &str, hash: String) -> Result<bool> {
-        let _permit = self.hashing.acquire().await.map_err(internal)?;
+        let _turn = self.hashing_turn().await?;
         let password = password.to_owned();
         tokio::task::spawn_blocking(move || {
             let hash = PasswordHash::new(&hash).map_err(internal)?;
@@ -282,6 +289,12 @@ pub fn same(a: &str, b: &str) -> bool {
     hash(a) == hash(b)
 }
 
+/// The SHA-256 of `content`, as programs usually write it.
+pub fn digest(content: &[u8]) -> String {
+    let digest = Sha256::digest(content);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn hash(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
@@ -298,26 +311,33 @@ impl Attempts {
     const ALLOWED: u32 = 5;
     const WINDOW: Duration = Duration::from_secs(60);
 
+    /// Counts the attempt before it is known how it ends. Otherwise many could
+    /// start at once and none would be refused.
     fn check(&self, ip: IpAddr) -> Result<()> {
-        match self.0.lock().unwrap().get(&ip) {
-            Some((count, last)) if *count >= Self::ALLOWED && last.elapsed() < Self::WINDOW => {
-                Err(Error::TooManyAttempts)
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn failed(&self, ip: IpAddr) {
         let mut attempts = self.0.lock().unwrap();
         // Forgetting old entries keeps the map from growing with every address
         // that ever failed.
         attempts.retain(|_, (_, last)| last.elapsed() < Self::WINDOW);
-        let entry = attempts.entry(ip).or_insert((0, Instant::now()));
-        *entry = (entry.0 + 1, Instant::now());
+        let (count, last) = attempts.entry(network(ip)).or_insert((0, Instant::now()));
+        if *count >= Self::ALLOWED {
+            return Err(Error::TooManyAttempts);
+        }
+        *count += 1;
+        *last = Instant::now();
+        Ok(())
     }
 
     fn succeeded(&self, ip: IpAddr) {
-        self.0.lock().unwrap().remove(&ip);
+        self.0.lock().unwrap().remove(&network(ip));
+    }
+}
+
+/// With IPv6, everyone has more addresses than could ever be counted, all in
+/// the same network.
+fn network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() & !u128::from(u64::MAX)).into(),
+        ip => ip,
     }
 }
 
@@ -337,6 +357,24 @@ mod tests {
         let setup = auth.setup_token().unwrap();
         let session = auth.set_up(IP, &setup, EMAIL, PASSWORD).await.unwrap();
         (auth, session)
+    }
+
+    #[tokio::test]
+    async fn guessing_at_once_is_guessing_too() {
+        let auth = Auth::new(test_pool().await).await.unwrap();
+        let setup = auth.setup_token().unwrap();
+        auth.set_up(IP, &setup, EMAIL, PASSWORD).await.unwrap();
+        let guesses = (0..20).map(|_| auth.sign_in(IP, EMAIL, "not the password"));
+        let refused = futures_util::future::join_all(guesses).await;
+        let checked = refused
+            .iter()
+            .filter(|result| matches!(result, Err(Error::Unauthorized(_))));
+        assert_eq!(checked.count(), Attempts::ALLOWED as usize);
+
+        let near = ["2001:db8::1", "2001:db8::2:1"].map(|ip| network(ip.parse().unwrap()));
+        assert_eq!(near[0], near[1]);
+        assert_ne!(near[0], network("2001:db8:0:1::1".parse().unwrap()));
+        assert_eq!(network("::ffff:127.0.0.1".parse().unwrap()), IP);
     }
 
     #[tokio::test]

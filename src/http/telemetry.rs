@@ -11,7 +11,7 @@ use axum::{
 use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 
-use super::{Panel, apps::to_event};
+use super::{Panel, account::Session, apps::to_event, over};
 use crate::{
     alerts::Settings,
     db::now,
@@ -149,6 +149,7 @@ pub async fn live_logs(
     State(panel): State<Arc<Panel>>,
     Path(name): Path<String>,
     Query(After { after }): Query<After>,
+    Session(session): Session,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     let app = panel.apps.get(&name).await?;
@@ -173,7 +174,7 @@ pub async fn live_logs(
             }
         },
     );
-    let events = events.take_until(panel.closing.clone().cancelled_owned());
+    let events = events.take_until(Box::pin(over(panel, session)));
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
 

@@ -15,9 +15,8 @@ use std::{
 
 use flate2::read::GzDecoder;
 use reqwest::Client;
-use sha2::{Digest, Sha256};
 
-use crate::db;
+use crate::{auth, db};
 
 pub const DATA: &str = "/var/lib/plainship";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -355,8 +354,7 @@ async fn download(client: &Client, url: &str) -> io::Result<Vec<u8>> {
 
 /// Whether `sums`, as `sha256sum` writes them, has this file with this content.
 fn is_listed(sums: &str, name: &str, content: &[u8]) -> bool {
-    let digest = Sha256::digest(content);
-    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let digest = auth::digest(content);
     sums.lines().any(|line| {
         line.split_once(char::is_whitespace)
             .is_some_and(|(sum, file)| sum == digest && file.trim_start_matches([' ', '*']) == name)

@@ -10,7 +10,7 @@ use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 
-use super::Panel;
+use super::{Panel, account::Session, over};
 use crate::{
     apps::{Deploy, Settings, Source, Variable, data::Kind},
     docker::LogLine,
@@ -73,6 +73,7 @@ pub struct Domain {
 /// Sends the whole overview now and again every time it changes.
 pub async fn live(
     State(panel): State<Arc<Panel>>,
+    Session(session): Session,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let mut overview = panel.overview.clone();
     overview.mark_changed();
@@ -81,8 +82,8 @@ pub async fn live(
         let event = to_event(&*overview.borrow_and_update());
         Some((Ok(event), overview))
     });
-    Sse::new(events.take_until(panel.closing.clone().cancelled_owned()))
-        .keep_alive(KeepAlive::default())
+    let over = Box::pin(over(panel, session));
+    Sse::new(events.take_until(over)).keep_alive(KeepAlive::default())
 }
 
 pub async fn create(
@@ -265,12 +266,13 @@ pub async fn remove(
 pub async fn deploy_log(
     State(panel): State<Arc<Panel>>,
     Path((name, id)): Path<(String, i64)>,
+    Session(session): Session,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     let app = panel.apps.get(&name).await?;
     if panel.apps.deploy_status(&app, id).await?.is_none() {
         return Err(Error::NotFound("There is no such deploy.".into()));
     }
-    let closing = panel.closing.clone().cancelled_owned();
+    let closing = Box::pin(over(panel.clone(), session));
     let events = stream::unfold(Some(0), move |offset| {
         let (panel, app) = (panel.clone(), app.clone());
         async move {

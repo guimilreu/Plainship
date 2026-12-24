@@ -1,9 +1,9 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 
 use axum::{
     Extension, Json,
-    extract::{ConnectInfo, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::{ConnectInfo, FromRequestParts, State},
+    http::{Extensions, HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
@@ -15,7 +15,10 @@ use crate::{
     error::{Error, Result},
 };
 
-const COOKIE: &str = "plainship_session";
+/// A browser only takes the first one over HTTPS and from the panel itself, so
+/// an app on a domain next to it cannot put its own there.
+const COOKIE: &str = "__Host-plainship_session";
+const LOCAL_COOKIE: &str = "plainship_session";
 
 #[derive(Deserialize)]
 pub struct Setup {
@@ -31,12 +34,15 @@ pub struct Credentials {
 }
 
 /// Tells the interface which screen to show first.
-pub async fn session(State(panel): State<Arc<Panel>>, headers: HeaderMap) -> Result<Json<Value>> {
+pub async fn session(
+    State(panel): State<Arc<Panel>>,
+    Session(session): Session,
+) -> Result<Json<Value>> {
     if panel.auth.setup_token().is_some() {
         return Ok(Json(json!({ "status": "needs_setup" })));
     }
-    let email = match token(&headers) {
-        Some(token) => panel.auth.session(token).await?,
+    let email = match session {
+        Some(token) => panel.auth.session(&token).await?,
         None => None,
     };
     Ok(Json(match email {
@@ -74,10 +80,10 @@ pub async fn sign_in(
 pub async fn sign_out(
     State(panel): State<Arc<Panel>>,
     proxied: Option<Extension<BehindProxy>>,
-    headers: HeaderMap,
+    Session(session): Session,
 ) -> Result<Response> {
-    if let Some(token) = token(&headers) {
-        panel.auth.sign_out(token).await?;
+    if let Some(token) = session {
+        panel.auth.sign_out(&token).await?;
     }
     with_cookie("", 0, proxied.is_some())
 }
@@ -91,13 +97,13 @@ pub struct NewPassword {
 pub async fn change_password(
     State(panel): State<Arc<Panel>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
+    Session(session): Session,
     Json(password): Json<NewPassword>,
 ) -> Result<StatusCode> {
-    let session = token(&headers).unwrap_or_default();
+    let session = session.unwrap_or_default();
     panel
         .auth
-        .change_password(peer.ip(), session, &password.current, &password.new)
+        .change_password(peer.ip(), &session, &password.current, &password.new)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -129,21 +135,38 @@ pub async fn set_domain(
 }
 
 fn with_cookie(session: &str, max_age: i64, https: bool) -> Result<Response> {
-    let secure = if https { "; Secure" } else { "" };
+    let (name, secure) = if https {
+        (COOKIE, "; Secure")
+    } else {
+        (LOCAL_COOKIE, "")
+    };
     let cookie =
-        format!("{COOKIE}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}");
+        format!("{name}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}");
     let cookie = HeaderValue::from_str(&cookie).map_err(|err| Error::Internal(err.to_string()))?;
     Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
 }
 
 /// The session token sent by the browser.
-pub fn token(headers: &HeaderMap) -> Option<&str> {
+pub struct Session(pub Option<String>);
+
+impl<S: Sync> FromRequestParts<S> for Session {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        let token = token(&parts.headers, &parts.extensions);
+        Ok(Self(token.map(str::to_owned)))
+    }
+}
+
+pub fn token<'a>(headers: &'a HeaderMap, extensions: &Extensions) -> Option<&'a str> {
+    let https = extensions.get::<BehindProxy>().is_some();
+    let wanted = if https { COOKIE } else { LOCAL_COOKIE };
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .filter_map(|cookie| cookie.trim().split_once('='))
-        .find(|(name, _)| *name == COOKIE)
+        .find(|(name, _)| *name == wanted)
         .map(|(_, value)| value)
 }

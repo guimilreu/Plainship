@@ -464,6 +464,7 @@ impl Apps {
             // It never starts, but Docker wants to know.
             command: Some(vec!["true".into()]),
             folders,
+            sandbox: false,
         };
         self.engine.create_helper(&helper).await
     }
@@ -648,6 +649,7 @@ impl Apps {
             env,
             command: command.map(|command| command.iter().map(|&arg| arg.to_owned()).collect()),
             folders,
+            sandbox: false,
         };
         let id = self.engine.create_helper(&helper).await?;
         if start {
@@ -680,10 +682,12 @@ pub(super) fn command(app: &App) -> Option<Vec<String>> {
         return None;
     }
     // Refusing to store more is better than being killed, and saving needs
-    // some memory too. The password stays out of what Docker shows.
+    // some memory too. The password stays out of what Docker shows, and out of
+    // the list of processes.
     let script = format!(
-        "exec docker-entrypoint.sh redis-server --requirepass \"$REDISCLI_AUTH\" \
-         --appendonly yes --maxmemory {}mb",
+        "exec docker-entrypoint.sh redis-server - --appendonly yes --maxmemory {}mb <<END\n\
+         requirepass $REDISCLI_AUTH\n\
+         END\n",
         app.memory_mb * 3 / 4
     );
     Some(vec!["sh".into(), "-c".into(), script])

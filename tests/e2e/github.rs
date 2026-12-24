@@ -165,6 +165,12 @@ async fn tarball(
         header.set_size(content.len() as u64);
         header.set_mode(0o644);
         let path = format!("acme-shop-{sha}/{name}");
+        if let Some(target) = content.strip_prefix("link to ") {
+            header.set_size(0);
+            header.set_entry_type(tar::EntryType::Symlink);
+            archive.append_link(&mut header, path, target).unwrap();
+            continue;
+        }
         archive
             .append_data(&mut header, path, content.as_bytes())
             .unwrap();
@@ -366,15 +372,24 @@ async fn code_without_a_dockerfile_is_built_too() {
     let answer_from_github = json!({ "code": "right-code", "state": asked["state"] });
     panel.post("/api/github/connect", answer_from_github).await;
 
-    let server = "require('http').createServer((_, response) => response.end('from node'))\
-                  .listen(process.env.PORT)";
-    github.commit(vec![
-        (
-            "web/package.json",
-            r#"{ "scripts": { "start": "node index.js" } }"#.into(),
-        ),
-        ("web/index.js", server.into()),
-    ]);
+    // The build keeps the word, and the server only knows that one.
+    let files = || -> Files {
+        let build = "require('fs').writeFileSync('word', process.env.WORD || 'nothing')";
+        let server = "const word = require('fs').readFileSync('word');\
+                      require('http').createServer((_, response) => response.end(word))\
+                      .listen(process.env.PORT)";
+        let scripts = json!({ "build": "node build.js", "start": "node index.js" });
+        vec![
+            (
+                "web/package.json",
+                json!({ "scripts": scripts }).to_string(),
+            ),
+            ("web/build.js", build.into()),
+            ("web/index.js", server.into()),
+            ("away", "link to /etc".into()),
+        ]
+    };
+    github.commit(files());
     let source = json!({
         "name": app, "memory_mb": 256, "repo": REPO, "installation_id": 5, "root_dir": "web",
     });
@@ -390,17 +405,47 @@ async fn code_without_a_dockerfile_is_built_too() {
     assert_eq!(added, StatusCode::CREATED);
     let url = format!("https://{domain}:{}/", panel.https_port);
     let visitor = visitor(&panel, &domain);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Ok(response) = visitor.get(&url).send().await
-            && response.status() == StatusCode::OK
-        {
-            assert_eq!(response.text().await.unwrap(), "from node");
-            break;
+    let answers = async |expected: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let last = match visitor.get(&url).send().await {
+                Ok(response) => response.text().await.unwrap(),
+                Err(err) => err.to_string(),
+            };
+            if last == expected {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{last} instead of {expected}");
+            sleep(Duration::from_millis(300)).await;
         }
-        assert!(Instant::now() < deadline, "nothing answers at {url}");
-        sleep(Duration::from_millis(300)).await;
+    };
+    answers("nothing").await;
+
+    // The code is the same, and what it is built with is not.
+    let mut last = id;
+    for word in ["a-first-word", "a-second-word"] {
+        let env = json!([{ "key": "WORD", "value": word }]);
+        let path = format!("/api/apps/{app}/env");
+        let (status, _) = panel.send(Method::PUT, &path, env).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        last = panel.wait_deploy(&app, last, "running").await;
+        github.push(&panel, files()).await;
+        last = panel.wait_deploy(&app, last, "running").await;
+        answers(word).await;
     }
+
+    // Outside of the repository there is what belongs to the builder.
+    let other = format!("{app}-away");
+    let source = json!({
+        "name": other, "memory_mb": 64, "repo": REPO, "installation_id": 5, "root_dir": "away",
+    });
+    assert_eq!(panel.post("/api/apps", source).await, StatusCode::CREATED);
+    let id = panel.wait_deploy(&other, 0, "deploy_failed").await;
+    let error = deploys(&panel, &other).await[0]["error"].to_string();
+    assert!(error.contains("leaves the repository"), "{id}: {error}");
+    let path = format!("/api/apps/{other}");
+    let (status, _) = panel.send(Method::DELETE, &path, json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
     clean_up(&panel, &app).await;
     remove_proxy(&mut panel);

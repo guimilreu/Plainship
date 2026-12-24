@@ -17,6 +17,8 @@ RestartSec=2
 # A new version can have a lot of data to convert.
 TimeoutStartSec=300
 TimeoutStopSec=90
+# It needs a small part of this. Something is wrong if it ever gets here.
+MemoryMax=512M
 
 # Whoever controls Docker controls the server, so this does not contain a
 # break-in. It makes a smaller mistake harder to use.

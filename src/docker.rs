@@ -86,7 +86,8 @@ pub struct Folder {
     pub path: String,
 }
 
-/// A container for one task on some folders. It has no network.
+/// A container for one task on some folders. It has no network, unless it is a
+/// sandbox.
 pub struct Helper<'a> {
     pub task: &'a str,
     pub image: &'a str,
@@ -94,6 +95,9 @@ pub struct Helper<'a> {
     pub env: Vec<String>,
     pub command: Option<Vec<String>>,
     pub folders: &'a [Folder],
+    /// For a program that reads the code of other people. It can reach the
+    /// internet and nothing else, and `command` replaces what the image runs.
+    pub sandbox: bool,
 }
 
 pub struct ProxySpec<'a> {
@@ -317,9 +321,8 @@ impl Engine {
     }
 
     /// Starts BuildKit if it is not running, and returns its container.
-    /// `railpack` is the image with the program that plans builds.
-    pub async fn builder(&self, image: &str, railpack: &str) -> Result<String> {
-        let version = format!("{image} {railpack} {BUILD_CACHE_MB}");
+    pub async fn builder(&self, image: &str) -> Result<String> {
+        let version = format!("{image} {BUILD_CACHE_MB}");
         match self.service(LABEL_BUILDER).await? {
             Some(builder) if builder.version == version => {
                 if !builder.running {
@@ -331,11 +334,7 @@ impl Engine {
             Some(builder) => self.remove(&builder.id).await?,
             None => {}
         }
-        for image in [image, railpack] {
-            if self.image_id(image).await?.is_none() {
-                self.pull(image).await?;
-            }
-        }
+        self.pull_if_missing(image).await?;
         let total = self.docker.info().await?.mem_total.unwrap_or(4 * GB);
         let body = ContainerCreateBody {
             image: Some(image.to_owned()),
@@ -355,6 +354,7 @@ impl Engine {
                 // Builds stay away from the network of the apps.
                 network_mode: Some("bridge".to_owned()),
                 security_opt: None,
+                cap_drop: None,
                 memory: Some((total / 2).max(total.min(GB))),
                 // The apps go first when there is not enough for everyone.
                 cpu_shares: Some(256),
@@ -372,8 +372,6 @@ impl Engine {
         let options = CreateContainerOptionsBuilder::default().name(&name).build();
         let id = self.docker.create_container(Some(options), body).await?.id;
         let ready = async {
-            self.copy_program(railpack, "/railpack", &id, "/usr/bin")
-                .await?;
             self.start(&id).await?;
             self.wait_for_builder(&id).await
         }
@@ -384,6 +382,13 @@ impl Engine {
             return Err(err);
         }
         Ok(id)
+    }
+
+    pub async fn pull_if_missing(&self, image: &str) -> Result<()> {
+        match self.image_id(image).await? {
+            Some(_) => Ok(()),
+            None => self.pull(image).await,
+        }
     }
 
     pub async fn stop_builder(&self) -> Result<()> {
@@ -401,29 +406,6 @@ impl Engine {
             sleep(Duration::from_millis(500)).await;
         }
         Err(Error::Internal("BuildKit did not start.".into()))
-    }
-
-    /// Copies a file out of an image, without running anything from it.
-    async fn copy_program(&self, image: &str, path: &str, to: &str, dir: &str) -> Result<()> {
-        let body = ContainerCreateBody {
-            image: Some(image.to_owned()),
-            labels: Some(HashMap::from([(
-                LABEL_INSTANCE.to_owned(),
-                self.instance.clone(),
-            )])),
-            ..Default::default()
-        };
-        let source = self.docker.create_container(None, body).await?.id;
-        let options = DownloadFromContainerOptionsBuilder::default()
-            .path(path)
-            .build();
-        let file = self
-            .docker
-            .download_from_container(&source, Some(options))
-            .map_err(io::Error::other);
-        let copied = self.unpack(to, dir, file).await;
-        self.remove(&source).await?;
-        copied
     }
 
     pub async fn create_proxy(&self, spec: &ProxySpec<'_>) -> Result<String> {
@@ -601,7 +583,9 @@ impl Engine {
         let memory = helper.memory_mb * 1024 * 1024;
         let body = ContainerCreateBody {
             image: Some(helper.image.to_owned()),
-            cmd: helper.command.clone(),
+            entrypoint: helper.command.clone().filter(|_| helper.sandbox),
+            cmd: helper.command.clone().filter(|_| !helper.sandbox),
+            user: helper.sandbox.then(|| "65534:65534".to_owned()),
             env: Some(helper.env.clone()),
             labels: Some(HashMap::from([
                 (LABEL_INSTANCE.to_owned(), self.instance.clone()),
@@ -616,7 +600,12 @@ impl Engine {
                 oom_score_adj: Some(500),
                 init: Some(true),
                 mounts: Some(mounts(helper.folders)),
-                network_mode: Some("none".to_owned()),
+                network_mode: Some(if helper.sandbox { "bridge" } else { "none" }.to_owned()),
+                cap_drop: if helper.sandbox {
+                    Some(vec!["ALL".to_owned()])
+                } else {
+                    common_config().cap_drop
+                },
                 restart_policy: None,
                 ..common_config()
             }),
@@ -969,6 +958,8 @@ fn common_config() -> HostConfig {
             maximum_retry_count: None,
         }),
         security_opt: Some(vec!["no-new-privileges".to_owned()]),
+        // With it, an app could pretend to be another one on their network.
+        cap_drop: Some(vec!["NET_RAW".to_owned()]),
         // Docker keeps logs forever by default, which fills the disk.
         log_config: Some(HostConfigLogConfig {
             typ: Some("json-file".to_owned()),

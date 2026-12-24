@@ -182,7 +182,8 @@ async fn serve(options: Options) -> io::Result<()> {
         proxy.clone(),
         github,
         Journals::open(options.data.join("deploys"))?,
-    );
+    )
+    .map_err(io::Error::other)?;
     let state = db.clone();
     let auth = Auth::new(db).await.map_err(io::Error::other)?;
 

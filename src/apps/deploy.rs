@@ -481,6 +481,7 @@ impl Apps {
         let tag = self.engine.image_name(&app.name, deploy.id);
         self.set_step(app, Step::Building);
         let source = builder::Source {
+            app: &app.name,
             tag: &tag,
             root_dir: &app.root_dir,
             dockerfile: app.dockerfile.as_deref(),

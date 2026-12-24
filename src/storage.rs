@@ -363,7 +363,7 @@ async fn accepted(response: Response) -> Result<Response> {
     if status.is_success() {
         return Ok(response);
     }
-    let body = response.text().await.unwrap_or_default();
+    let body = text(response).await.unwrap_or_default();
     Err(refused(status, &body))
 }
 
@@ -381,8 +381,18 @@ fn refused(status: StatusCode, body: &str) -> Error {
     })
 }
 
-async fn text(response: Response) -> Result<String> {
-    response.text().await.map_err(unreachable)
+/// The longest list has a thousand files, which takes less than this.
+const MAX_TEXT: usize = 8 * 1024 * 1024;
+
+async fn text(mut response: Response) -> Result<String> {
+    let mut text = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
+        text.extend_from_slice(&chunk);
+        if text.len() > MAX_TEXT {
+            return Err(strange("it is too long"));
+        }
+    }
+    Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
 fn unreachable(err: reqwest::Error) -> Error {

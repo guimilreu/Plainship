@@ -40,12 +40,17 @@ impl Journals {
     }
 
     /// `secrets` are values that must not appear in it.
-    pub fn start(&self, deploy_id: i64, mut secrets: Vec<String>) -> io::Result<Journal> {
+    pub fn start(&self, deploy_id: i64, secrets: Vec<String>) -> io::Result<Journal> {
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.path(deploy_id))?;
-        secrets.retain(|secret| secret.len() >= MIN_SECRET);
+        // A key has many lines, and so has whatever prints it.
+        let lines = secrets.iter().flat_map(|secret| secret.lines());
+        let mut secrets: Vec<String> = lines
+            .map(|line| line.trim().to_owned())
+            .filter(|line| line.len() >= MIN_SECRET)
+            .collect();
         // A secret can contain a shorter one.
         secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
         Ok(Journal(Arc::new(Inner {
@@ -122,15 +127,20 @@ mod tests {
         let journal = journals
             .start(
                 7,
-                vec!["hunter22".into(), "on".into(), "hunter22-long".into()],
+                vec![
+                    "hunter22".into(),
+                    "on".into(),
+                    "hunter22-long\nsecond line\n".into(),
+                ],
             )
             .unwrap();
         journal.write("token=hunter22-long and hunter22, on\n");
         let (lines, next) = journals.read(7, 0).unwrap();
         assert_eq!(lines[0].text, "token=[hidden] and [hidden], on");
         assert!(journals.read(7, next).unwrap().0.is_empty());
-        journal.write("two\nlines");
-        assert_eq!(journals.read(7, next).unwrap().0[0].text, "two lines");
+        journal.write("the second line\nand more");
+        let lines = journals.read(7, next).unwrap().0;
+        assert_eq!(lines[0].text, "the [hidden] and more");
         journals.remove(7);
         assert!(journals.read(7, 0).unwrap().0.is_empty());
         fs::remove_dir_all(&dir).unwrap();

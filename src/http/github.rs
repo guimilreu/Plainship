@@ -1,13 +1,14 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json,
-    body::Bytes,
+    body::{Body, to_bytes},
     extract::State,
     http::{HeaderMap, StatusCode},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::{sync::Semaphore, time::timeout};
 
 use super::Panel;
 use crate::{
@@ -16,7 +17,10 @@ use crate::{
 };
 
 /// A push with many commits makes a long message.
-pub const MAX_WEBHOOK: usize = 10 * 1024 * 1024;
+const MAX_WEBHOOK: usize = 5 * 1024 * 1024;
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Anyone can send one, so only so many are in memory at once.
+static READING: Semaphore = Semaphore::const_new(32);
 
 #[derive(Deserialize)]
 pub struct Answer {
@@ -64,12 +68,23 @@ pub async fn repositories(State(panel): State<Arc<Panel>>) -> Result<Json<Vec<Re
 pub async fn webhook(
     State(panel): State<Arc<Panel>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<StatusCode> {
     let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
-    let signature = text("x-hub-signature-256").unwrap_or_default();
+    let wrong = || Error::Unauthorized("The signature is not right.");
+    let signature = text("x-hub-signature-256").ok_or_else(wrong)?;
+    if panel.apps.github.connection().await?.is_none() {
+        return Err(wrong());
+    }
+    let Ok(_reading) = READING.try_acquire() else {
+        return Err(Error::TooManyAttempts);
+    };
+    let body = timeout(READ_TIMEOUT, to_bytes(body, MAX_WEBHOOK))
+        .await
+        .map_err(|_| Error::Invalid("The message took too long.".into()))?
+        .map_err(|_| Error::Invalid("The message is too long.".into()))?;
     if !panel.apps.github.is_authentic(signature, &body).await? {
-        return Err(Error::Unauthorized("The signature is not right."));
+        return Err(wrong());
     }
     if text("x-github-event") == Some("push") {
         let push: Push = serde_json::from_slice(&body)

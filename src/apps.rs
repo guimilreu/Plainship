@@ -168,10 +168,10 @@ impl Apps {
         proxy: Proxy,
         github: GitHub,
         journals: Journals,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        Ok(Self {
             db,
-            builder: Builder::new(engine.clone()),
+            builder: Builder::new(engine.clone())?,
             engine,
             secrets,
             proxy,
@@ -183,7 +183,7 @@ impl Apps {
             pushes: Arc::default(),
             ending: Arc::default(),
             changed: Arc::default(),
-        }
+        })
     }
 
     pub async fn list(&self) -> Result<Vec<App>> {

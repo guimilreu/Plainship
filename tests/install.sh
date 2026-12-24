@@ -111,8 +111,10 @@ api POST /apps -d '{"name":"code","repo":"docker/welcome-to-docker","branch":"",
 wait_for 'the build' 'state code' running
 
 step 'An upgrade that does not start goes back on its own'
-# The same length, so that the binary stays whole.
-LC_ALL=C sed "s/$(echo "$THIS" | sed 's/\./\\./g')/9.9.8/g; s/127\.0\.0\.1:4600/999.0.0.1:4600/g" this-version >broken
+# The same length, so that the binary stays whole. A short text would not work,
+# because the compiler can turn it into instructions.
+LC_ALL=C sed "s/$(echo "$THIS" | sed 's/\./\\./g')/9.9.8/g; s/FROM users/FROM uzers/g" this-version >broken
+grep -q 'FROM uzers' broken
 publish 9.9.8 broken
 if plainship upgrade; then
   echo 'It should have failed.'
