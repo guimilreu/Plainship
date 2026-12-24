@@ -1,0 +1,19 @@
+[package]
+name = "plainship"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.98"
+description = "A lightweight, self-hosted panel for deploying apps and databases to your own server"
+license = "Apache-2.0"
+repository = "https://github.com/guimilreu/plainship"
+publish = false
+
+[dependencies]
+axum = "0.8.9"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
