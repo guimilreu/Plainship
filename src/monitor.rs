@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use serde::Serialize;
 use tokio::{
     sync::watch,
@@ -127,17 +127,24 @@ impl Monitor {
         let mut events = Box::pin(self.engine.events());
         let mut refresh = interval(REFRESH);
         loop {
-            tokio::select! {
-                event = events.next() => {
-                    // The stream ends when Docker restarts.
-                    let Some(event) = event.transpose()? else { return Ok(()) };
-                    if event.action.as_deref() == Some("die") {
-                        let at = event.time.unwrap_or_else(now);
-                        self.record_crash(event.actor.and_then(|a| a.id), at, crashes).await?;
-                    }
+            let mut next = tokio::select! {
+                event = events.next() => Some(event),
+                () = self.apps.changed.notified() => events.next().now_or_never(),
+                _ = refresh.tick() => events.next().now_or_never(),
+            };
+            // Everything that waits comes first. Otherwise an app that is back
+            // up would seem fine until the event of its crash has its turn.
+            while let Some(event) = next {
+                // The stream ends when Docker restarts.
+                let Some(event) = event.transpose()? else {
+                    return Ok(());
+                };
+                if event.action.as_deref() == Some("die") {
+                    let at = event.time.unwrap_or_else(now);
+                    self.record_crash(event.actor.and_then(|a| a.id), at, crashes)
+                        .await?;
                 }
-                () = self.apps.changed.notified() => {}
-                _ = refresh.tick() => {}
+                next = events.next().now_or_never();
             }
             let current = self.describe(crashes).await?;
             if let Err(err) = self.history.record(&current.apps, now()).await {

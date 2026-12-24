@@ -49,6 +49,12 @@ rows() {
   docker exec "$(docker ps -q --filter "name=plainship-notes-")" psql -U postgres -tAc 'SELECT count(*) FROM lines' app
 }
 
+# Asks the program that runs. The version in the panel is part of its
+# instructions, so the versions made below cannot change it.
+running() {
+  "/proc/$(systemctl show plainship -p MainPID --value)/exe" version
+}
+
 version() {
   api GET /panel | jq -r .version
 }
@@ -126,7 +132,8 @@ if plainship upgrade; then
   exit 1
 fi
 [ "$(plainship version)" = "$THIS" ]
-wait_for 'the version from before' version "$THIS"
+[ "$(running)" = "$THIS" ]
+wait_for 'the panel' version "$THIS"
 [ "$(docker ps -q --filter name=plainship-site-)" = "$SITE" ]
 
 step 'An upgrade that works, and the way back, with someone visiting an app'
@@ -140,10 +147,12 @@ VISITOR=$!
 LC_ALL=C sed "s/$(echo "$THIS" | sed 's/\./\\./g')/9.9.9/g" this-version >newer
 publish 9.9.9 newer
 plainship upgrade
-wait_for 'the newer version' version 9.9.9
+[ "$(running)" = 9.9.9 ]
+wait_for 'the panel' version "$THIS"
 plainship upgrade | grep 'already installed'
 plainship revert
-wait_for 'the version from before' version "$THIS"
+[ "$(running)" = "$THIS" ]
+wait_for 'the panel' version "$THIS"
 if plainship revert; then
   echo 'There was nothing to go back to.'
   exit 1
