@@ -3,14 +3,36 @@
 [![CI](https://github.com/guimilreu/Plainship/actions/workflows/ci.yml/badge.svg)](https://github.com/guimilreu/Plainship/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-Plainship is a self-hosted panel for deploying apps and databases to your own server. Connect a repository or choose a Docker image, and Plainship builds it, runs it, gives it a domain with HTTPS, and shows you how it is doing.
+Plainship is a self-hosted panel for running apps on your own server. Choose a Docker image, and Plainship runs it, keeps it up, and tells you what happened when it goes down. Building from GitHub, domains with HTTPS, metrics, and databases are [on the way](#roadmap).
 
 It is free, all of it: no paid plan, no locked features, no project limit.
 
-> [!WARNING]
-> **Plainship is pre-alpha and cannot deploy anything yet.** Today this repository contains the server skeleton and the plan. It is developed in the open from the first commit. Do not run it on a public server.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/apps-dark.png">
+  <img src="docs/images/apps-light.png" alt="The Plainship overview: a headline says that everything is running, above a card for each app">
+</picture>
 
-**Contents:** [Why](#why) · [Features](#features) · [Comparison](#how-it-compares-with-easypanel) · [How it works](#how-it-works) · [Security](#security) · [Roadmap](#roadmap) · [Development](#development) · [Contributing](#contributing) · [FAQ](#faq)
+> [!WARNING]
+> **Plainship is young.** Version 0.1.0 runs Docker images and shows their state and logs. It does not serve domains yet, and the panel has no HTTPS of its own, so do not expose it to the internet.
+
+**Contents:** [Try it](#try-it) · [Why](#why) · [Features](#features) · [Comparison](#how-it-compares-with-easypanel) · [How it works](#how-it-works) · [Security](#security) · [Roadmap](#roadmap) · [Development](#development) · [Contributing](#contributing) · [FAQ](#faq)
+
+## Try it
+
+You need Linux with [Docker](https://docs.docker.com/engine/install/), on x86-64 or ARM64. Download the binary for your machine from the [latest release](https://github.com/guimilreu/Plainship/releases), and run it as a user that can access Docker:
+
+```sh
+tar -xzf plainship-*.tar.gz
+./plainship serve --data ./plainship-data
+```
+
+It prints a link to create your account. The panel listens only on the server itself, so to open it from your computer, forward the port first:
+
+```sh
+ssh -L 4600:127.0.0.1:4600 you@your-server
+```
+
+There is no installer yet. It comes with 0.9.0.
 
 ## Why
 
@@ -25,42 +47,33 @@ Plainship is built around four commitments:
 
 ## Features
 
-This is the scope of version 1.0.0: one server, one administrator, one web panel. **None of it is available yet.** The [roadmap](#roadmap) shows which release brings each part.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/launch-dark.png">
+  <img src="docs/images/launch-light.png" alt="Launching an app: a rocket fires its engines while Plainship starts the new container">
+</picture>
 
-### Deploy
+**Available now**
 
-- Deploy from a GitHub repository, a Dockerfile, or a prebuilt image
-- Push to deploy, with or without a Dockerfile
-- Switch versions without downtime: the new one must be healthy before it receives traffic
-- Roll back to any retained version
-- Environment variables, encrypted at rest
-- Health checks, and memory and CPU limits
+- Run any public Docker image, with a memory limit
+- Update an app and keep the old version if the new one does not stay up
+- See what crashed and why, such as running out of memory, while Plainship starts it again
+- Follow and filter logs live
+- Dark mode, phones, keyboards, and screen readers
 
-### Networking
+**Planned for 1.0.0**
 
-- Custom domains
-- HTTPS certificates that are issued and renewed automatically
+| | |
+|---|---|
+| Deploy | GitHub, push to deploy, Dockerfile or automatic builds, rollback, encrypted environment variables, health checks |
+| Networking | Your domains, with automatic HTTPS and no downtime between versions |
+| Observe | CPU, memory, disk, and network with history, log search, alerts by email and webhook, and Rewind: the whole panel as it was at an earlier moment |
+| Data | PostgreSQL, Redis, volumes, and scheduled backups that are verified and can be restored |
 
-### See what is happening
-
-- CPU, memory, disk, and network, with history, for the server and for each app
-- Logs that are live and searchable, with retention you control
-- Rewind: move the panel to an earlier moment and see its states, metrics, logs, and deploys together
-- Alerts by email and webhook for crashes, failed deploys, and resource thresholds
-
-### Data
-
-- PostgreSQL and Redis as managed services
-- Persistent volumes
-- Scheduled backups to S3-compatible storage, with verification and restore
-
-### After 1.0.0
-
-Public API, CLI, and MCP server. Docker Compose. Pull request previews. More databases. Multiple users with access control. Multiple servers. One-click templates. The full list is in the [plan](docs/PLAN.md#after-100).
+An API, a CLI, an MCP server, Docker Compose, teams, and multiple servers come [after 1.0.0](docs/PLAN.md#after-100).
 
 ## How it compares with Easypanel
 
-[Easypanel](https://easypanel.io) is the product that inspired this one. It is mature and works today; Plainship does not. This is where the two differ by design:
+[Easypanel](https://easypanel.io) is the product that inspired this one. It is mature and does much more today. This is where the two differ by design:
 
 | | Easypanel | Plainship |
 |---|---|---|
@@ -99,7 +112,7 @@ flowchart LR
 | Proxy and HTTPS | Caddy, in its own container | Your apps stay online while Plainship restarts or upgrades |
 | Builds without a Dockerfile | Railpack | Detects the language and builds the image |
 
-The server is the only part that exists today. The reasoning and the risks are in the [plan](docs/PLAN.md#architecture).
+The proxy and the builds are not there yet. The reasoning and the risks are in the [plan](docs/PLAN.md#architecture).
 
 ## Security
 
@@ -111,7 +124,7 @@ A deployment panel controls Docker, and access to Docker is equivalent to root o
 - The panel listens only on the local machine unless you choose to expose it.
 - Every endpoint requires authentication unless it is explicitly listed as public.
 
-There is no release to protect yet, so please report problems as [issues](https://github.com/guimilreu/Plainship/issues). A security policy and a security review are part of the road to 1.0.0.
+Until there is a private channel, please report problems as [issues](https://github.com/guimilreu/Plainship/issues) without the details of how to exploit them. A security policy and a security review are part of the road to 1.0.0.
 
 ## Roadmap
 
@@ -119,8 +132,8 @@ Each milestone is a release that is useful on its own. It ships when it is demon
 
 | Release | Goal | Status |
 |---|---|---|
-| 0.1.0 | **Run an image:** sign in, deploy a Docker image, watch its logs | Next |
-| 0.2.0 | **Serve it:** domains, HTTPS, deploys without downtime | Planned |
+| 0.1.0 | **Run an image:** sign in, deploy a Docker image, watch its logs | **Released** |
+| 0.2.0 | **Serve it:** domains, HTTPS, deploys without downtime | Next |
 | 0.3.0 | **Build from source:** GitHub, push to deploy, rollback | Planned |
 | 0.4.0 | **See everything:** metrics, log search, rewind, alerts | Planned |
 | 0.5.0 | **Keep data safe:** databases, volumes, backups, restore | Planned |
@@ -131,50 +144,40 @@ There are no dates. The [plan](docs/PLAN.md#road-to-100) says exactly what "done
 
 ## Development
 
-You need macOS or Linux, Git, and [rustup](https://rustup.rs), which installs the pinned Rust version on first use.
+You need macOS or Linux, Docker, Node.js 22 or newer, and [rustup](https://rustup.rs), which installs the pinned Rust version on first use.
 
 ```sh
 git clone https://github.com/guimilreu/Plainship.git
 cd Plainship
+npm --prefix web ci
+npm --prefix web run build
 cargo run -- serve
 ```
 
-The server listens on `127.0.0.1:4600`. In another terminal:
-
-```sh
-curl http://127.0.0.1:4600/healthz
-```
-
-It answers `ok`. That is all it does for now.
-
-### Commands
+The panel opens on `127.0.0.1:4600` with the interface inside it. To work on the interface, run `npm --prefix web run dev` next to it and open the address it prints.
 
 | Command | What it does |
 |---|---|
-| `plainship serve` | Starts the server on `127.0.0.1:4600` |
-| `plainship serve --addr <host:port>` | Starts it on another address |
+| `plainship serve` | Starts the panel on `127.0.0.1:4600`, with its data in `./data` |
+| `plainship serve --addr <host:port> --data <directory>` | Starts it somewhere else |
 | `plainship version` | Prints the version |
 
-During development, replace `plainship` with `cargo run --`.
-
-### Checks
-
-CI runs these on every pull request, and builds static Linux binaries for x86-64 and ARM64:
+CI runs these on every push, and builds static Linux binaries for x86-64 and ARM64. The last two need Docker, and the last one also needs Chrome:
 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
+cargo test --locked --test e2e -- --ignored
+npm --prefix web test
 ```
-
-### Repository
 
 | Path | Contents |
 |---|---|
-| [`src/main.rs`](src/main.rs) | Command line and startup |
-| [`src/server.rs`](src/server.rs) | HTTP server, graceful shutdown, and their tests |
+| [`src`](src) | The server: accounts, apps, Docker, and the HTTP API |
+| [`web`](web) | The interface, and its browser tests |
+| [`tests`](tests) | Tests of the server against a real Docker |
 | [`docs/PLAN.md`](docs/PLAN.md) | Scope, architecture, milestones, and risks |
-| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Checks and Linux builds |
 
 ## Contributing
 
@@ -190,7 +193,7 @@ Contributions are accepted under the project's license.
 ## FAQ
 
 **Can I use it now?**
-No. Watch the repository's releases to know when 0.1.0 is out.
+For experiments, yes. For production, wait for 0.9.0: domains, HTTPS, and backups are not there yet. Watch the repository's releases to follow along.
 
 **Will there be a paid version?**
 No. There is no paid plan and no feature reserved for one.

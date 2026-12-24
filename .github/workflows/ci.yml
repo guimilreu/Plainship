@@ -22,7 +22,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
+      - run: npm ci && npm run build
+        working-directory: web
+      - run: cargo build --locked
       - run: cargo test --locked --test e2e -- --ignored
+      - run: npm test
+        working-directory: web
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: browser-tests
+          path: web/test-results
 
   build:
     strategy:
@@ -39,5 +49,29 @@ jobs:
       - run: rustup target add ${{ matrix.target }}
       # SQLite is written in C, so the static build needs a C compiler too.
       - run: sudo apt-get install --yes --no-install-recommends musl-tools
+      - run: npm ci && npm run build
+        working-directory: web
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - run: ./target/${{ matrix.target }}/release/plainship version
+      - run: tar -czf plainship-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release plainship
+      - uses: actions/upload-artifact@v7
+        with:
+          path: plainship-${{ matrix.target }}.tar.gz
+          # Keeps the name of the file, and lets the release use it as it is.
+          archive: false
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, e2e, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: plainship-*
+          merge-multiple: true
+      - run: sha256sum plainship-*.tar.gz > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --prerelease --generate-notes plainship-*.tar.gz SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
