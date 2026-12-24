@@ -7,9 +7,15 @@ on:
 permissions:
   contents: read
 
+# A newer push makes the one before it pointless. A release always finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
@@ -19,6 +25,7 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
@@ -43,6 +50,7 @@ jobs:
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
@@ -53,7 +61,10 @@ jobs:
         working-directory: web
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - run: ./target/${{ matrix.target }}/release/plainship version
-      - run: tar -czf plainship-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release plainship
+      # Building without the interface is allowed, but not for a release.
+      - run: grep -q '<title>Plainship' target/${{ matrix.target }}/release/plainship
+      - run: .github/licenses.py ${{ matrix.target }} > THIRD-PARTY-LICENSES
+      - run: tar -czf plainship-${{ matrix.target }}.tar.gz LICENSE THIRD-PARTY-LICENSES -C target/${{ matrix.target }}/release plainship
       - uses: actions/upload-artifact@v7
         with:
           path: plainship-${{ matrix.target }}.tar.gz
@@ -62,23 +73,30 @@ jobs:
 
   install:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         # Every release that can be upgraded from.
-        before: [0.5.0, 0.9.0]
+        before: [0.5.0, 0.9.0, 1.0.0]
+        runner: [ubuntu-latest]
+        arch: [x86_64]
+        include:
+          - before: 1.0.0
+            runner: ubuntu-24.04-arm
+            arch: aarch64
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          pattern: plainship-x86_64-*
+          pattern: plainship-${{ matrix.arch }}-*
           merge-multiple: true
       - name: Free the port for websites, which these machines use for something else
         run: |
           sudo ss -ltnp 'sport = :443'
           sudo fuser -k 443/tcp || true
-      - run: sudo tests/install.sh plainship-x86_64-unknown-linux-musl.tar.gz ${{ matrix.before }}
+      - run: sudo tests/install.sh plainship-${{ matrix.arch }}-unknown-linux-musl.tar.gz ${{ matrix.before }}
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -92,6 +110,10 @@ jobs:
         with:
           pattern: plainship-*
           merge-multiple: true
+      # Otherwise everyone would hear that they already have this version.
+      - run: |
+          tar -xzf plainship-x86_64-unknown-linux-musl.tar.gz plainship
+          [ "v$(./plainship version)" = "$GITHUB_REF_NAME" ]
       - run: sha256sum plainship-*.tar.gz > SHA256SUMS
       - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes plainship-*.tar.gz SHA256SUMS install.sh
         env:

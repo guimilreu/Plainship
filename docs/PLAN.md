@@ -61,13 +61,13 @@ flowchart LR
 - **Plain Docker, not Swarm.** A deploy starts the new container, waits for it to be healthy, switches the proxy, then stops the old one. The switch replaces a file that the route reads, because reloading Caddy can close a connection that a visitor is about to use.
 - **An app with folders stops first,** because two versions must not write to the same files. If the new version does not start, the old one comes back. Databases are apps with a folder.
 - **The installer is the binary.** The script only downloads it, and an upgrade does the same and lets the new version install itself, so the steps are always the ones that the new version needs. The state is copied before, and the service tells systemd when it is ready, which is how an upgrade knows that it worked.
-- **Backups of databases are dumps, not copies of their files,** so they also restore into a newer version. All backups stream to the storage in parts, and are never written to the disk of the server first. A restore fills new volumes while the current ones are in use, so one that fails changes nothing, and one that was a mistake can be undone for three days.
+- **Backups of databases are dumps, not copies of their files,** so they also restore into a newer version of PostgreSQL. All backups stream to the storage in parts, and are never written to the disk of the server first. A restore fills new volumes while the current ones are in use, so one that fails changes nothing, and one that was a mistake can be undone for three days.
 
 ## Security rules
 
 Access to the Docker socket is equivalent to root on the host, so a compromised panel means a compromised server.
 
-1. Never build a shell string. Use the Docker API, or run a process with a separate argument list.
+1. Never put anything that a user wrote into a shell string. Use the Docker API, or run a process with a separate argument list.
 2. Validate names, paths, and domains where they enter the system.
 3. Encrypt stored secrets, and never write them to logs.
 4. Listen on loopback by default. Exposing the panel is an explicit choice.
@@ -81,7 +81,6 @@ A state is always written as a word, never shown by color alone.
 |---|---|
 | Running | The container is up, after its health check passed |
 | Deploying | A new version is being built or started |
-| Rolling back | A previous version is being restored |
 | High usage | Memory or CPU stays above a threshold while the app still runs |
 | Deploy failed | The new version did not start; the previous one still serves traffic |
 | Crashed | The app stopped without being asked to |
@@ -168,7 +167,7 @@ A dependency is added in the commit that first uses it.
 |---|---|---|
 | HTTP server | `axum`, on `tokio` | Widely used and maintained |
 | Docker API | `bollard` | Most complete Docker client for Rust; community maintained |
-| Storage | SQLite through `sqlx` | Built-in migrations and checked queries |
+| Storage | SQLite through `sqlx` | Built-in migrations, and values are always bound |
 | Backup storage | `rusty-s3`, and `flate2` | Only signs requests, which go through the HTTP client that is already there. The whole AWS SDK is many times larger |
 | Secrets at rest | `chacha20poly1305` | Pure Rust, from RustCrypto |
 | Builds | BuildKit, in its own container | Limits on memory and CPU, and its cache has a maximum size. It stops when nothing is being built |

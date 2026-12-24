@@ -5,6 +5,7 @@ How to install Plainship, run things on it, and get out of trouble.
 - [Install](#install)
 - [Open the panel](#open-the-panel)
 - [Run an app](#run-an-app)
+- [Find out what happened](#find-out-what-happened)
 - [Domains](#domains)
 - [GitHub](#github)
 - [Databases](#databases)
@@ -38,10 +39,10 @@ The script installs Docker if it is missing, checks the download against its che
 At first the panel only listens on the server itself, so that nobody else can create the account. The installer prints a command that brings it to your computer, and a link:
 
 ```sh
-ssh -L 4600:127.0.0.1:4600 root@your-server
+ssh -L 4600:127.0.0.1:4600 you@your-server
 ```
 
-Open the link while that is running and create your account. Then give the panel its own domain in **Settings**, and you no longer need the tunnel.
+Use the name that you sign in to the server with, which is often `root`, `ubuntu`, or `debian`. Open the link while that is running and create your account. Then give the panel its own domain in **Settings**, and you no longer need the tunnel.
 
 ## Run an app
 
@@ -52,6 +53,15 @@ Your app should listen on `0.0.0.0`, on the port in the `PORT` variable. If the 
 - **Limits.** An app that needs more memory than its limit is stopped by Linux and started again by Plainship. The history says so.
 - **Health check.** With a path like `/health`, a new version only gets visitors once that path answers with success.
 - **Between apps.** Apps reach each other by name inside the server, as in `http://api:3000`, only if they have a folder or are a database. Others can have two versions at once, so use their domain.
+- **Variables.** Under **Environment** in the app, one by one or by pasting a whole `.env` file. They are encrypted on disk, and saving them restarts the app.
+- **Visitors.** An app has no address until you give it a [domain](#domains).
+- **Go back.** **Deploys** has the versions from before. The last 5 come back in seconds, and older ones are built again.
+
+## Find out what happened
+
+- **Logs** follow the app live. Search looks through everything that is kept: 14 days or 500 MB, unless you change it in **Settings**.
+- **History** has every crash and every deploy, with the reason.
+- **Rewind.** Click or drag the chart, and the whole panel shows that moment: states, usage, logs, and deploys. **Back to now** returns.
 
 ## Domains
 
@@ -70,10 +80,14 @@ Choose **+**, then **Database**. On the page of the database, **Connect an app**
 A database is not open to the internet. To use it from your computer, run a client on the server:
 
 ```sh
-docker exec -it $(docker ps -q --filter name=plainship-orders-) psql -U postgres app
+docker exec -it $(docker ps -q --filter 'name=^plainship-orders-[0-9]+$') psql -U postgres app
 ```
 
-To move to a newer version of PostgreSQL, create a database with it, and restore the latest backup of the old one there.
+To move to a newer version of PostgreSQL:
+
+1. Stop the apps that use the old database, so that nothing is written after the backup, and choose **Back up now** on its page.
+2. Create a database with the newer version. On its **Backups** page, choose **Look for them** under "Backups from somewhere else", and restore that backup.
+3. Connect the apps to the new database, and start them. Delete the old one when you are sure.
 
 ## Folders
 
@@ -87,7 +101,8 @@ Backups go to a storage outside of your server. Create a bucket at any S3-compat
 
 From then on, databases and folders are backed up every day, and the last 14 are kept. Change that on the **Backups** page of each one.
 
-- **Tested.** A backup is loaded into an empty copy, at least once a day, and what is in there is counted.
+- **Tested.** The backup of a database is loaded into an empty copy, at least once a day, and what is in there is counted. The backup of a folder is read to its end, and its files are counted.
+- **Pause.** An app with folders is paused while they are copied, so that no file changes halfway. With a lot of files, that can take minutes. Choose a quiet hour, or turn the pause off, on its **Backups** page.
 - **Restore.** The backup is loaded next to the current data, and only then takes its place. The replaced data stays for 3 days, and one button switches back.
 - **Without Plainship.** The files are a compressed `pg_dumpall`, a Redis snapshot, or a tar. For example: `gunzip -c file.postgres.sql.gz | psql -U postgres`.
 
@@ -125,10 +140,13 @@ If the new version changed how the panel stores things, going back also brings b
 
 ## Move to another server
 
+Backups have what is in your databases and folders. Apps, their variables, domains, and limits are not in them, so you enter those again.
+
 1. On the new server, install Plainship and enter the same storage in **Settings**.
-2. Create the databases and apps.
-3. On the **Backups** page of each one, choose **Look for them** under "Backups from somewhere else", and restore the latest.
-4. Point your domains to the new server.
+2. Create the databases, and the apps with their variables and folders.
+3. On the old server, stop the apps, so that nothing is written after the last backup. Then choose **Back up now** on the page of each database, and of each app with folders.
+4. On the new server, open the **Backups** page of each one, choose **Look for them** under "Backups from somewhere else", and restore that backup.
+5. Point your domains to the new server.
 
 ## When something is wrong
 
@@ -139,7 +157,7 @@ If the new version changed how the panel stores things, going back also brings b
 | "Docker is not answering" | `systemctl status docker`, then `sudo systemctl restart docker` |
 | The panel does not open | `systemctl status plainship` and `journalctl -u plainship -n 50` |
 | You forgot your password | `sudo plainship reset-password` prints a new one |
-| The disk is full | `docker system df` shows what uses it. `docker image prune` removes images that nothing uses. |
+| The disk is full | `docker system df` shows what uses it. `docker image prune -a` removes images that nothing uses. That includes earlier versions of your apps, which are then built again if you go back to them. |
 | The setup link expired | `sudo systemctl restart plainship`, then `journalctl -u plainship -n 5` |
 
 To change how the service starts, such as its ports, use `sudo systemctl edit plainship`:
@@ -150,6 +168,8 @@ ExecStart=
 ExecStart=/usr/local/bin/plainship serve --data /var/lib/plainship --http-port 8080 --https-port 8443
 ```
 
+Certificates still need ports 80 and 443 of the public address to arrive at these two.
+
 If none of this helps, open an [issue](https://github.com/guimilreu/Plainship/issues) with the version, which is at the end of the settings, and what the journal says. Remove names and addresses that you do not want to share.
 
 ## Uninstall
@@ -158,7 +178,7 @@ First, the panel. Your apps keep running without it:
 
 ```sh
 sudo systemctl disable --now plainship
-sudo rm -rf /etc/systemd/system/plainship.service /usr/local/bin/plainship /usr/local/lib/plainship
+sudo rm -rf /etc/systemd/system/plainship.service /etc/systemd/system/plainship.service.d /usr/local/bin/plainship /usr/local/lib/plainship
 sudo systemctl daemon-reload
 ```
 

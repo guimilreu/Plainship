@@ -63,6 +63,12 @@ visit() {
   curl -kfsS -m 5 --resolve site.localhost:443:127.0.0.1 https://site.localhost/ -o /dev/null
 }
 
+check_visits() {
+  echo "$(wc -l <visits) visits, and these failed:"
+  cat failures
+  [ ! -s failures ] && [ "$(wc -l <visits)" -gt 5 ]
+}
+
 # publish <version> <binary>
 publish() {
   mkdir -p "releases/download/v$1"
@@ -86,11 +92,19 @@ mv plainship this-version
 THIS="$(./this-version version)"
 publish "$THIS" this-version
 
-step "Data from $BEFORE, without the installer"
-curl -fsSL "https://github.com/guimilreu/Plainship/releases/download/v$BEFORE/$NAME" | tar -xz
-mv plainship before
-./before serve --data "$DATA" 2>log &
-OLD=$!
+# The installer came in 0.9.0. What is older ran like any other program.
+OLD=
+if [ "$BEFORE" = 0.5.0 ]; then
+  step "Run $BEFORE, which had no installer"
+  curl -fsSL "https://github.com/guimilreu/Plainship/releases/download/v$BEFORE/$NAME" | tar -xz
+  mv plainship before
+  ./before serve --data "$DATA" 2>log &
+  OLD=$!
+else
+  step "Install $BEFORE"
+  env -u PLAINSHIP_RELEASES sh "$HERE/install.sh" "$BEFORE"
+  journalctl -u plainship -o cat >log
+fi
 wait_for 'the setup link' "grep -c setup= log" 1
 TOKEN="$(sed -n 's/.*setup=//p' log)"
 api POST /setup -d "{\"token\":\"$TOKEN\",\"email\":\"ana@example.com\",\"password\":\"a long enough password\"}"
@@ -100,17 +114,30 @@ docker exec "$(docker ps -q --filter name=plainship-notes-)" psql -qU postgres -
 api POST /apps -d '{"name":"site","image":"nginx:1.29-alpine","memory_mb":64}'
 wait_for 'the app' 'state site' running
 SITE="$(docker ps -q --filter name=plainship-site-)"
-kill "$OLD"
-wait "$OLD" || true
+api POST /apps/site/domains -d '{"domain":"site.localhost"}'
+wait_for 'the domain' 'visit && echo yes' yes
+while true; do
+  if visit 2>>failures; then echo >>visits; fi
+  sleep 0.05
+done &
+VISITOR=$!
 
-step "Install $THIS over it"
-sh "$HERE/install.sh"
+step "Go from $BEFORE to $THIS, with someone visiting an app"
+if [ -n "$OLD" ]; then
+  kill "$OLD"
+  wait "$OLD" || true
+  sh "$HERE/install.sh"
+else
+  plainship upgrade
+fi
+[ "$(plainship version)" = "$THIS" ]
 wait_for 'the new version' version "$THIS"
 wait_for 'the database' 'state notes' running
 [ "$(rows)" = 1000 ]
 [ "$(docker ps -q --filter name=plainship-site-)" = "$SITE" ] # It never stopped.
 [ "$(systemctl show plainship -p User --value)" = plainship ]
 [ "$(stat -c %U:%a "$DATA")" = plainship:700 ]
+check_visits
 systemd-analyze security plainship --no-pager | tail -1
 
 step 'Deploy something with the service, which has fewer rights'
@@ -122,11 +149,14 @@ api POST /apps -d '{"name":"code","repo":"docker/welcome-to-docker","branch":"",
 wait_for 'the build' 'state code' running
 
 step 'An upgrade that does not start goes back on its own'
-# The same length, so that the binary stays whole. A short text would not work,
-# because the compiler can turn it into instructions.
-LC_ALL=C sed "s/$(echo "$THIS" | sed 's/\./\\./g')/9.9.8/g; s/FROM users/FROM uzers/g" this-version >broken
+# Every text keeps its length, so that the binary stays whole. A short text would
+# not work, because the compiler can turn it into instructions.
+NEWER="$(echo "$THIS" | tr 0-9 9)"
+BROKEN="${NEWER%9}8"
+PATTERN="$(echo "$THIS" | sed 's/\./\\./g')"
+LC_ALL=C sed "s/$PATTERN/$BROKEN/g; s/FROM users/FROM uzers/g" this-version >broken
 grep -q 'FROM uzers' broken
-publish 9.9.8 broken
+publish "$BROKEN" broken
 if plainship upgrade; then
   echo 'It should have failed.'
   exit 1
@@ -136,18 +166,11 @@ fi
 wait_for 'the panel' version "$THIS"
 [ "$(docker ps -q --filter name=plainship-site-)" = "$SITE" ]
 
-step 'An upgrade that works, and the way back, with someone visiting an app'
-api POST /apps/site/domains -d '{"domain":"site.localhost"}'
-wait_for 'the domain' 'visit && echo yes' yes
-while true; do
-  if visit 2>>failures; then echo >>visits; fi
-  sleep 0.05
-done &
-VISITOR=$!
-LC_ALL=C sed "s/$(echo "$THIS" | sed 's/\./\\./g')/9.9.9/g" this-version >newer
-publish 9.9.9 newer
+step 'An upgrade that works, and the way back'
+LC_ALL=C sed "s/$PATTERN/$NEWER/g" this-version >newer
+publish "$NEWER" newer
 plainship upgrade
-[ "$(running)" = 9.9.9 ]
+[ "$(running)" = "$NEWER" ]
 wait_for 'the panel' version "$THIS"
 plainship upgrade | grep 'already installed'
 plainship revert
@@ -159,14 +182,32 @@ if plainship revert; then
 fi
 [ "$(rows)" = 1000 ]
 [ "$(docker ps -q --filter name=plainship-site-)" = "$SITE" ]
+[ ! -e "$DATA/plainship.db.newer" ]
+
+step 'The way back from a version that stores things in another way'
+plainship upgrade
+api POST /apps -d '{"name":"later","image":"nginx:1.29-alpine","memory_mb":64}'
+wait_for 'the app' 'state later' running
+python3 - "$DATA/plainship.db" <<'END'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=30)
+db.execute("INSERT INTO _sqlx_migrations VALUES (9999, 'later', '2026-01-01', 1, x'00', 0)")
+db.commit()
+END
+plainship revert
+[ "$(running)" = "$THIS" ]
+wait_for 'the panel' version "$THIS"
+[ -e "$DATA/plainship.db.newer" ]
+[ "$(state later)" = "" ] # It came after the copy.
+wait_for 'the database' 'state notes' running
+[ "$(rows)" = 1000 ]
+[ "$(docker ps -q --filter name=plainship-site-)" = "$SITE" ]
+check_visits
 kill "$VISITOR"
 VISITOR=
-echo "$(wc -l <visits) visits, and these failed:"
-cat failures
-[ ! -s failures ]
 
 step 'A damaged download changes nothing'
-echo damaged >>"releases/download/v9.9.9/$NAME"
+echo damaged >>"releases/download/v$NEWER/$NAME"
 if plainship upgrade; then exit 1; fi
 if sh "$HERE/install.sh"; then exit 1; fi
 [ "$(version)" = "$THIS" ]

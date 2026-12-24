@@ -60,7 +60,7 @@ Drag the chart, and the whole panel goes back with it: states, usage, logs, and 
 
 ### Backups that were tried
 
-A backup that was never restored is a hope. Plainship loads yours into an empty copy, counts what is there, and tells you if it did not work. A restore keeps the data that it replaced for three days, in case it was the wrong one.
+A backup that was never restored is a hope. Plainship loads the ones of your databases into an empty copy, counts what is there, and tells you if it did not work. A restore keeps the data that it replaced for three days, in case it was the wrong one.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/backups-dark.png">
@@ -70,16 +70,16 @@ A backup that was never restored is a hope. Plainship loads yours into an empty 
 ### Available now
 
 - Build a GitHub repository, with its Dockerfile or without one, and deploy on every push
-- Go back to an earlier version in seconds, without building it again
+- Go back to any of the last 5 versions in seconds, without building it again
 - Run any public Docker image, with limits for memory and CPU
 - Put it on your own domains, with HTTPS certificates that are issued and renewed for you
-- Update it without losing a request: visitors move to the new version once it answers, and never if it does not
+- Update it without losing a request: visitors move to the new version once it answers, and never if it does not. Apps that keep folders stop for a moment instead
 - Set environment variables, encrypted on disk
 - Run PostgreSQL and Redis, and connect an app to them in one click
 - Keep the folders of an app between versions
 - Back up databases and folders to any S3-compatible storage, on a schedule, and restore them here or on another server
 - See what crashed and why, such as running out of memory, while Plainship starts it again
-- Chart CPU, memory, disk, and network for the server and each app, for up to 90 days
+- Chart CPU, memory, disk, and network for the server and each app, for up to 30 days
 - Follow logs live, and search the ones from last week, even after their container is gone
 - Hear about crashes, failed deploys, bad backups, and usage near a limit by email, Slack, Discord, or webhook
 - Install with one command, and upgrade with a way back
@@ -98,7 +98,7 @@ An API, a CLI, an MCP server, Docker Compose, teams, and multiple servers come [
 | Metrics | Basic on the free plan, advanced on paid plans | All included, with history and Rewind |
 | Notifications | Paid plans | Included |
 | Database backups | Paid plans | Included, and tested by restoring them |
-| Multiple users | Paid plans | Included, planned after 1.0.0 |
+| Multiple users | Paid plans | Planned after 1.0.0, free |
 | One-click templates | More than 890, free | Planned after 1.0.0 |
 | API, CLI, and MCP | Available, free | Planned after 1.0.0 |
 | Containers | Docker Swarm | Plain Docker |
@@ -123,7 +123,7 @@ flowchart LR
 |---|---|---|
 | Server | Rust, with `axum` | One static binary with low memory use |
 | Interface | React and TypeScript | Compiled into the binary, so there is no Node.js on the server |
-| State, metrics, and logs | SQLite | No database server to run, upgrade, or back up separately |
+| State, metrics, and logs | SQLite | No database server to run or upgrade |
 | Containers | Docker Engine API | Works with the Docker you already have, without Swarm |
 | Proxy and HTTPS | Caddy, in its own container | Your apps stay online while Plainship restarts or upgrades |
 | Builds without a Dockerfile | Railpack | Detects the language and builds the image |
@@ -160,7 +160,7 @@ There are no dates. The [plan](docs/PLAN.md#road-to-100) says exactly what "done
 
 ## Development
 
-You need macOS or Linux, Docker, Node.js 22 or newer, and [rustup](https://rustup.rs), which installs the pinned Rust version on first use.
+You need macOS or Linux, Docker, Node.js 22.12 or newer, and [rustup](https://rustup.rs), which installs the pinned Rust version on first use.
 
 ```sh
 git clone https://github.com/guimilreu/Plainship.git
@@ -187,7 +187,7 @@ cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 cargo test --locked --test e2e -- --ignored
-npm --prefix web test
+npm --prefix web run build && cargo build && npm --prefix web test
 ```
 
 | Path | Contents |
