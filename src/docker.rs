@@ -1,10 +1,12 @@
 //! Every call to Docker goes through here, so a change in its API or in the
 //! client library stays in one file.
 
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, io, path::Path, time::Duration};
+
+use axum::body::Bytes;
 
 use bollard::{
-    Docker, body_full,
+    Docker, body_full, body_try_stream,
     container::LogOutput,
     errors::Error as DockerError,
     exec::StartExecResults,
@@ -14,13 +16,15 @@ use bollard::{
         NetworkCreateRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum,
     },
     query_parameters::{
-        CreateContainerOptionsBuilder, CreateImageOptionsBuilder, EventsOptionsBuilder,
+        CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
+        DownloadFromContainerOptionsBuilder, EventsOptionsBuilder, ImportImageOptionsBuilder,
         InspectImageOptions, ListContainersOptionsBuilder, LogsOptionsBuilder,
-        RemoveContainerOptionsBuilder, StopContainerOptionsBuilder,
+        RemoveContainerOptionsBuilder, RemoveImageOptions, StopContainerOptionsBuilder,
         UploadToContainerOptionsBuilder,
     },
 };
 use futures_util::{Stream, StreamExt, TryStreamExt};
+use tokio::time::sleep;
 
 use crate::{
     error::{Error, Result},
@@ -33,7 +37,14 @@ const LABEL_APP: &str = "plainship.app";
 const LABEL_DEPLOY: &str = "plainship.deploy";
 /// Marks the container that runs Caddy, with how it was created.
 const LABEL_PROXY: &str = "plainship.proxy";
+/// Marks the container that runs BuildKit, with how it was created.
+const LABEL_BUILDER: &str = "plainship.builder";
 const STOP_SECONDS: i32 = 10;
+/// The last words of a version that did not start.
+const LAST_LOGS: &str = "50";
+/// What BuildKit keeps so that the next build is faster.
+const BUILD_CACHE_MB: &str = "4000";
+const GB: i64 = 1024 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -75,7 +86,8 @@ impl ProxySpec<'_> {
     }
 }
 
-pub struct ProxyContainer {
+/// A container that Plainship itself needs, like the proxy.
+pub struct Service {
     pub id: String,
     pub running: bool,
     pub version: String,
@@ -112,7 +124,7 @@ impl Engine {
         match pulled {
             Ok(()) => Ok(()),
             // An image built on this server is in no registry.
-            Err(_) if self.has_image(image).await? => Ok(()),
+            Err(_) if self.image_id(image).await?.is_some() => Ok(()),
             Err(err) => Err(err.into()),
         }
     }
@@ -153,16 +165,51 @@ impl Engine {
         Ok(id)
     }
 
-    pub async fn has_image(&self, image: &str) -> Result<bool> {
+    /// What an image built here for a deploy is called.
+    pub fn image_name(&self, app_name: &str, deploy_id: i64) -> String {
+        format!("plainship-{}/{app_name}:{deploy_id}", self.instance)
+    }
+
+    /// The id of an image, when it is on this server.
+    pub async fn image_id(&self, image: &str) -> Result<Option<String>> {
         match self
             .docker
             .inspect_image(image, None::<InspectImageOptions>)
             .await
         {
-            Ok(_) => Ok(true),
-            Err(err) if is_missing(&err) => Ok(false),
+            Ok(details) => Ok(details.id),
+            Err(err) if is_missing(&err) => Ok(None),
             Err(err) => Err(err.into()),
         }
+    }
+
+    /// Returns whether the image is gone. It stays while a container needs it.
+    pub async fn remove_image(&self, id: &str) -> Result<bool> {
+        match self
+            .docker
+            .remove_image(id, None::<RemoveImageOptions>, None)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(err) if is_missing(&err) => Ok(true),
+            Err(DockerError::DockerResponseServerError {
+                status_code: 409, ..
+            }) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Adds an image from the tar that a build made.
+    pub async fn load_image(
+        &self,
+        image: impl Stream<Item = io::Result<Bytes>> + Send + 'static,
+    ) -> Result<()> {
+        let options = ImportImageOptionsBuilder::default().quiet(true).build();
+        self.docker
+            .import_image(options, body_try_stream(image), None)
+            .try_for_each(|_| async { Ok(()) })
+            .await?;
+        Ok(())
     }
 
     /// The port that the image says it uses. The lowest one when there are
@@ -180,23 +227,134 @@ impl Engine {
             .min())
     }
 
-    pub async fn proxy(&self) -> Result<Option<ProxyContainer>> {
+    pub async fn proxy(&self) -> Result<Option<Service>> {
+        self.service(LABEL_PROXY).await
+    }
+
+    async fn service(&self, kind: &str) -> Result<Option<Service>> {
         let label = format!("{LABEL_INSTANCE}={}", self.instance);
         let options = ListContainersOptionsBuilder::default()
             .all(true)
-            .filters(&HashMap::from([(
-                "label",
-                vec![label.as_str(), LABEL_PROXY],
-            )]))
+            .filters(&HashMap::from([("label", vec![label.as_str(), kind])]))
             .build();
         let found = self.docker.list_containers(Some(options)).await?;
         Ok(found.into_iter().next().and_then(|summary| {
-            Some(ProxyContainer {
+            Some(Service {
                 id: summary.id?,
                 running: summary.state == Some(ContainerSummaryStateEnum::RUNNING),
-                version: summary.labels?.remove(LABEL_PROXY)?,
+                version: summary.labels?.remove(kind)?,
             })
         }))
+    }
+
+    /// Starts BuildKit if it is not running, and returns its container.
+    /// `railpack` is the image with the program that plans builds.
+    pub async fn builder(&self, image: &str, railpack: &str) -> Result<String> {
+        let version = format!("{image} {railpack} {BUILD_CACHE_MB}");
+        match self.service(LABEL_BUILDER).await? {
+            Some(builder) if builder.version == version => {
+                if !builder.running {
+                    self.start(&builder.id).await?;
+                    self.wait_for_builder(&builder.id).await?;
+                }
+                return Ok(builder.id);
+            }
+            Some(builder) => self.remove(&builder.id).await?,
+            None => {}
+        }
+        for image in [image, railpack] {
+            if self.image_id(image).await?.is_none() {
+                self.pull(image).await?;
+            }
+        }
+        let total = self.docker.info().await?.mem_total.unwrap_or(4 * GB);
+        let body = ContainerCreateBody {
+            image: Some(image.to_owned()),
+            cmd: Some(vec![
+                "--oci-worker-gc".into(),
+                "--oci-worker-gc-keepstorage".into(),
+                BUILD_CACHE_MB.into(),
+            ]),
+            labels: Some(HashMap::from([
+                (LABEL_INSTANCE.to_owned(), self.instance.clone()),
+                (LABEL_BUILDER.to_owned(), version),
+            ])),
+            host_config: Some(HostConfig {
+                // BuildKit creates containers of its own, and only they run
+                // the code of the app.
+                privileged: Some(true),
+                // Builds stay away from the network of the apps.
+                network_mode: Some("bridge".to_owned()),
+                security_opt: None,
+                memory: Some((total / 2).max(total.min(GB))),
+                // The apps go first when there is not enough for everyone.
+                cpu_shares: Some(256),
+                oom_score_adj: Some(500),
+                restart_policy: None,
+                binds: Some(vec![format!(
+                    "plainship-builds-{}:/var/lib/buildkit",
+                    self.instance
+                )]),
+                ..common_config()
+            }),
+            ..Default::default()
+        };
+        let name = format!("plainship-builder-{}", self.instance);
+        let options = CreateContainerOptionsBuilder::default().name(&name).build();
+        let id = self.docker.create_container(Some(options), body).await?.id;
+        let ready = async {
+            self.copy_program(railpack, "/railpack", &id, "/usr/bin")
+                .await?;
+            self.start(&id).await?;
+            self.wait_for_builder(&id).await
+        }
+        .await;
+        if let Err(err) = ready {
+            // Half a builder would look like a good one next time.
+            self.remove(&id).await?;
+            return Err(err);
+        }
+        Ok(id)
+    }
+
+    pub async fn stop_builder(&self) -> Result<()> {
+        match self.service(LABEL_BUILDER).await? {
+            Some(builder) if builder.running => self.stop(&builder.id).await,
+            _ => Ok(()),
+        }
+    }
+
+    async fn wait_for_builder(&self, id: &str) -> Result<()> {
+        for _ in 0..60 {
+            if self.exec(id, &["buildctl", "debug", "workers"]).await?.0 == 0 {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        Err(Error::Internal("BuildKit did not start.".into()))
+    }
+
+    /// Copies a file out of an image, without running anything from it.
+    async fn copy_program(&self, image: &str, path: &str, to: &str, dir: &str) -> Result<()> {
+        let body = ContainerCreateBody {
+            image: Some(image.to_owned()),
+            labels: Some(HashMap::from([(
+                LABEL_INSTANCE.to_owned(),
+                self.instance.clone(),
+            )])),
+            ..Default::default()
+        };
+        let source = self.docker.create_container(None, body).await?.id;
+        let options = DownloadFromContainerOptionsBuilder::default()
+            .path(path)
+            .build();
+        let file = self
+            .docker
+            .download_from_container(&source, Some(options))
+            .map_err(io::Error::other);
+        let copied = self.unpack(to, dir, file).await;
+        self.remove(&source).await?;
+        copied
     }
 
     pub async fn create_proxy(&self, spec: &ProxySpec<'_>) -> Result<String> {
@@ -258,25 +416,61 @@ impl Engine {
         Ok(())
     }
 
+    /// Unpacks a tar, which can be compressed, inside a container.
+    pub async fn unpack(
+        &self,
+        id: &str,
+        dir: &str,
+        archive: impl Stream<Item = io::Result<Bytes>> + Send + 'static,
+    ) -> Result<()> {
+        let options = UploadToContainerOptionsBuilder::default().path(dir).build();
+        self.docker
+            .upload_to_container(id, Some(options), body_try_stream(archive))
+            .await?;
+        Ok(())
+    }
+
     /// Runs a program inside a container, and returns its exit code and output.
     pub async fn exec(&self, id: &str, command: &[&str]) -> Result<(i64, String)> {
+        let command: Vec<_> = command.iter().map(|&arg| arg.to_owned()).collect();
+        let (exec, mut output) = self.stream(id, &command, &[]).await?;
+        let mut text = String::new();
+        while let Some(chunk) = output.try_next().await? {
+            text.push_str(&String::from_utf8_lossy(&chunk.into_bytes()));
+        }
+        Ok((self.exit_code(&exec).await?, text))
+    }
+
+    /// Runs a program inside a container, and returns its output as it comes.
+    /// `exit_code` tells how it ended, after the output does.
+    pub async fn stream(
+        &self,
+        id: &str,
+        command: &[String],
+        env: &[String],
+    ) -> Result<(
+        String,
+        impl Stream<Item = Result<LogOutput>> + Unpin + use<>,
+    )> {
         let config = ExecConfig {
             attach_stdout: Some(true),
             attach_stderr: Some(true),
-            cmd: Some(command.iter().map(|&arg| arg.to_owned()).collect()),
+            cmd: Some(command.to_vec()),
+            env: Some(env.to_vec()),
             ..Default::default()
         };
         let exec = self.docker.create_exec(id, config).await?.id;
-        let mut text = String::new();
-        if let StartExecResults::Attached { mut output, .. } =
-            self.docker.start_exec(&exec, None).await?
-        {
-            while let Some(chunk) = output.try_next().await? {
-                text.push_str(&String::from_utf8_lossy(&chunk.into_bytes()));
-            }
+        match self.docker.start_exec(&exec, None).await? {
+            StartExecResults::Attached { output, .. } => Ok((exec, output.map_err(Error::from))),
+            StartExecResults::Detached => Err(Error::Internal(
+                "Docker did not attach to the program.".into(),
+            )),
         }
-        let code = self.docker.inspect_exec(&exec).await?.exit_code;
-        Ok((code.unwrap_or(-1), text))
+    }
+
+    pub async fn exit_code(&self, exec: &str) -> Result<i64> {
+        let code = self.docker.inspect_exec(exec).await?.exit_code;
+        Ok(code.unwrap_or(-1))
     }
 
     pub async fn start(&self, id: &str) -> Result<()> {
@@ -350,6 +544,20 @@ impl Engine {
         docker
             .logs(id, Some(options))
             .map(|chunk| Ok(LogLine::from(chunk?)))
+    }
+
+    pub async fn last_logs(&self, id: &str) -> Result<Vec<LogLine>> {
+        let options = LogsOptionsBuilder::default()
+            .stdout(true)
+            .stderr(true)
+            .timestamps(true)
+            .tail(LAST_LOGS)
+            .build();
+        self.docker
+            .logs(id, Some(options))
+            .map(|chunk| Ok(LogLine::from(chunk?)))
+            .try_collect()
+            .await
     }
 
     async fn ensure_network(&self) -> Result<()> {

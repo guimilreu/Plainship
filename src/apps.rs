@@ -1,5 +1,7 @@
 //! Apps and the operations an administrator can run on them.
 
+mod deploy;
+
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
@@ -10,26 +12,23 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::{
     sync::{Notify, OwnedMutexGuard},
-    time::{Instant, sleep, timeout},
+    time::timeout,
 };
 
 use crate::{
+    builder::Builder,
     db::now,
-    docker::{Container, Engine, Spec},
+    docker::{Container, Engine},
     error::{Error, Result},
-    proxy::{Proxy, container_name, normalize_domain},
+    github::{GitHub, Repo, normalize_repo},
+    journal::Journals,
+    proxy::{Proxy, normalize_domain},
     secrets::Secrets,
 };
 
 const MIN_MEMORY_MB: i64 = 64;
 /// 4 TB, only so that the number of bytes always fits.
 const MAX_MEMORY_MB: i64 = 4 * 1024 * 1024;
-/// How long a new version must stay up before it replaces the old one.
-const SETTLE: Duration = Duration::from_secs(3);
-/// How long a new version has to start answering.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long the old version has to finish the requests it already received.
-const DRAIN: Duration = Duration::from_secs(10);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_ENV: usize = 200;
 /// Linux refuses to start a program with a longer value than this.
@@ -44,8 +43,34 @@ pub struct App {
     pub cpu_millis: Option<i64>,
     pub port: Option<i64>,
     pub health_path: Option<String>,
+    /// `owner/name` on GitHub, for an app that is built from code.
+    pub repo: Option<String>,
+    pub branch: Option<String>,
+    pub installation_id: Option<i64>,
+    pub root_dir: String,
+    pub dockerfile: Option<String>,
+    pub auto_deploy: bool,
     pub stopped: bool,
     pub created_at: i64,
+}
+
+/// Where the code of an app is, and how to build it.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Source {
+    pub repo: String,
+    /// The default branch of the repository when empty.
+    #[serde(default)]
+    pub branch: String,
+    pub installation_id: Option<i64>,
+    #[serde(default)]
+    pub root_dir: String,
+    pub dockerfile: Option<String>,
+    #[serde(default = "yes")]
+    pub auto_deploy: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -68,7 +93,14 @@ pub struct Deploy {
     pub id: i64,
     #[serde(skip)]
     pub app_id: i64,
+    pub kind: String,
     pub image: String,
+    pub image_id: Option<String>,
+    /// Whether Plainship brought the image to this server.
+    #[serde(skip)]
+    pub own_image: bool,
+    pub commit_sha: Option<String>,
+    pub commit_message: Option<String>,
     pub status: String,
     pub error: Option<String>,
     pub started_at: i64,
@@ -81,7 +113,10 @@ pub struct Deploy {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Step {
+    /// Waiting for the build of another app.
+    Queued,
     Downloading,
+    Building,
     Starting,
     Checking,
 }
@@ -92,22 +127,40 @@ pub struct Apps {
     engine: Engine,
     secrets: Secrets,
     pub proxy: Proxy,
+    pub github: GitHub,
+    pub journals: Journals,
+    builder: Builder,
     /// Two operations on the same app would fight over its container.
     locks: Arc<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
     steps: Arc<Mutex<HashMap<i64, Step>>>,
+    active: Arc<Mutex<HashMap<i64, deploy::Active>>>,
+    /// Apps with a push that is waiting for the current deploy to end.
+    pushes: Arc<Mutex<HashSet<i64>>>,
     /// Wakes the monitor when something changed that Docker does not report.
     pub changed: Arc<Notify>,
 }
 
 impl Apps {
-    pub fn new(db: SqlitePool, engine: Engine, secrets: Secrets, proxy: Proxy) -> Self {
+    pub fn new(
+        db: SqlitePool,
+        engine: Engine,
+        secrets: Secrets,
+        proxy: Proxy,
+        github: GitHub,
+        journals: Journals,
+    ) -> Self {
         Self {
             db,
+            builder: Builder::new(engine.clone()),
             engine,
             secrets,
             proxy,
+            github,
+            journals,
             locks: Arc::default(),
             steps: Arc::default(),
+            active: Arc::default(),
+            pushes: Arc::default(),
             changed: Arc::default(),
         }
     }
@@ -131,6 +184,16 @@ impl Apps {
             sqlx::query_as("SELECT * FROM deploys WHERE app_id = ? ORDER BY id DESC LIMIT 50")
                 .bind(app_id)
                 .fetch_all(&self.db)
+                .await?,
+        )
+    }
+
+    pub async fn deploy_status(&self, app: &App, deploy_id: i64) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT status FROM deploys WHERE id = ? AND app_id = ?")
+                .bind(deploy_id)
+                .bind(app.id)
+                .fetch_optional(&self.db)
                 .await?,
         )
     }
@@ -184,201 +247,83 @@ impl Apps {
         .bind(now())
         .fetch_optional(&self.db)
         .await?
-        .ok_or_else(|| Error::Conflict(format!("You already have an app called {name}.")))?;
+        .ok_or_else(|| taken(name))?;
         self.deploy(&app, None).await?;
         Ok(app)
     }
 
-    /// Gets the image again and replaces the running version with it.
-    pub async fn deploy(&self, app: &App, image: Option<&str>) -> Result<()> {
-        let image = match image {
-            Some(image) => normalize_image(image)?,
-            None => app.image.clone(),
-        };
-        let guard = self.lock(app).await?;
-        self.begin(guard, app, image, true).await
-    }
-
-    /// Replaces the container with a new one from the image that is already on
-    /// the server.
-    pub async fn restart(&self, app: &App) -> Result<()> {
-        let guard = self.lock(app).await?;
-        self.begin(guard, app, app.image.clone(), false).await
-    }
-
-    async fn begin(
-        &self,
-        guard: OwnedMutexGuard<()>,
-        app: &App,
-        image: String,
-        pull: bool,
-    ) -> Result<()> {
-        let deploy: Deploy = sqlx::query_as(
-            "INSERT INTO deploys (app_id, image, status, started_at)
-             VALUES (?, ?, 'active', ?) RETURNING *",
+    /// Creates an app that is built from a repository.
+    pub async fn create_from(&self, name: &str, source: Source, memory_mb: i64) -> Result<App> {
+        valid_name(name)?;
+        valid_memory(memory_mb)?;
+        let source = self.resolve(source).await?;
+        let app: App = sqlx::query_as(
+            "INSERT INTO apps (name, image, memory_mb, repo, branch, installation_id, root_dir,
+             dockerfile, auto_deploy, created_at) VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (name) DO NOTHING RETURNING *",
         )
-        .bind(app.id)
-        .bind(&image)
+        .bind(name)
+        .bind(memory_mb)
+        .bind(source.repo)
+        .bind(source.branch)
+        .bind(source.installation_id)
+        .bind(source.root_dir)
+        .bind(source.dockerfile)
+        .bind(source.auto_deploy)
         .bind(now())
-        .fetch_one(&self.db)
+        .fetch_optional(&self.db)
+        .await?
+        .ok_or_else(|| taken(name))?;
+        self.deploy(&app, None).await?;
+        Ok(app)
+    }
+
+    /// Changes where the next deploy gets the code.
+    pub async fn set_source(&self, app: &App, source: Source) -> Result<()> {
+        if app.repo.is_none() {
+            return Err(Error::Conflict(format!(
+                "{} runs an image, not a repository.",
+                app.name
+            )));
+        }
+        let source = self.resolve(source).await?;
+        sqlx::query(
+            "UPDATE apps SET repo = ?, branch = ?, installation_id = ?, root_dir = ?,
+             dockerfile = ?, auto_deploy = ? WHERE id = ?",
+        )
+        .bind(source.repo)
+        .bind(source.branch)
+        .bind(source.installation_id)
+        .bind(source.root_dir)
+        .bind(source.dockerfile)
+        .bind(source.auto_deploy)
+        .bind(app.id)
+        .execute(&self.db)
         .await?;
         self.changed.notify_one();
-
-        let (apps, app) = (self.clone(), app.clone());
-        tokio::spawn(async move {
-            let result = apps.replace(&app, &deploy, pull).await;
-            let succeeded = result.is_ok();
-            if let Err(err) = apps.finish(&app, &deploy, result).await {
-                eprintln!("error: could not record deploy {}: {err}", deploy.id);
-            }
-            apps.steps.lock().unwrap().remove(&app.id);
-            drop(guard);
-            apps.changed.notify_one();
-            if succeeded {
-                apps.retire_before(&app, deploy.id).await;
-            }
-        });
         Ok(())
     }
 
-    /// Starts the new version and removes the old one only after the new one
-    /// proved that it stays up.
-    async fn replace(&self, app: &App, deploy: &Deploy, pull: bool) -> Result<()> {
-        if pull || !self.engine.has_image(&deploy.image).await? {
-            self.set_step(app, Step::Downloading);
-            self.engine.pull(&deploy.image).await?;
-        }
-        self.set_step(app, Step::Starting);
-        let port = match app.port {
-            Some(port) => Some(port),
-            None => self.engine.exposed_port(&deploy.image).await?,
+    /// Checks a source, including that the repository and branch exist, which
+    /// is better to know now than in the middle of a deploy.
+    async fn resolve(&self, mut source: Source) -> Result<Source> {
+        source.repo = normalize_repo(&source.repo)?;
+        source.root_dir = normalize_path(&source.root_dir)?;
+        source.dockerfile = source
+            .dockerfile
+            .map(|path| normalize_path(&path))
+            .transpose()?
+            .filter(|path| !path.is_empty());
+        let repo = Repo {
+            name: source.repo.clone(),
+            installation_id: source.installation_id,
         };
-        sqlx::query("UPDATE deploys SET port = ? WHERE id = ?")
-            .bind(port)
-            .bind(deploy.id)
-            .execute(&self.db)
-            .await?;
-        let mut env = self.env(app).await?;
-        if let Some(port) = app.port
-            && !env.iter().any(|variable| variable.key == "PORT")
-        {
-            env.push(Variable {
-                key: "PORT".into(),
-                value: port.to_string(),
-            });
+        source.branch = source.branch.trim().to_owned();
+        if source.branch.is_empty() {
+            source.branch = self.github.default_branch(&repo).await?;
         }
-        let id = self
-            .engine
-            .run(&Spec {
-                app_id: app.id,
-                app_name: &app.name,
-                deploy_id: deploy.id,
-                image: &deploy.image,
-                memory_mb: app.memory_mb,
-                cpu_millis: app.cpu_millis,
-                env: env
-                    .into_iter()
-                    .map(|Variable { key, value }| format!("{key}={value}"))
-                    .collect(),
-            })
-            .await?;
-        self.set_step(app, Step::Checking);
-        let checked = self.check(app, deploy, &id, port).await;
-        if checked.is_err() {
-            self.engine.remove(&id).await?;
-        }
-        checked
-    }
-
-    /// Returns once the new version is ready to replace the old one.
-    async fn check(&self, app: &App, deploy: &Deploy, id: &str, port: Option<i64>) -> Result<()> {
-        let domains = self.domains(app).await?;
-        let must_answer = app.health_path.is_some() || !domains.is_empty();
-        if must_answer && port.is_none() {
-            return Err(no_port());
-        }
-        let host = container_name(&app.name, deploy.id);
-        let started = Instant::now();
-        let mut answered = false;
-        loop {
-            sleep(Duration::from_millis(500)).await;
-            let problem = match self.engine.container(id).await? {
-                Some(container) if container.running && container.restarts == 0 => None,
-                Some(container) => Some(crash_reason(
-                    container.exit_code,
-                    container.out_of_memory,
-                    app.memory_mb,
-                )),
-                None => Some("Its container was removed while it was starting.".to_owned()),
-            };
-            if let Some(problem) = problem {
-                return Err(Error::Internal(format!("It did not stay up. {problem}")));
-            }
-            let Some(port) = port.filter(|_| must_answer && !answered) else {
-                if started.elapsed() >= SETTLE {
-                    return Ok(());
-                }
-                continue;
-            };
-            let path = app.health_path.as_deref();
-            let domain = domains.first().map(String::as_str);
-            answered = self.proxy.probe(&host, port, path, domain).await?;
-            if !answered && started.elapsed() >= ANSWER_TIMEOUT {
-                let what = path.map_or_else(String::new, |path| format!(" at {path}"));
-                return Err(Error::Internal(format!(
-                    "It is running, but nothing answers on port {port}{what}. Check the port in \
-                     Settings."
-                )));
-            }
-        }
-    }
-
-    async fn finish(&self, app: &App, deploy: &Deploy, result: Result<()>) -> Result<()> {
-        let (status, error) = match &result {
-            Ok(()) => ("succeeded", None),
-            Err(err) => ("failed", Some(err.to_string())),
-        };
-        let mut tx = self.db.begin().await?;
-        sqlx::query("UPDATE deploys SET status = ?, error = ?, finished_at = ? WHERE id = ?")
-            .bind(status)
-            .bind(error)
-            .bind(now())
-            .bind(deploy.id)
-            .execute(&mut *tx)
-            .await?;
-        if result.is_ok() {
-            sqlx::query("UPDATE apps SET image = ?, stopped = 0 WHERE id = ?")
-                .bind(&deploy.image)
-                .bind(app.id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await?;
-        if result.is_err() {
-            self.remove_containers(|c| c.app_id == app.id && c.deploy_id == deploy.id)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Removes the versions that `deploy_id` replaced, once visitors are
-    /// going to the new one.
-    async fn retire_before(&self, app: &App, deploy_id: i64) {
-        while let Err(err) = self.proxy.sync().await {
-            eprintln!("error: visitors still go to the old {}: {err}", app.name);
-            sleep(Duration::from_secs(5)).await;
-        }
-        let result = async {
-            if !self.domains(app).await?.is_empty() {
-                sleep(DRAIN).await;
-            }
-            self.remove_containers(|c| c.app_id == app.id && c.deploy_id < deploy_id)
-                .await
-        };
-        if let Err(err) = result.await {
-            // The next deploy, or the next start of the panel, removes them.
-            eprintln!("error: could not remove the old {}: {err}", app.name);
-        }
+        self.github.head(&repo, &source.branch).await?;
+        Ok(source)
     }
 
     pub async fn stop(&self, app: &App) -> Result<()> {
@@ -407,6 +352,14 @@ impl Apps {
         // Otherwise its end would look like a crash.
         self.set_stopped(app, true).await?;
         self.remove_containers(|c| c.app_id == app.id).await?;
+        let deploys: Vec<Deploy> = sqlx::query_as("SELECT * FROM deploys WHERE app_id = ?")
+            .bind(app.id)
+            .fetch_all(&self.db)
+            .await?;
+        self.remove_images(&deploys, &HashSet::new()).await?;
+        for deploy in &deploys {
+            self.journals.remove(deploy.id);
+        }
         sqlx::query("DELETE FROM apps WHERE id = ?")
             .bind(app.id)
             .execute(&self.db)
@@ -475,7 +428,7 @@ impl Apps {
         if app.stopped {
             return Ok(());
         }
-        self.begin(guard, &app, app.image.clone(), false).await
+        self.repeat(guard, &app).await
     }
 
     pub async fn domains(&self, app: &App) -> Result<Vec<String>> {
@@ -577,6 +530,8 @@ impl Apps {
         .bind(now())
         .execute(&self.db)
         .await?;
+        // A build nobody waits for anymore.
+        self.engine.stop_builder().await?;
         // Visitors must not be on a container that is about to go. If this
         // fails the panel shows why, and nobody is being served anyway.
         let _ = self.proxy.sync().await;
@@ -713,6 +668,28 @@ fn validate_env(variables: &[Variable]) -> Result<()> {
     Ok(())
 }
 
+/// A path inside a repository, without slashes at the ends.
+fn normalize_path(path: &str) -> Result<String> {
+    let path = path.trim().trim_start_matches("./").trim_matches('/');
+    let path = if path == "." { "" } else { path };
+    let valid = path.len() <= 200
+        && !path.starts_with('-')
+        && !path.contains([',', '\\'])
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|part| part != ".." && part != ".");
+    if valid {
+        Ok(path.to_owned())
+    } else {
+        Err(Error::Invalid(format!(
+            "\"{path}\" is not a path inside the repository."
+        )))
+    }
+}
+
+fn taken(name: &str) -> Error {
+    Error::Conflict(format!("You already have an app called {name}."))
+}
+
 fn env_context(app: &App, key: &str) -> String {
     format!("env/{}/{key}", app.id)
 }
@@ -799,6 +776,21 @@ mod tests {
             &"a".repeat(33),
         ] {
             assert!(valid_name(name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn paths_stay_inside_the_repository() {
+        for (input, expected) in [
+            ("", ""),
+            (".", ""),
+            ("/apps/web/", "apps/web"),
+            ("./docker/Dockerfile.prod", "docker/Dockerfile.prod"),
+        ] {
+            assert_eq!(normalize_path(input).unwrap(), expected);
+        }
+        for input in ["../etc", "apps/../../etc", "--help", "a,b", "a\nb"] {
+            assert!(normalize_path(input).is_err(), "{input}");
         }
     }
 

@@ -42,6 +42,9 @@ pub struct Crash {
 pub struct AppStatus {
     pub name: String,
     pub image: String,
+    /// `owner/name` on GitHub, when it is built from code.
+    pub repo: Option<String>,
+    pub branch: Option<String>,
     pub memory_mb: i64,
     pub state: State,
     /// Whether a version is up, even if a newer one failed to replace it.
@@ -169,6 +172,8 @@ async fn describe(engine: &Engine, apps: &Apps, crashes: &HashMap<i64, Crash>) -
                 domains: domains.remove(&app.id).unwrap_or_default(),
                 name: app.name,
                 image: app.image,
+                repo: app.repo,
+                branch: app.branch,
                 memory_mb: app.memory_mb,
                 state,
                 up: container.is_some_and(|container| container.running),
@@ -196,7 +201,10 @@ fn state(
     if deploy.is_some_and(|deploy| deploy.status == "active") {
         return (State::Deploying, None);
     }
-    let failed = deploy.filter(|deploy| deploy.status == "failed");
+    let failed = deploy.filter(|deploy| {
+        // Canceling changes nothing, unless there was no version before.
+        deploy.status == "failed" || (deploy.status == "canceled" && container.is_none())
+    });
     if app.stopped {
         return (
             State::Stopped,
@@ -246,6 +254,12 @@ mod tests {
             cpu_millis: None,
             port: None,
             health_path: None,
+            repo: None,
+            branch: None,
+            installation_id: None,
+            root_dir: String::new(),
+            dockerfile: None,
+            auto_deploy: true,
             stopped,
             created_at: 0,
         }
@@ -267,9 +281,14 @@ mod tests {
         Deploy {
             id: 1,
             app_id: 1,
+            kind: "deploy".into(),
             image: "shop:latest".into(),
+            image_id: None,
+            own_image: false,
+            commit_sha: None,
+            commit_message: None,
             status: status.into(),
-            error: (status == "failed").then(|| "It did not stay up.".into()),
+            error: matches!(status, "failed" | "canceled").then(|| "It did not stay up.".into()),
             started_at: 0,
             finished_at: None,
             port: None,
@@ -287,6 +306,7 @@ mod tests {
     fn each_situation_has_one_state() {
         let (up, down) = (container(true), container(false));
         let (ok, active, failed) = (deploy("succeeded"), deploy("active"), deploy("failed"));
+        let canceled = deploy("canceled");
         let (recent, old) = (crash(NOW - 2), crash(NOW - 60));
         for (expected, stopped, container, deploy, crash) in [
             (State::Running, false, Some(&up), &ok, None),
@@ -300,6 +320,8 @@ mod tests {
             (State::DeployFailed, false, Some(&up), &failed, None),
             (State::DeployFailed, false, None, &failed, None),
             (State::Crashed, false, Some(&down), &failed, None),
+            (State::Running, false, Some(&up), &canceled, None),
+            (State::DeployFailed, false, None, &canceled, None),
         ] {
             let (actual, reason) = state(&app(stopped), container, Some(deploy), crash, NOW);
             assert_eq!(actual, expected);

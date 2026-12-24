@@ -1,4 +1,4 @@
-use std::{collections::HashSet, convert::Infallible, sync::Arc};
+use std::{collections::HashSet, convert::Infallible, sync::Arc, time::Duration};
 
 use axum::{
     Json,
@@ -8,20 +8,36 @@ use axum::{
 };
 use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
+use tokio::time::sleep;
 
 use super::Panel;
 use crate::{
-    apps::{Deploy, Settings, Variable},
+    apps::{Deploy, Settings, Source, Variable},
+    docker::LogLine,
     error::{Error, Result},
 };
 
 const LOG_TAIL: u32 = 200;
+const JOURNAL_REFRESH: Duration = Duration::from_millis(400);
 
 #[derive(Deserialize)]
 pub struct NewApp {
     name: String,
-    image: String,
     memory_mb: i64,
+    #[serde(flatten)]
+    from: From,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum From {
+    Image { image: String },
+    Source(Source),
+}
+
+#[derive(Deserialize)]
+pub struct Earlier {
+    deploy_id: i64,
 }
 
 #[derive(Deserialize, Default)]
@@ -37,6 +53,7 @@ pub struct NewDomain {
 #[derive(Serialize)]
 pub struct Details {
     settings: Settings,
+    source: Option<Source>,
     /// The port in use, chosen or found.
     port: Option<i64>,
     domains: Vec<Domain>,
@@ -69,10 +86,11 @@ pub async fn create(
     State(panel): State<Arc<Panel>>,
     Json(app): Json<NewApp>,
 ) -> Result<StatusCode> {
-    panel
-        .apps
-        .create(&app.name, &app.image, app.memory_mb)
-        .await?;
+    let (name, memory_mb) = (&app.name, app.memory_mb);
+    match app.from {
+        From::Image { image } => panel.apps.create(name, &image, memory_mb).await?,
+        From::Source(source) => panel.apps.create_from(name, source, memory_mb).await?,
+    };
     Ok(StatusCode::CREATED)
 }
 
@@ -97,6 +115,14 @@ pub async fn show(
             port: app.port,
             health_path: app.health_path,
         },
+        source: app.repo.map(|repo| Source {
+            repo,
+            branch: app.branch.unwrap_or_default(),
+            installation_id: app.installation_id,
+            root_dir: app.root_dir,
+            dockerfile: app.dockerfile,
+            auto_deploy: app.auto_deploy,
+        }),
         domains: domains
             .into_iter()
             .map(|name| Domain {
@@ -166,6 +192,35 @@ pub async fn deploy(
     Ok(StatusCode::ACCEPTED)
 }
 
+pub async fn set_source(
+    State(panel): State<Arc<Panel>>,
+    Path(name): Path<String>,
+    Json(source): Json<Source>,
+) -> Result<StatusCode> {
+    let app = panel.apps.get(&name).await?;
+    panel.apps.set_source(&app, source).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn cancel(
+    State(panel): State<Arc<Panel>>,
+    Path(name): Path<String>,
+) -> Result<StatusCode> {
+    let app = panel.apps.get(&name).await?;
+    panel.apps.cancel(&app)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+pub async fn roll_back(
+    State(panel): State<Arc<Panel>>,
+    Path(name): Path<String>,
+    Json(earlier): Json<Earlier>,
+) -> Result<StatusCode> {
+    let app = panel.apps.get(&name).await?;
+    panel.apps.roll_back(&app, earlier.deploy_id).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
 pub async fn restart(
     State(panel): State<Arc<Panel>>,
     Path(name): Path<String>,
@@ -209,6 +264,45 @@ pub async fn logs(
         .filter_map(|line| async move { Some(Ok(to_event(&line.ok()?))) })
         .take_until(panel.closing.clone().cancelled_owned());
     Ok(Sse::new(lines).keep_alive(KeepAlive::default()))
+}
+
+/// Sends the log of a deploy, and follows it while the deploy is in progress.
+/// An event called `end` says that there is no more.
+pub async fn deploy_log(
+    State(panel): State<Arc<Panel>>,
+    Path((name, id)): Path<(String, i64)>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    let app = panel.apps.get(&name).await?;
+    if panel.apps.deploy_status(&app, id).await?.is_none() {
+        return Err(Error::NotFound("There is no such deploy.".into()));
+    }
+    let closing = panel.closing.clone().cancelled_owned();
+    let events = stream::unfold(Some(0), move |offset| {
+        let (panel, app) = (panel.clone(), app.clone());
+        async move {
+            let mut offset = offset?;
+            loop {
+                // Asked before reading, so that the last lines are not missed.
+                let status = panel.apps.deploy_status(&app, id).await.ok()?;
+                let (lines, next) = panel.apps.journals.read(id, offset).ok()?;
+                if !lines.is_empty() {
+                    return Some((to_events(&lines), Some(next)));
+                }
+                if status.as_deref() != Some("active") {
+                    let end = Event::default().event("end").data("");
+                    return Some((vec![Ok(end)], None));
+                }
+                offset = next;
+                sleep(JOURNAL_REFRESH).await;
+            }
+        }
+    });
+    let events = events.flat_map(stream::iter).take_until(closing);
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+}
+
+fn to_events(lines: &[LogLine]) -> Vec<Result<Event, Infallible>> {
+    lines.iter().map(|line| Ok(to_event(line))).collect()
 }
 
 fn to_event(value: &impl Serialize) -> Event {

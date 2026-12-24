@@ -1,13 +1,17 @@
 mod apps;
 mod auth;
+mod builder;
 mod db;
 mod docker;
 mod error;
+mod github;
 mod http;
+mod journal;
 mod monitor;
 mod proxy;
 mod secrets;
 mod server;
+mod settings;
 
 use std::{env, io, path::PathBuf, process::ExitCode, sync::Arc};
 
@@ -22,9 +26,12 @@ use crate::{
     apps::Apps,
     auth::Auth,
     docker::Engine,
+    github::GitHub,
     http::Panel,
+    journal::Journals,
     proxy::{Proxy, SOCKET_FILE},
     secrets::Secrets,
+    settings::Sealed,
 };
 
 // Loopback by default: exposing the panel must be an explicit choice.
@@ -122,7 +129,15 @@ async fn serve(options: Options) -> io::Result<()> {
         (options.http_port, options.https_port),
         sockets.clone(),
     );
-    let apps = Apps::new(db.clone(), engine.clone(), secrets, proxy.clone());
+    let github = GitHub::new(Sealed::new(db.clone(), secrets.clone())).map_err(io::Error::other)?;
+    let apps = Apps::new(
+        db.clone(),
+        engine.clone(),
+        secrets,
+        proxy.clone(),
+        github,
+        Journals::open(options.data.join("deploys"))?,
+    );
     let auth = Auth::new(db).await.map_err(io::Error::other)?;
 
     let listener = TcpListener::bind(&options.addr).await?;

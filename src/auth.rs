@@ -219,6 +219,12 @@ pub fn token() -> Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// Compares two tokens without revealing, through the time it takes, how much
+/// of a wrong one is right.
+pub fn same(a: &str, b: &str) -> bool {
+    hash(a) == hash(b)
+}
+
 fn hash(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }

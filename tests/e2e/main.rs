@@ -1,6 +1,8 @@
 //! Runs the real binary against a real Docker. These tests are ignored by
 //! default because they need one: `cargo test --test e2e -- --ignored`.
 
+mod github;
+
 use std::{
     io::{BufRead, BufReader},
     net::{SocketAddr, TcpListener},
@@ -19,6 +21,8 @@ use serde_json::{Value, json};
 use tokio::time::sleep;
 
 const IMAGE: &str = "nginx:1.29-alpine";
+/// Long enough to download everything that a build needs.
+const TIMEOUT: Duration = Duration::from_secs(240);
 
 struct Panel {
     process: Child,
@@ -33,16 +37,22 @@ impl Panel {
     /// Starts the panel on a free port with the data of the test called `name`.
     fn start(name: &str) -> Self {
         let data = std::env::temp_dir().join(format!("plainship-{name}-{}", std::process::id()));
-        Self::start_with(data)
+        Self::start_with(data, None)
     }
 
-    fn start_with(data: PathBuf) -> Self {
+    fn start_with_github(name: &str, api: &str) -> Self {
+        let data = std::env::temp_dir().join(format!("plainship-{name}-{}", std::process::id()));
+        Self::start_with(data, Some(api))
+    }
+
+    fn start_with(data: PathBuf, github: Option<&str>) -> Self {
         let (http_port, https_port) = (free_port(), free_port());
         let mut process = Command::new(env!("CARGO_BIN_EXE_plainship"))
             .args(["serve", "--addr", "127.0.0.1:0", "--data"])
             .arg(&data)
             .args(["--http-port", &http_port.to_string()])
             .args(["--https-port", &https_port.to_string()])
+            .envs(github.map(|api| ("PLAINSHIP_GITHUB_API", api)))
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -100,7 +110,7 @@ impl Panel {
 
     /// Reads the live overview until `done` accepts it.
     async fn wait(&self, what: &str, done: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let deadline = Instant::now() + TIMEOUT;
         let mut last = Value::Null;
         while Instant::now() < deadline {
             let mut stream = self
@@ -185,7 +195,7 @@ fn remove_proxy(panel: &Panel) {
     ]);
     let proxy = proxies.lines().find(|line| line.contains(data)).unwrap();
     let name = proxy.split(' ').next().unwrap();
-    docker(&["rm", "-f", name]);
+    docker(&["rm", "-fv", name]);
     let instance = name.strip_prefix("plainship-proxy-").unwrap();
     docker(&[
         "volume",
@@ -510,7 +520,7 @@ async fn apps_survive_a_panel_that_dies_mid_deploy() {
     panel.process.wait().unwrap();
     assert_eq!(containers(&app).len(), 2);
 
-    let panel = Panel::start_with(panel.data.clone());
+    let panel = Panel::start_with(panel.data.clone(), None);
     assert!(panel.token.is_none(), "it must not offer setup again");
     let credentials = json!({ "email": "ana@example.com", "password": "a long enough password" });
     assert_eq!(

@@ -1,0 +1,407 @@
+//! Apps that are built from code. A small imitation of GitHub answers the
+//! panel, because the real one needs an account.
+
+use std::{
+    process::Command,
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode as Status},
+    routing::{get, post},
+};
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
+
+use super::*;
+
+const REPO: &str = "acme/shop";
+const SECRET: &str = "a secret that signs webhooks";
+const TOKEN: &str = "token-of-the-installation";
+
+type Files = Vec<(&'static str, String)>;
+
+/// Every commit so far, from the first to the last.
+#[derive(Clone, Default)]
+struct GitHub(Arc<Mutex<Vec<Files>>>);
+
+impl GitHub {
+    async fn start(&self) -> String {
+        let routes = Router::new()
+            .route("/app-manifests/{code}/conversions", post(register))
+            .route("/app/installations", get(installations))
+            .route("/app/installations/5/access_tokens", post(access))
+            .route("/installation/repositories", get(repositories))
+            .route("/repos/acme/shop", get(repository))
+            .route("/repos/acme/shop/commits/{branch}", get(head))
+            .route("/repos/acme/shop/tarball/{sha}", get(tarball))
+            .with_state(self.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, routes).into_future());
+        format!("http://{address}")
+    }
+
+    fn commit(&self, files: Files) {
+        self.0.lock().unwrap().push(files);
+    }
+
+    /// Commits, and tells the panel like GitHub does.
+    async fn push(&self, panel: &Panel, files: Files) {
+        self.commit(files);
+        let body = json!({ "ref": "refs/heads/main", "repository": { "full_name": "Acme/Shop" } });
+        let body = body.to_string();
+        let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+        mac.update(body.as_bytes());
+        let signature: String = mac
+            .finalize()
+            .into_bytes()
+            .iter()
+            .fold("sha256=".to_owned(), |text, byte| {
+                format!("{text}{byte:02x}")
+            });
+        assert_eq!(
+            webhook(panel, &signature, body).await,
+            StatusCode::NO_CONTENT
+        );
+    }
+}
+
+/// Without cookies, as GitHub has none.
+async fn webhook(panel: &Panel, signature: &str, body: String) -> StatusCode {
+    let request = Client::new().post(format!("{}/api/github/webhook", panel.url));
+    let request = request
+        .header("x-github-event", "push")
+        .header("x-hub-signature-256", signature);
+    request.body(body).send().await.unwrap().status()
+}
+
+async fn register(Path(code): Path<String>) -> Result<Json<Value>, Status> {
+    if code != "right-code" {
+        return Err(Status::NOT_FOUND);
+    }
+    let key = Command::new("openssl").args(["genrsa", "2048"]).output();
+    Ok(Json(json!({
+        "id": 7,
+        "slug": "plainship-test",
+        "html_url": "https://github.com/apps/plainship-test",
+        "pem": String::from_utf8(key.unwrap().stdout).unwrap(),
+        "webhook_secret": SECRET,
+    })))
+}
+
+async fn installations(headers: HeaderMap) -> Result<Json<Value>, Status> {
+    signed_by_app(&headers)?;
+    Ok(Json(json!([{ "id": 5 }])))
+}
+
+async fn access(headers: HeaderMap) -> Result<Json<Value>, Status> {
+    signed_by_app(&headers)?;
+    Ok(Json(json!({ "token": TOKEN })))
+}
+
+fn signed_by_app(headers: &HeaderMap) -> Result<(), Status> {
+    let token = headers["authorization"].to_str().unwrap();
+    let parts = token.strip_prefix("Bearer ").map(|t| t.split('.').count());
+    (parts == Some(3)).then_some(()).ok_or(Status::UNAUTHORIZED)
+}
+
+fn allowed(headers: &HeaderMap) -> Result<(), Status> {
+    let token = headers.get("authorization").map(|token| token.as_bytes());
+    // The real one also says "not found" about what you cannot see.
+    let right = token == Some(format!("Bearer {TOKEN}").as_bytes());
+    right.then_some(()).ok_or(Status::NOT_FOUND)
+}
+
+fn details() -> Value {
+    json!({
+        "full_name": REPO,
+        "private": true,
+        "default_branch": "main",
+        "pushed_at": "2026-12-24T12:00:00Z",
+    })
+}
+
+async fn repositories(headers: HeaderMap) -> Result<Json<Value>, Status> {
+    allowed(&headers)?;
+    Ok(Json(json!({ "repositories": [details()] })))
+}
+
+async fn repository(headers: HeaderMap) -> Result<Json<Value>, Status> {
+    allowed(&headers)?;
+    Ok(Json(details()))
+}
+
+async fn head(
+    State(github): State<GitHub>,
+    Path(branch): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Status> {
+    allowed(&headers)?;
+    if branch != "heads/main" {
+        return Err(Status::NOT_FOUND);
+    }
+    let number = github.0.lock().unwrap().len();
+    Ok(Json(json!({
+        "sha": format!("{number:040x}"),
+        "commit": { "message": format!("Change number {number}\n\nWith details.") },
+    })))
+}
+
+async fn tarball(
+    State(github): State<GitHub>,
+    Path(sha): Path<String>,
+    headers: HeaderMap,
+) -> Result<Bytes, Status> {
+    allowed(&headers)?;
+    let number = usize::from_str_radix(&sha, 16).unwrap();
+    let files = github.0.lock().unwrap()[number - 1].clone();
+    let mut archive = tar::Builder::new(Vec::new());
+    for (name, content) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        let path = format!("acme-shop-{sha}/{name}");
+        archive
+            .append_data(&mut header, path, content.as_bytes())
+            .unwrap();
+    }
+    Ok(archive.into_inner().unwrap().into())
+}
+
+fn site(text: &str, extra: &str) -> Files {
+    let dockerfile = format!(
+        "FROM {IMAGE}\nARG GREETING\n{extra}\n\
+         RUN echo \"built with $GREETING\"\n\
+         RUN echo '{text}' > /usr/share/nginx/html/index.html\n"
+    );
+    vec![("Dockerfile", dockerfile)]
+}
+
+/// What the only container of the app answers.
+async fn answer(app: &str, port: u16) -> String {
+    let container = one_container(app).await.remove(0);
+    let url = format!("http://127.0.0.1:{port}/");
+    docker(&["exec", &container, "wget", "-qO-", &url])
+}
+
+async fn deploy_log(panel: &Panel, app: &str, id: i64) -> String {
+    let url = format!("{}/api/apps/{app}/deploys/{id}/log", panel.url);
+    // It ends by itself, because the deploy did.
+    panel
+        .http
+        .get(url)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
+async fn deploys(panel: &Panel, app: &str) -> Vec<Value> {
+    let path = format!("/api/apps/{app}");
+    let (_, details) = panel.send(Method::GET, &path, json!({})).await;
+    details["deploys"].as_array().unwrap().clone()
+}
+
+/// Deletes the app and everything else this test created.
+async fn clean_up(panel: &Panel, app: &str) {
+    let container = one_container(app).await.remove(0);
+    let format = "{{index .Config.Labels \"plainship.instance\"}}";
+    let instance = docker(&["inspect", "--format", format, &container]);
+    let path = format!("/api/apps/{app}");
+    let (status, _) = panel.send(Method::DELETE, &path, json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let images = docker(&["images", "-q", &format!("plainship-{instance}/{app}")]);
+    assert_eq!(images, "", "the images of the app must go with it");
+    docker(&["rm", "-fv", &format!("plainship-builder-{instance}")]);
+    docker(&["volume", "rm", &format!("plainship-builds-{instance}")]);
+    std::fs::remove_dir_all(&panel.data).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_push_becomes_a_version_and_an_old_one_can_come_back() {
+    let github = GitHub::default();
+    let panel = Panel::start_with_github("github", &github.start().await);
+    let app = format!("e2e-push-{}", std::process::id());
+    let path = format!("/api/apps/{app}");
+    panel.set_up().await;
+
+    // Connecting.
+    let manifest = || panel.send(Method::POST, "/api/github/manifest", json!({}));
+    assert_eq!(manifest().await.0, StatusCode::CONFLICT, "needs a domain");
+    let domain = json!({ "domain": format!("{app}.localhost") });
+    let (status, _) = panel.send(Method::PUT, "/api/panel/domain", domain).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    manifest().await;
+    let answer_from_github = |state: &str| json!({ "code": "right-code", "state": state });
+    let refused = panel.post("/api/github/connect", answer_from_github("guess"));
+    assert_eq!(refused.await, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, asked) = manifest().await;
+    let state = asked["state"].as_str().unwrap();
+    let connected = panel.post("/api/github/connect", answer_from_github(state));
+    assert_eq!(connected.await, StatusCode::OK);
+    let (_, found) = panel
+        .send(Method::GET, "/api/github/repositories", json!({}))
+        .await;
+    assert_eq!(found[0]["name"], REPO);
+
+    // The first version.
+    github.commit(site("one", ""));
+    let source = |branch: &str| {
+        json!({
+            "name": app, "memory_mb": 128, "repo": format!("https://github.com/{REPO}"),
+            "branch": branch, "installation_id": found[0]["installation_id"],
+        })
+    };
+    let missing = panel.post("/api/apps", source("missing")).await;
+    assert_eq!(missing, StatusCode::NOT_FOUND);
+    let created = panel.post("/api/apps", source("")).await;
+    assert_eq!(created, StatusCode::CREATED);
+    let first = panel.wait_deploy(&app, 0, "running").await;
+    assert_eq!(answer(&app, 80).await, "one");
+    let env = json!([{ "key": "GREETING", "value": "a-private-greeting" }]);
+    let (status, _) = panel.send(Method::PUT, &format!("{path}/env"), env).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let repeated = panel.wait_deploy(&app, first, "running").await;
+
+    // Only GitHub can say that there is a new one.
+    let forged = webhook(&panel, "sha256=00", "{}".into()).await;
+    assert_eq!(forged, StatusCode::UNAUTHORIZED);
+    github.push(&panel, site("two", "")).await;
+    let second = panel.wait_deploy(&app, repeated, "running").await;
+    assert_eq!(answer(&app, 80).await, "two");
+    let log = deploy_log(&panel, &app, second).await;
+    assert!(log.contains("Change number 2"), "{log}");
+    assert!(log.contains("built with [hidden]"), "{log}");
+    assert!(!log.contains("a-private-greeting"), "{log}");
+    assert!(log.contains("event: end"), "{log}");
+
+    // A version that does not build changes nothing.
+    github
+        .push(&panel, site("three", "RUN echo oh no && exit 3"))
+        .await;
+    let failed = panel.wait_deploy(&app, second, "deploy_failed").await;
+    assert_eq!(answer(&app, 80).await, "two");
+    let log = deploy_log(&panel, &app, failed).await;
+    assert!(log.contains("oh no"), "{log}");
+
+    // A push replaces the build of the one before it.
+    github.push(&panel, site("four", "RUN sleep 300")).await;
+    panel
+        .wait("the build to start", |overview| {
+            find(overview, &app).is_some_and(|app| app["step"] == "building")
+        })
+        .await;
+    github.push(&panel, site("five", "")).await;
+    let fifth = panel.wait_deploy(&app, failed + 1, "running").await;
+    assert_eq!(answer(&app, 80).await, "five");
+
+    // So does a person who changes their mind.
+    github.push(&panel, site("six", "RUN sleep 301")).await;
+    panel
+        .wait("the build to start", |overview| {
+            find(overview, &app).is_some_and(|app| app["step"] == "building")
+        })
+        .await;
+    let cancel = panel.post(&format!("{path}/cancel"), json!({})).await;
+    assert_eq!(cancel, StatusCode::ACCEPTED);
+    let canceled = panel.wait_deploy(&app, fifth, "running").await;
+    assert_eq!(answer(&app, 80).await, "five");
+
+    // Back to the first version, without building it again.
+    let back = json!({ "deploy_id": first });
+    let status = panel.post(&format!("{path}/rollback"), back).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let last = panel.wait_deploy(&app, canceled, "running").await;
+    assert_eq!(answer(&app, 80).await, "one");
+    let log = deploy_log(&panel, &app, last).await;
+    assert!(!log.contains("Building"), "{log}");
+    let history: Vec<_> = deploys(&panel, &app)
+        .await
+        .iter()
+        .map(|d| {
+            format!(
+                "{} {}",
+                d["kind"].as_str().unwrap(),
+                d["status"].as_str().unwrap()
+            )
+        })
+        .collect();
+    let expected = [
+        "rollback succeeded",
+        "deploy canceled",
+        "deploy succeeded",
+        "deploy canceled",
+        "deploy failed",
+        "deploy succeeded",
+        "restart succeeded",
+        "deploy succeeded",
+    ];
+    assert_eq!(history, expected);
+
+    remove_proxy(&panel);
+    clean_up(&panel, &app).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn code_without_a_dockerfile_is_built_too() {
+    let github = GitHub::default();
+    let panel = Panel::start_with_github("railpack", &github.start().await);
+    let app = format!("e2e-node-{}", std::process::id());
+    panel.set_up().await;
+    let (_, asked) = {
+        let domain = json!({ "domain": format!("{app}.localhost") });
+        panel.send(Method::PUT, "/api/panel/domain", domain).await;
+        panel
+            .send(Method::POST, "/api/github/manifest", json!({}))
+            .await
+    };
+    let answer_from_github = json!({ "code": "right-code", "state": asked["state"] });
+    panel.post("/api/github/connect", answer_from_github).await;
+
+    let server = "require('http').createServer((_, response) => response.end('from node'))\
+                  .listen(process.env.PORT)";
+    github.commit(vec![
+        (
+            "web/package.json",
+            r#"{ "scripts": { "start": "node index.js" } }"#.into(),
+        ),
+        ("web/index.js", server.into()),
+    ]);
+    let source = json!({
+        "name": app, "memory_mb": 256, "repo": REPO, "installation_id": 5, "root_dir": "web",
+    });
+    assert_eq!(panel.post("/api/apps", source).await, StatusCode::CREATED);
+    let id = panel.wait_deploy(&app, 0, "running").await;
+    let log = deploy_log(&panel, &app, id).await;
+    assert!(log.contains("Railpack"), "{log}");
+
+    // Through the proxy, because its image has no program to ask with.
+    let domain = format!("node-{app}.localhost");
+    let new = json!({ "domain": domain });
+    let added = panel.post(&format!("/api/apps/{app}/domains"), new).await;
+    assert_eq!(added, StatusCode::CREATED);
+    let url = format!("https://{domain}:{}/", panel.https_port);
+    let visitor = visitor(&panel, &domain);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(response) = visitor.get(&url).send().await
+            && response.status() == StatusCode::OK
+        {
+            assert_eq!(response.text().await.unwrap(), "from node");
+            break;
+        }
+        assert!(Instant::now() < deadline, "nothing answers at {url}");
+        sleep(Duration::from_millis(300)).await;
+    }
+
+    remove_proxy(&panel);
+    clean_up(&panel, &app).await;
+}

@@ -3,6 +3,7 @@
 mod account;
 mod apps;
 mod assets;
+mod github;
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -11,7 +12,7 @@ use std::{
 
 use axum::{
     Router,
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Request, State},
     http::{HeaderMap, HeaderValue, Method, header},
     middleware::{self, Next},
     response::Response,
@@ -60,6 +61,14 @@ pub fn router(panel: Arc<Panel>) -> Router {
         .route("/api/apps/{name}/start", post(apps::restart))
         .route("/api/apps/{name}/stop", post(apps::stop))
         .route("/api/apps/{name}/logs", get(apps::logs))
+        .route("/api/apps/{name}/source", put(apps::set_source))
+        .route("/api/apps/{name}/cancel", post(apps::cancel))
+        .route("/api/apps/{name}/rollback", post(apps::roll_back))
+        .route("/api/apps/{name}/deploys/{id}/log", get(apps::deploy_log))
+        .route("/api/github", get(github::show).delete(github::disconnect))
+        .route("/api/github/manifest", post(github::manifest))
+        .route("/api/github/connect", post(github::connect))
+        .route("/api/github/repositories", get(github::repositories))
         .route_layer(middleware::from_fn_with_state(
             panel.clone(),
             require_session,
@@ -69,6 +78,10 @@ pub fn router(panel: Arc<Panel>) -> Router {
         .route("/api/session", get(account::session))
         .route("/api/setup", post(account::set_up))
         .route("/api/sign-in", post(account::sign_in))
+        .route(
+            "/api/github/webhook",
+            post(github::webhook).layer(DefaultBodyLimit::max(github::MAX_WEBHOOK)),
+        )
         .fallback(assets::serve);
     private
         .merge(public)
@@ -150,7 +163,7 @@ async fn security_headers(request: Request, next: Next) -> Response {
         (
             header::CONTENT_SECURITY_POLICY,
             "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; \
-             form-action 'self'; frame-ancestors 'none'",
+             form-action 'self' https://github.com; frame-ancestors 'none'",
         ),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::REFERRER_POLICY, "no-referrer"),
