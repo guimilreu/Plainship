@@ -11,10 +11,11 @@ use std::{
 use axum::body::Bytes;
 use futures_util::{Stream, TryStreamExt};
 use hmac::{Hmac, KeyInit, Mac};
-use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::Sha256;
+use tokio::time::sleep;
 
 use crate::{
     auth,
@@ -27,6 +28,8 @@ const API: &str = "https://api.github.com";
 const REGISTRATION: &str = "github";
 const PAGE: usize = 100;
 const MAX_PAGES: usize = 10;
+/// How many times to look for GitHub before saying that it is not there.
+const TRIES: usize = 3;
 
 #[derive(Clone)]
 pub struct GitHub(Arc<Inner>);
@@ -273,7 +276,7 @@ impl GitHub {
     pub async fn head(&self, repo: &Repo, branch: &str) -> Result<Commit> {
         let reference = format!("heads/{branch}");
         let request = self.request(repo, &["commits", &reference]).await?;
-        let response = request.send().await.map_err(unreachable)?;
+        let response = deliver(request).await?;
         // What GitHub says when the repository exists and the branch does not.
         if response.status() == StatusCode::UNPROCESSABLE_ENTITY {
             return Err(Error::NotFound(format!(
@@ -301,9 +304,7 @@ impl GitHub {
         sha: &str,
     ) -> Result<impl Stream<Item = io::Result<Bytes>> + Send + use<>> {
         let request = self.request(repo, &["tarball", sha]).await?;
-        let response = self
-            .check(request.send().await.map_err(unreachable)?)
-            .await?;
+        let response = self.check(deliver(request).await?).await?;
         Ok(response.bytes_stream().map_err(io::Error::other))
     }
 
@@ -368,10 +369,10 @@ impl GitHub {
     }
 
     async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
-        self.read(request.send().await.map_err(unreachable)?).await
+        self.read(deliver(request).await?).await
     }
 
-    async fn read<T: DeserializeOwned>(&self, response: reqwest::Response) -> Result<T> {
+    async fn read<T: DeserializeOwned>(&self, response: Response) -> Result<T> {
         self.check(response)
             .await?
             .json()
@@ -379,7 +380,7 @@ impl GitHub {
             .map_err(|_| Error::Internal("GitHub sent an unexpected answer.".into()))
     }
 
-    async fn check(&self, response: reqwest::Response) -> Result<reqwest::Response> {
+    async fn check(&self, response: Response) -> Result<Response> {
         let limited = response
             .headers()
             .get("x-ratelimit-remaining")
@@ -446,7 +447,29 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
     rest.is_empty().then_some(bytes)
 }
 
-fn unreachable(_: reqwest::Error) -> Error {
+/// Tries again when there was no connection, because losing one answer about the
+/// name of GitHub is enough for that. GitHub did not receive anything then, so
+/// nothing happens twice.
+async fn deliver(request: RequestBuilder) -> Result<Response> {
+    for _ in 1..TRIES {
+        let Some(again) = request.try_clone() else {
+            break;
+        };
+        match again.send().await {
+            Err(err) if err.is_connect() => sleep(Duration::from_secs(1)).await,
+            result => return result.map_err(unreachable),
+        }
+    }
+    request.send().await.map_err(unreachable)
+}
+
+fn unreachable(err: reqwest::Error) -> Error {
+    // The first ones only say which library noticed.
+    let mut cause: &dyn std::error::Error = &err;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    eprintln!("error: GitHub cannot be reached: {cause}");
     Error::Internal("GitHub cannot be reached from this server.".into())
 }
 
@@ -484,7 +507,31 @@ pub fn normalize_repo(text: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::{io::Write, net::TcpListener, thread};
+
     use super::*;
+
+    #[tokio::test]
+    async fn github_can_be_away_for_a_moment() {
+        // Nobody listens there at first.
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let request = Client::new().get(format!("http://{addr}"));
+        let server = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            let (mut visitor, _) = TcpListener::bind(addr).unwrap().accept().unwrap();
+            visitor
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .unwrap();
+        });
+        assert_eq!(
+            deliver(request).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        server.join().unwrap();
+    }
 
     #[test]
     fn repositories_are_recognized_and_nothing_else() {
