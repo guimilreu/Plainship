@@ -60,7 +60,7 @@ version() {
 }
 
 visit() {
-  curl -kfsS -m 5 --resolve site.localhost:443:127.0.0.1 https://site.localhost/ -o /dev/null
+  curl -kfsS -m 5 --resolve site.localhost:8443:127.0.0.1 https://site.localhost:8443/ -o /dev/null
 }
 
 check_visits() {
@@ -92,13 +92,22 @@ mv plainship this-version
 THIS="$(./this-version version)"
 publish "$THIS" this-version
 
+# The machines of CI can need their own port 443 to reach GitHub.
+PORTS='--http-port 8080 --https-port 8443'
+mkdir -p /etc/systemd/system/plainship.service.d
+cat >/etc/systemd/system/plainship.service.d/override.conf <<END
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/plainship serve --data $DATA $PORTS
+END
+
 # The installer came in 0.9.0. What is older ran like any other program.
 OLD=
 if [ "$BEFORE" = 0.5.0 ]; then
   step "Run $BEFORE, which had no installer"
   curl -fsSL "https://github.com/guimilreu/Plainship/releases/download/v$BEFORE/$NAME" | tar -xz
   mv plainship before
-  ./before serve --data "$DATA" 2>log &
+  ./before serve --data "$DATA" $PORTS 2>log &
   OLD=$!
 else
   step "Install $BEFORE"
@@ -254,7 +263,8 @@ echo "$MEMORY MB"
 step 'A new server, where only root gets the setup link'
 systemctl stop plainship
 docker ps -aq | xargs docker rm -f >/dev/null
-rm -rf /var/lib/plainship
+rm -rf /var/lib/plainship /usr/local/bin/plainship /etc/systemd/system/plainship.service
+systemctl daemon-reload
 SINCE="$(date '+%Y-%m-%d %H:%M:%S')"
 ./this-version install >said
 cat said

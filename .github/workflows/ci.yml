@@ -95,10 +95,6 @@ jobs:
         with:
           pattern: plainship-${{ matrix.arch }}-*
           merge-multiple: true
-      - name: Free the port for websites, which these machines use for something else
-        run: |
-          sudo ss -ltnp 'sport = :443'
-          sudo fuser -k 443/tcp || true
       - run: sudo tests/install.sh plainship-${{ matrix.arch }}-unknown-linux-musl.tar.gz ${{ matrix.before }}
 
   release:

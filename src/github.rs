@@ -507,7 +507,11 @@ pub fn normalize_repo(text: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::{io::Write, net::TcpListener, thread};
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+    };
 
     use super::*;
 
@@ -522,6 +526,8 @@ mod tests {
         let server = thread::spawn(move || {
             thread::sleep(Duration::from_millis(300));
             let (mut visitor, _) = TcpListener::bind(addr).unwrap().accept().unwrap();
+            // Closing without reading it all would end the connection too soon.
+            assert!(visitor.read(&mut [0; 4096]).unwrap() > 0);
             visitor
                 .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
                 .unwrap();
