@@ -75,6 +75,7 @@ export function Server() {
       <Backups />
       <Alerts />
       <Logs />
+      <Password />
       <p className="fine">Plainship {version}</p>
     </div>
   )
@@ -425,6 +426,51 @@ function Percent({ label, name, value }: { label: string; name: string; value: n
       defaultValue={value}
       required
     />
+  )
+}
+
+function Password() {
+  const [done, setDone] = useState(false)
+  const { busy, error, run } = useAction()
+  const save = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const form = event.currentTarget
+    const { current, password } = Object.fromEntries(new FormData(form)) as Record<string, string>
+    setDone(false)
+    if (await run(() => api.changePassword(current!, password!))) {
+      form.reset()
+      setDone(true)
+    }
+  }
+  return (
+    <form className="card" onSubmit={save}>
+      <h2>Password</h2>
+      <p>Changing it signs you out everywhere else.</p>
+      <div className="fields">
+        <Field
+          label="Current password"
+          name="current"
+          type="password"
+          autoComplete="current-password"
+          required
+        />
+        <Field
+          label="New password"
+          name="password"
+          type="password"
+          autoComplete="new-password"
+          minLength={12}
+          required
+        />
+      </div>
+      <ErrorText text={error} />
+      <div className="save">
+        <button className="pill dark" disabled={busy}>
+          Change password
+        </button>
+        <small role="status">{done && 'Your password is changed.'}</small>
+      </div>
+    </form>
   )
 }
 

@@ -60,18 +60,30 @@ jobs:
           # Keeps the name of the file, and lets the release use it as it is.
           archive: false
 
+  install:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: plainship-x86_64-*
+          merge-multiple: true
+      - run: sudo tests/install.sh plainship-x86_64-unknown-linux-musl.tar.gz 0.5.0
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, e2e, build]
+    needs: [test, e2e, build, install]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           pattern: plainship-*
           merge-multiple: true
       - run: sha256sum plainship-*.tar.gz > SHA256SUMS
-      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --prerelease --generate-notes plainship-*.tar.gz SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes plainship-*.tar.gz SHA256SUMS install.sh
         env:
           GH_TOKEN: ${{ github.token }}

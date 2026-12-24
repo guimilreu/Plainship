@@ -104,14 +104,19 @@ impl History {
 
     /// The latest changes of an app until a moment, from the newest.
     pub async fn events(&self, app_id: i64, until: i64) -> Result<Vec<Event>> {
-        Ok(sqlx::query_as(
+        let mut events: Vec<Event> = sqlx::query_as(
             "SELECT * FROM states WHERE app_id = ? AND at <= ? ORDER BY at DESC LIMIT ?",
         )
         .bind(app_id)
         .bind(until)
         .bind(PAGE)
         .fetch_all(&self.db)
-        .await?)
+        .await?;
+        // An app that is down, and then up but not yet trusted, crashed once.
+        events.reverse();
+        events.dedup_by(|next, event| next.state == event.state && next.reason == event.reason);
+        events.reverse();
+        Ok(events)
     }
 
     /// When something went wrong in any app, from the oldest.
@@ -173,6 +178,12 @@ mod tests {
         let crashed = [status(1, State::Crashed, Some("It ran out of memory."))];
         history.record(&crashed, 200).await.unwrap();
         assert_eq!(history.events(1, 1000).await.unwrap().len(), 3);
+
+        let mut back_up = status(1, State::Crashed, Some("It ran out of memory."));
+        back_up.up = !back_up.up;
+        history.record(&[back_up], 210).await.unwrap();
+        let events = history.events(1, 1000).await.unwrap();
+        assert_eq!((events.len(), events[0].at), (3, 130));
 
         let running = [status(1, State::Running, None)];
         history.record(&running, 131 + 90 * day).await.unwrap();

@@ -266,6 +266,8 @@ export const api = {
     request<void>('POST', '/setup', { token, email, password }),
   signIn: (email: string, password: string) =>
     request<void>('POST', '/sign-in', { email, password }),
+  changePassword: (current: string, password: string) =>
+    request<void>('PUT', '/password', { current, new: password }),
   signOut: () => request<void>('POST', '/sign-out'),
   create: (
     name: string,

@@ -48,6 +48,7 @@ pub fn router(panel: Arc<Panel>) -> Router {
     // are listed below.
     let private = Router::new()
         .route("/api/sign-out", post(account::sign_out))
+        .route("/api/password", put(account::change_password))
         .route("/api/live", get(apps::live))
         .route("/api/apps", post(apps::create))
         .route("/api/apps/{name}", get(apps::show))

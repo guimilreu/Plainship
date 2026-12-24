@@ -71,7 +71,7 @@ async function review(page: Page) {
     const found = violations.flatMap(({ id, nodes }) => nodes.map((n) => `${id}: ${n.html}`))
     expect(found, `${page.url()} in ${colorScheme} mode`).toEqual([])
   }
-  await page.setViewportSize({ width: 375, height: 812 })
+  await page.setViewportSize({ width: 360, height: 780 })
   const overflow = () => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)
   await expect.poll(overflow, `${page.url()} on a phone`).toBeLessThanOrEqual(0)
   await page.setViewportSize({ width: 1280, height: 800 })
@@ -197,6 +197,13 @@ test('from the setup link to a running app, and back to nothing', async ({ page 
   await page.getByLabel('Days to keep').fill('30')
   await page.getByRole('button', { name: 'Save', exact: true }).last().click()
   await expect(page.getByLabel('Days to keep')).toBeEnabled()
+  await page.getByLabel('Current password').fill('not this one')
+  await page.getByLabel('New password').fill('another long password')
+  await page.keyboard.press('Enter')
+  await expect(page.getByText('The current password is not right')).toBeVisible()
+  await page.getByLabel('Current password').fill('a long test password')
+  await page.keyboard.press('Enter')
+  await expect(page.getByText('Your password is changed')).toBeVisible()
   await page.reload()
   await expect(page.getByLabel('Memory above')).toHaveValue('80')
   await expect(page.getByLabel('Days to keep')).toHaveValue('30')
@@ -217,7 +224,7 @@ function startStorage(): string {
 async function signIn(page: Page) {
   await page.goto(PANEL)
   await page.getByLabel('Email').fill('owner@example.com')
-  await page.getByLabel('Password').fill('a long test password')
+  await page.getByLabel('Password').fill('another long password')
   await page.getByRole('button', { name: 'Sign in' }).click()
   await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible()
 }

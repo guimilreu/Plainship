@@ -42,9 +42,12 @@ pub async fn open_logs(dir: &Path) -> io::Result<SqlitePool> {
 }
 
 fn options(dir: &Path, file: &str) -> SqliteConnectOptions {
+    file_options(&dir.join(file)).create_if_missing(true)
+}
+
+fn file_options(file: &Path) -> SqliteConnectOptions {
     SqliteConnectOptions::new()
-        .filename(dir.join(file))
-        .create_if_missing(true)
+        .filename(file)
         // Lets the file shrink after something is deleted.
         .auto_vacuum(SqliteAutoVacuum::Incremental)
         .journal_mode(SqliteJournalMode::Wal)
@@ -60,18 +63,52 @@ async fn connect(options: SqliteConnectOptions, connections: u32) -> io::Result<
         .map_err(io::Error::other)
 }
 
+// An upgrade does not copy the usage and the logs, which are large. So their
+// structure can only grow, and an earlier version ignores what it does not know.
+
 async fn migrate_metrics(pool: &SqlitePool) -> io::Result<()> {
-    let migrator = sqlx::migrate!("migrations/metrics");
-    migrator.run(pool).await.map_err(io::Error::other)
+    let mut migrator = sqlx::migrate!("migrations/metrics");
+    migrator
+        .set_ignore_missing(true)
+        .run(pool)
+        .await
+        .map_err(io::Error::other)
 }
 
 async fn migrate_logs(pool: &SqlitePool) -> io::Result<()> {
-    let migrator = sqlx::migrate!("migrations/logs");
-    migrator.run(pool).await.map_err(io::Error::other)
+    let mut migrator = sqlx::migrate!("migrations/logs");
+    migrator
+        .set_ignore_missing(true)
+        .run(pool)
+        .await
+        .map_err(io::Error::other)
 }
 
 async fn migrate(pool: &SqlitePool) -> io::Result<()> {
     sqlx::migrate!().run(pool).await.map_err(io::Error::other)
+}
+
+/// The last change to its structure, which says which versions can read it.
+pub async fn version(file: &Path) -> io::Result<i64> {
+    let pool = connect(file_options(file), 1).await?;
+    let version = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .map_err(io::Error::other);
+    pool.close().await;
+    version
+}
+
+/// Copies a database that nobody is using, with what is still in its log.
+pub async fn copy(file: &Path, to: &Path) -> io::Result<()> {
+    let pool = connect(file_options(file), 1).await?;
+    let copied = sqlx::query("VACUUM INTO ?")
+        .bind(to.to_str())
+        .execute(&pool)
+        .await
+        .map_err(io::Error::other);
+    pool.close().await;
+    copied.map(|_| ())
 }
 
 /// Returns the stored value, or stores and returns the one given.

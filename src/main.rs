@@ -9,6 +9,7 @@ mod error;
 mod github;
 mod history;
 mod http;
+mod install;
 mod journal;
 mod logs;
 mod metrics;
@@ -19,7 +20,12 @@ mod server;
 mod settings;
 mod storage;
 
-use std::{env, io, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{
+    env, io,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+};
 
 use tokio::{
     net::TcpListener,
@@ -54,8 +60,14 @@ const USAGE: &str = "\
 Usage: plainship <command>
 
 Commands:
-  serve      Start the panel
-  version    Print the version
+  serve                Start the panel
+  version              Print the version
+
+Commands for the service, which need root:
+  install              Install this version as a service, or upgrade to it
+  upgrade [<version>]  Download a version, the latest by default, and install it
+  revert               Go back to the version before the last upgrade
+  reset-password       Give the administrator a new password
 
 Options for serve:
   --addr <host:port>   Where to listen (default: 127.0.0.1:4600)
@@ -85,6 +97,12 @@ async fn main() -> ExitCode {
             println!("{}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        ["install"] => install::install().await,
+        ["upgrade"] => install::upgrade(None).await,
+        ["upgrade", version] => install::upgrade(Some(version)).await,
+        ["revert"] => install::revert().await,
+        ["reset-password"] => reset_password(Path::new(install::DATA)).await,
+        ["reset-password", "--data", data] => reset_password(Path::new(data)).await,
         _ => return usage(),
     };
 
@@ -120,6 +138,20 @@ fn parse(args: &[&str]) -> Option<Options> {
         }
     }
     rest.is_empty().then_some(options)
+}
+
+async fn reset_password(data: &Path) -> io::Result<()> {
+    if !data.join("plainship.db").is_file() {
+        let data = data.display();
+        return Err(io::Error::other(format!("There is no panel in {data}.")));
+    }
+    let auth = Auth::new(db::open(data).await?)
+        .await
+        .map_err(io::Error::other)?;
+    let (email, password) = auth.reset_password().await.map_err(io::Error::other)?;
+    println!("Sign in with {email} and this password, then change it in the settings:\n");
+    println!("  {password}");
+    Ok(())
 }
 
 async fn serve(options: Options) -> io::Result<()> {
@@ -212,6 +244,7 @@ async fn serve(options: Options) -> io::Result<()> {
         .with_graceful_shutdown(closing.clone().cancelled_owned())
         .into_future(),
     );
+    server::notify_ready()?;
     server::serve(listener, router, async move {
         tokio::select! {
             _ = interrupt.recv() => {}

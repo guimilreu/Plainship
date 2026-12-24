@@ -1,6 +1,9 @@
 //! The HTTP server behind the panel.
 
-use std::{fs, future::Future, io, net::SocketAddr, path::Path, time::Duration};
+use std::{
+    env, fs, future::Future, io, net::SocketAddr, os::unix::net::UnixDatagram, path::Path,
+    time::Duration,
+};
 
 use axum::Router;
 use tokio::{
@@ -20,6 +23,14 @@ pub fn socket(dir: &Path, name: &str) -> io::Result<UnixListener> {
         Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
         _ => UnixListener::bind(path),
     }
+}
+
+/// Tells systemd that the start worked, so that an upgrade knows it too.
+pub fn notify_ready() -> io::Result<()> {
+    if let Some(socket) = env::var_os("NOTIFY_SOCKET") {
+        UnixDatagram::unbound()?.send_to(b"READY=1", socket)?;
+    }
+    Ok(())
 }
 
 /// Handles requests until `shutdown` resolves, then waits for in-flight

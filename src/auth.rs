@@ -132,6 +132,63 @@ impl Auth {
         Ok(session.map(|(email, _)| email))
     }
 
+    /// Every other device has to sign in again.
+    pub async fn change_password(
+        &self,
+        ip: IpAddr,
+        session: &str,
+        current: &str,
+        new: &str,
+    ) -> Result<()> {
+        valid_password(new)?;
+        self.attempts.check(ip)?;
+        let (id, password_hash): (i64, String) = sqlx::query_as(
+            "SELECT users.id, users.password_hash FROM sessions
+             JOIN users ON users.id = sessions.user_id WHERE sessions.token_hash = ?",
+        )
+        .bind(hash(session).as_slice())
+        .fetch_one(&self.db)
+        .await?;
+        if current.len() > MAX_PASSWORD || !self.verify_password(current, password_hash).await? {
+            self.attempts.failed(ip);
+            return Err(Error::Invalid("The current password is not right.".into()));
+        }
+        self.attempts.succeeded(ip);
+        self.set_password(id, new, Some(session)).await
+    }
+
+    /// For someone who can no longer sign in, but controls the server.
+    pub async fn reset_password(&self) -> Result<(String, String)> {
+        let user: Option<(i64, String)> = sqlx::query_as("SELECT id, email FROM users LIMIT 1")
+            .fetch_optional(&self.db)
+            .await?;
+        let Some((id, email)) = user else {
+            return Err(Error::Conflict(
+                "There is no account yet. Restart Plainship to get a setup link.".into(),
+            ));
+        };
+        let password = token()?[..24].to_owned();
+        self.set_password(id, &password, None).await?;
+        Ok((email, password))
+    }
+
+    async fn set_password(&self, user_id: i64, new: &str, keep: Option<&str>) -> Result<()> {
+        let password_hash = self.hash_password(new).await?;
+        let mut tx = self.db.begin().await?;
+        sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+            .bind(password_hash)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM sessions WHERE user_id = ? AND token_hash IS NOT ?")
+            .bind(user_id)
+            .bind(keep.map(|session| hash(session).to_vec()))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn sign_out(&self, token: &str) -> Result<()> {
         sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
             .bind(hash(token).as_slice())
@@ -280,6 +337,30 @@ mod tests {
         let setup = auth.setup_token().unwrap();
         let session = auth.set_up(IP, &setup, EMAIL, PASSWORD).await.unwrap();
         (auth, session)
+    }
+
+    #[tokio::test]
+    async fn a_new_password_ends_the_other_sessions() {
+        let auth = Auth::new(test_pool().await).await.unwrap();
+        let setup = auth.setup_token().unwrap();
+        let other = auth.set_up(IP, &setup, EMAIL, PASSWORD).await.unwrap();
+        let mine = auth.sign_in(IP, EMAIL, PASSWORD).await.unwrap();
+        let new = "a completely new one";
+        let wrong = auth.change_password(IP, &mine, "not the one", new).await;
+        assert!(matches!(wrong, Err(Error::Invalid(_))));
+        assert!(auth.session(&other).await.unwrap().is_some());
+
+        let changed = auth.change_password(IP, &mine, PASSWORD, new).await;
+        changed.unwrap();
+        assert!(auth.session(&mine).await.unwrap().is_some());
+        assert!(auth.session(&other).await.unwrap().is_none());
+        assert!(auth.sign_in(IP, EMAIL, PASSWORD).await.is_err());
+        auth.sign_in(IP, EMAIL, new).await.unwrap();
+
+        let (email, password) = auth.reset_password().await.unwrap();
+        assert_eq!(email, EMAIL);
+        assert!(auth.session(&mine).await.unwrap().is_none());
+        auth.sign_in(IP, EMAIL, &password).await.unwrap();
     }
 
     #[tokio::test]

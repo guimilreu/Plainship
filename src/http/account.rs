@@ -83,6 +83,26 @@ pub async fn sign_out(
 }
 
 #[derive(Deserialize)]
+pub struct NewPassword {
+    current: String,
+    new: String,
+}
+
+pub async fn change_password(
+    State(panel): State<Arc<Panel>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(password): Json<NewPassword>,
+) -> Result<StatusCode> {
+    let session = token(&headers).unwrap_or_default();
+    panel
+        .auth
+        .change_password(peer.ip(), session, &password.current, &password.new)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
 pub struct PanelDomain {
     domain: Option<String>,
 }

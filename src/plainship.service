@@ -1,0 +1,46 @@
+# Written by `plainship install`, which replaces it on every upgrade.
+# To change something, run `systemctl edit plainship`.
+
+[Unit]
+Description=Plainship
+Documentation=https://github.com/guimilreu/Plainship
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=notify
+User=plainship
+SupplementaryGroups=docker
+ExecStart=/usr/local/bin/plainship serve --data /var/lib/plainship
+Restart=always
+RestartSec=2
+# A new version can have a lot of data to convert.
+TimeoutStartSec=300
+TimeoutStopSec=90
+
+# Whoever controls Docker controls the server, so this does not contain a
+# break-in. It makes a smaller mistake harder to use.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/plainship
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
