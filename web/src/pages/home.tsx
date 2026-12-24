@@ -42,7 +42,7 @@ function Tile({ app }: { app: AppStatus }) {
       <AppIcon app={app} />
       <span className="names">
         <strong>{app.name}</strong>
-        <small>{shortImage(app.image)}</small>
+        <small>{app.domains[0] ?? shortImage(app.image)}</small>
       </span>
       <span className="facts">
         <StateLabel state={app.state} />
@@ -52,7 +52,7 @@ function Tile({ app }: { app: AppStatus }) {
   )
 }
 
-function Summary({ overview: { docker_error, apps } }: { overview: Overview }) {
+function Summary({ overview: { docker_error, proxy_error, apps } }: { overview: Overview }) {
   const troubled = apps.filter(needsAttention)
   const deploying = apps.find((app) => app.state === 'deploying')
   const running = apps.filter((app) => app.state === 'running').length
@@ -64,6 +64,13 @@ function Summary({ overview: { docker_error, apps } }: { overview: Overview }) {
         <p data-clear className="small">
           {docker_error}
         </p>
+      </Message>
+    )
+  }
+  if (proxy_error) {
+    return (
+      <Message pose="crashed" title="Domains are not working">
+        <p data-clear>{proxy_error}</p>
       </Message>
     )
   }

@@ -1,4 +1,4 @@
-import { MoonIcon, PlusIcon, SignOutIcon, SquaresFourIcon, SunIcon } from '@phosphor-icons/react'
+import { GearSixIcon, MoonIcon, PlusIcon, SignOutIcon, SquaresFourIcon, SunIcon } from '@phosphor-icons/react'
 import type { ReactNode } from 'react'
 import { Link, useRoute } from 'wouter'
 import { api } from './api'
@@ -14,6 +14,7 @@ interface Props {
 export function Layout({ onSignedOut, children }: Props) {
   const { connected, overview } = useLive()
   const [adding] = useRoute('/new')
+  const [settings] = useRoute('/settings')
   const { run } = useAction()
   const signOut = async () => {
     if (await run(api.signOut)) onSignedOut()
@@ -27,9 +28,9 @@ export function Layout({ onSignedOut, children }: Props) {
           <span>Plainship</span>
         </Link>
         <nav aria-label="Main">
-          <Link href="/" className="pill" aria-current={adding ? undefined : 'page'}>
+          <Link href="/" className="pill" aria-label="Apps" aria-current={adding || settings ? undefined : 'page'}>
             <SquaresFourIcon weight="fill" />
-            Apps
+            <span>Apps</span>
           </Link>
           <Link
             href="/new"
@@ -41,6 +42,15 @@ export function Layout({ onSignedOut, children }: Props) {
           </Link>
         </nav>
         <div className="row end">
+          <Link
+            href="/settings"
+            className="pill icon"
+            aria-label="Settings"
+            title="Settings"
+            aria-current={settings ? 'page' : undefined}
+          >
+            <GearSixIcon weight="fill" />
+          </Link>
           <ThemeButton />
           <button className="pill icon" onClick={signOut} aria-label="Sign out" title="Sign out">
             <SignOutIcon weight="bold" />

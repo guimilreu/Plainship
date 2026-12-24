@@ -51,13 +51,13 @@ flowchart LR
   Builder --> Docker
   Docker --> Apps[App and database containers]
   Internet --> Proxy[Caddy] --> Apps
-  Panel -->|admin API| Proxy
+  Panel -->|routes| Proxy
 ```
 
 - **Rust** produces one static binary with the web UI embedded in it.
 - **SQLite** stores state, so there is no database server to run or upgrade.
-- **Caddy** runs in its own container. Restarting or upgrading Plainship must not interrupt app traffic.
-- **Plain Docker, not Swarm.** A deploy starts the new container, waits for it to be healthy, switches the proxy, then stops the old one.
+- **Caddy** runs in its own container. Restarting or upgrading Plainship must not interrupt app traffic. Its admin API can change every route, so it is never on the network that apps use: Plainship runs commands inside the container instead.
+- **Plain Docker, not Swarm.** A deploy starts the new container, waits for it to be healthy, switches the proxy, then stops the old one. The switch replaces a file that the route reads, because reloading Caddy can close a connection that a visitor is about to use.
 
 ## Security rules
 
@@ -75,7 +75,7 @@ A state is always written as a word, never shown by color alone.
 
 | State | Entered when |
 |---|---|
-| Running | The container is up and its health check passes |
+| Running | The container is up, after its health check passed |
 | Deploying | A new version is being built or started |
 | Rolling back | A previous version is being restored |
 | High memory or CPU | A threshold is crossed while the app still runs |
@@ -165,5 +165,6 @@ A dependency is added in the commit that first uses it.
 | HTTP server | `axum`, on `tokio` | Widely used and maintained |
 | Docker API | `bollard` | Most complete Docker client for Rust; community maintained |
 | Storage | SQLite through `sqlx` | Built-in migrations and checked queries |
+| Secrets at rest | `chacha20poly1305` | Pure Rust, from RustCrypto |
 | Builds without a Dockerfile | Railpack | Nixpacks is in maintenance mode and recommends it as the replacement |
 | Web UI | React, TypeScript, Vite | Build-time only; the output is embedded in the binary |

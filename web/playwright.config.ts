@@ -7,6 +7,7 @@ export default defineConfig({
   workers: 1,
   use: {
     channel: 'chrome',
+    actionTimeout: 10_000,
     trace: 'retain-on-failure',
   },
 })

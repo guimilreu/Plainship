@@ -1,7 +1,7 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { AxeBuilder } from '@axe-core/playwright'
 import { type Page, expect, test } from '@playwright/test'
 
@@ -12,7 +12,8 @@ let server: ChildProcess
 let setupUrl: string
 
 test.beforeAll(async () => {
-  server = spawn('../target/debug/plainship', ['serve', '--addr', '127.0.0.1:4611', '--data', data])
+  const ports = ['--addr', '127.0.0.1:4611', '--http-port', '4612', '--https-port', '4613']
+  server = spawn('../target/debug/plainship', ['serve', '--data', data, ...ports])
   setupUrl = await new Promise((resolve, reject) => {
     let output = ''
     server.stderr!.on('data', (chunk) => {
@@ -27,10 +28,19 @@ test.beforeAll(async () => {
 test.afterAll(() => {
   server.kill()
   // A test that failed midway leaves its app running.
-  const filter = `name=plainship-${NAME}-`
-  const left = execFileSync('docker', ['ps', '-aq', '--filter', filter], { encoding: 'utf8' })
-  const ids = left.split('\n').filter(Boolean)
-  if (ids.length) execFileSync('docker', ['rm', '-f', ...ids])
+  const format = '{{.Names}} {{.Label "plainship.proxy"}}'
+  const all = execFileSync('docker', ['ps', '-a', '--format', format], { encoding: 'utf8' })
+  for (const line of all.split('\n')) {
+    const container = line.split(' ')[0]!
+    const isProxy = line.includes(basename(data))
+    if (isProxy || container.startsWith(`plainship-${NAME}-`)) {
+      execFileSync('docker', ['rm', '-f', container])
+    }
+    if (isProxy) {
+      const volume = container.replace('proxy', 'certificates')
+      execFileSync('docker', ['volume', 'rm', volume])
+    }
+  }
   rmSync(data, { recursive: true })
 })
 
@@ -75,6 +85,35 @@ test('from the setup link to a running app, and back to nothing', async ({ page 
   await expect(page.getByRole('list', { name: `Logs of ${NAME}` })).toContainText('nginx')
   await review(page)
 
+  await page.getByRole('link', { name: 'Domains' }).click()
+  await page.getByLabel('Domain', { exact: true }).fill(`https://${NAME}.localhost/menu`)
+  await review(page)
+  await page.getByRole('button', { name: 'Add domain' }).click()
+  await expect(page.getByText('Secured with HTTPS')).toBeVisible({ timeout: 60_000 })
+  await expect(page.getByRole('link', { name: 'Visit' })).toHaveAttribute(
+    'href',
+    `https://${NAME}.localhost`,
+  )
+  await review(page)
+
+  await page.getByRole('link', { name: 'Environment' }).click()
+  const name = page.getByLabel('Name of variable 1')
+  await name.evaluate((input) => {
+    const clipboardData = new DataTransfer()
+    clipboardData.setData('text', '# comment\nTOKEN="a b"\nexport MODE=fast # why\n')
+    input.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true }))
+  })
+  await expect(page.getByLabel('Value of TOKEN')).toHaveValue('a b')
+  await expect(page.getByLabel('Value of MODE')).toHaveValue('fast')
+  await review(page)
+  await page.getByRole('button', { name: 'Save' }).click()
+  await expect(page.getByRole('heading', { name: `Deploying ${NAME}` })).toBeVisible()
+  await expect(page.getByRole('heading', { name: `${NAME} is running` })).toBeVisible({
+    timeout: 60_000,
+  })
+  await page.reload()
+  await expect(page.getByLabel('Value of MODE')).toHaveValue('fast')
+
   await page.getByRole('button', { name: 'Stop' }).click()
   await expect(page.getByRole('heading', { name: `${NAME} is stopped` })).toBeVisible({
     timeout: 30_000,
@@ -88,13 +127,21 @@ test('from the setup link to a running app, and back to nothing', async ({ page 
   await review(page)
   await page.getByRole('link', { name: NAME }).click()
 
-  await page.getByRole('link', { name: 'Settings' }).click()
+  await page.getByRole('link', { name: 'Settings' }).last().click()
+  await page.getByLabel('CPU cores').fill('0.5')
+  await page.getByRole('button', { name: 'Save' }).click()
+  await page.reload()
+  await expect(page.getByLabel('CPU cores')).toHaveValue('0.5')
   await page.getByRole('button', { name: 'Delete app' }).click()
   await review(page)
   await page.getByRole('button', { name: `Yes, delete ${NAME}` }).click()
   await expect(page.getByRole('heading', { name: 'Launch your first app' })).toBeVisible({
     timeout: 30_000,
   })
+
+  await page.getByRole('link', { name: 'Settings' }).click()
+  await expect(page.getByRole('heading', { name: 'Address of this panel' })).toBeVisible()
+  await review(page)
 
   await page.getByRole('button', { name: 'Sign out' }).click()
   await expect(page.getByRole('heading', { name: 'Welcome back' })).toBeVisible()

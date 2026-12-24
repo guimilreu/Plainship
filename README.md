@@ -3,7 +3,7 @@
 [![CI](https://github.com/guimilreu/Plainship/actions/workflows/ci.yml/badge.svg)](https://github.com/guimilreu/Plainship/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-Plainship is a self-hosted panel for running apps on your own server. Choose a Docker image, and Plainship runs it, keeps it up, and tells you what happened when it goes down. Building from GitHub, domains with HTTPS, metrics, and databases are [on the way](#roadmap).
+Plainship is a self-hosted panel for running apps on your own server. Choose a Docker image and a domain, and Plainship runs it, gives it HTTPS, updates it without downtime, and tells you what happened when it goes down. Building from GitHub, metrics, and databases are [on the way](#roadmap).
 
 It is free, all of it: no paid plan, no locked features, no project limit.
 
@@ -13,7 +13,7 @@ It is free, all of it: no paid plan, no locked features, no project limit.
 </picture>
 
 > [!WARNING]
-> **Plainship is young.** Version 0.1.0 runs Docker images and shows their state and logs. It does not serve domains yet, and the panel has no HTTPS of its own, so do not expose it to the internet.
+> **Plainship is young.** It runs Docker images and serves them on your domains. There are no backups or upgrades yet, so use it for experiments, not for something you would miss.
 
 **Contents:** [Try it](#try-it) · [Why](#why) · [Features](#features) · [Comparison](#how-it-compares-with-easypanel) · [How it works](#how-it-works) · [Security](#security) · [Roadmap](#roadmap) · [Development](#development) · [Contributing](#contributing) · [FAQ](#faq)
 
@@ -32,7 +32,7 @@ It prints a link to create your account. The panel listens only on the server it
 ssh -L 4600:127.0.0.1:4600 you@your-server
 ```
 
-There is no installer yet. It comes with 0.9.0.
+Then point a domain to the server and add it to your app. The panel can have a domain too, in its settings. There is no installer yet; it comes with 0.9.0.
 
 ## Why
 
@@ -54,8 +54,10 @@ Plainship is built around four commitments:
 
 **Available now**
 
-- Run any public Docker image, with a memory limit
-- Update an app and keep the old version if the new one does not stay up
+- Run any public Docker image, with limits for memory and CPU
+- Put it on your own domains, with HTTPS certificates that are issued and renewed for you
+- Update it without losing a request: visitors move to the new version once it answers, and never if it does not
+- Set environment variables, encrypted on disk
 - See what crashed and why, such as running out of memory, while Plainship starts it again
 - Follow and filter logs live
 - Dark mode, phones, keyboards, and screen readers
@@ -64,8 +66,7 @@ Plainship is built around four commitments:
 
 | | |
 |---|---|
-| Deploy | GitHub, push to deploy, Dockerfile or automatic builds, rollback, encrypted environment variables, health checks |
-| Networking | Your domains, with automatic HTTPS and no downtime between versions |
+| Deploy | GitHub, push to deploy, Dockerfile or automatic builds, rollback |
 | Observe | CPU, memory, disk, and network with history, log search, alerts by email and webhook, and Rewind: the whole panel as it was at an earlier moment |
 | Data | PostgreSQL, Redis, volumes, and scheduled backups that are verified and can be restored |
 
@@ -112,7 +113,7 @@ flowchart LR
 | Proxy and HTTPS | Caddy, in its own container | Your apps stay online while Plainship restarts or upgrades |
 | Builds without a Dockerfile | Railpack | Detects the language and builds the image |
 
-The proxy and the builds are not there yet. The reasoning and the risks are in the [plan](docs/PLAN.md#architecture).
+The builds are not there yet. The reasoning and the risks are in the [plan](docs/PLAN.md#architecture).
 
 ## Security
 
@@ -133,8 +134,8 @@ Each milestone is a release that is useful on its own. It ships when it is demon
 | Release | Goal | Status |
 |---|---|---|
 | 0.1.0 | **Run an image:** sign in, deploy a Docker image, watch its logs | **Released** |
-| 0.2.0 | **Serve it:** domains, HTTPS, deploys without downtime | Next |
-| 0.3.0 | **Build from source:** GitHub, push to deploy, rollback | Planned |
+| 0.2.0 | **Serve it:** domains, HTTPS, deploys without downtime | **Released** |
+| 0.3.0 | **Build from source:** GitHub, push to deploy, rollback | Next |
 | 0.4.0 | **See everything:** metrics, log search, rewind, alerts | Planned |
 | 0.5.0 | **Keep data safe:** databases, volumes, backups, restore | Planned |
 | 0.9.0 | **Release candidate:** installer, upgrades, documentation, security review | Planned |
@@ -193,7 +194,7 @@ Contributions are accepted under the project's license.
 ## FAQ
 
 **Can I use it now?**
-For experiments, yes. For production, wait for 0.9.0: domains, HTTPS, and backups are not there yet. Watch the repository's releases to follow along.
+For experiments, yes. For production, wait for 0.9.0: backups and upgrades are not there yet. Watch the repository's releases to follow along.
 
 **Will there be a paid version?**
 No. There is no paid plan and no feature reserved for one.
@@ -202,7 +203,7 @@ No. There is no paid plan and no feature reserved for one.
 A Linux server with Docker, on x86-64 or ARM64. Exact requirements will be published with the first release, once they have been measured.
 
 **Will my apps go down if Plainship stops?**
-They should not. Apps and the proxy run in their own containers, separate from the panel. Upgrading Plainship without interrupting a running app is a requirement for 1.0.0.
+No. Apps and the proxy run in their own containers, separate from the panel. Upgrading Plainship without interrupting a running app is a requirement for 1.0.0.
 
 **Why not Kubernetes?**
 Plainship is for people with one server. Plain Docker is enough for that, and much easier to understand when something goes wrong.

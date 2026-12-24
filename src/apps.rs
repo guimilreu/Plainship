@@ -503,8 +503,14 @@ impl Apps {
     pub async fn add_domain(&self, app: &App, domain: &str) -> Result<()> {
         let domain = normalize_domain(domain)?;
         let current = self.current_deploys().await?.remove(&app.id);
-        if current.is_some_and(|deploy| deploy.port.is_none()) {
-            return Err(no_port());
+        // Versions from before domains existed did not record their port.
+        if let Some(deploy) = current.filter(|deploy| deploy.port.is_none()) {
+            let port = self.engine.exposed_port(&deploy.image).await?;
+            sqlx::query("UPDATE deploys SET port = ? WHERE id = ?")
+                .bind(port.ok_or_else(no_port)?)
+                .bind(deploy.id)
+                .execute(&self.db)
+                .await?;
         }
         self.insert_domain(Some(app.id), &domain).await?;
         self.changed.notify_one();

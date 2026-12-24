@@ -1,5 +1,6 @@
 import { type FormEvent, useState } from 'react'
 import { api } from '../api'
+import { ErrorText, Field } from '../form'
 import { useAction, useTitle } from '../hooks'
 import { Panel } from '../panel'
 
@@ -41,27 +42,25 @@ export function Account({ setup, onDone }: { setup: boolean; onDone: () => void 
         <form className="account" onSubmit={submit}>
           <h1>{setup ? 'Your server is ready for takeoff' : 'Welcome back'}</h1>
           {setup && <p>Create your account. It is the only one that can open this panel.</p>}
-          <label className="field">
-            Email
-            <input name="email" type="email" autoComplete="username" required autoFocus />
-          </label>
-          <label className="field">
-            Password
-            <input
-              name="password"
-              type="password"
-              autoComplete={setup ? 'new-password' : 'current-password'}
-              minLength={setup ? 12 : undefined}
-              maxLength={256}
-              required
-            />
-            {setup && <small>At least 12 characters.</small>}
-          </label>
-          {error && (
-            <p className="error" role="alert">
-              {error}
-            </p>
-          )}
+          <Field
+            label="Email"
+            name="email"
+            type="email"
+            autoComplete="username"
+            required
+            autoFocus
+          />
+          <Field
+            label="Password"
+            hint={setup ? 'At least 12 characters.' : undefined}
+            name="password"
+            type="password"
+            autoComplete={setup ? 'new-password' : 'current-password'}
+            minLength={setup ? 12 : undefined}
+            maxLength={256}
+            required
+          />
+          <ErrorText text={error} />
           <button className="pill dark" disabled={busy}>
             {setup ? 'Create account' : 'Sign in'}
           </button>

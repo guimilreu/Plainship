@@ -1,6 +1,7 @@
 import {
   ArrowClockwiseIcon,
   ArrowLeftIcon,
+  ArrowSquareOutIcon,
   CheckIcon,
   HourglassIcon,
   MagnifyingGlassIcon,
@@ -8,14 +9,15 @@ import {
   StopIcon,
   XIcon,
 } from '@phosphor-icons/react'
-import { type FormEvent, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Link, useLocation } from 'wouter'
-import { type AppStatus, type Deploy, api } from '../api'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Link } from 'wouter'
+import { type AppDetails, type AppStatus, api } from '../api'
 import { useAction, useLive, useLogs, useTitle } from '../hooks'
 import { Panel } from '../panel'
+import { Domains, Environment, Settings } from './app-settings'
 import { STEPS, ago, headline, poseOf, shortImage, time } from '../status'
 
-const TABS = ['logs', 'deploys', 'settings'] as const
+const TABS = ['logs', 'deploys', 'domains', 'environment', 'settings'] as const
 type Tab = (typeof TABS)[number]
 
 export function AppPage({ name, tab = 'logs' }: { name: string; tab?: string }) {
@@ -63,8 +65,8 @@ export function AppPage({ name, tab = 'logs' }: { name: string; tab?: string }) 
         </nav>
         <div className="sheet">
           {current === 'logs' && <Logs app={app} />}
-          {current === 'deploys' && <Deploys app={app} />}
-          {current === 'settings' && <Settings app={app} />}
+          {current === 'environment' && <Environment app={app} />}
+          {current !== 'logs' && current !== 'environment' && <WithDetails app={app} tab={current} />}
         </div>
       </div>
     </>
@@ -96,6 +98,17 @@ function Situation({ app }: { app: AppStatus }) {
         : shortImage(app.image)
       actions = (
         <>
+          {app.domains[0] && (
+            <a
+              className="pill hot"
+              href={`https://${app.domains[0]}`}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <ArrowSquareOutIcon weight="bold" />
+              Visit
+            </a>
+          )}
           {restart}
           {stop}
         </>
@@ -105,7 +118,9 @@ function Situation({ app }: { app: AppStatus }) {
       text = app.step ? `${STEPS[app.step]}.` : 'Getting ready.'
       break
     case 'stopped':
-      text = 'It uses no memory or CPU until you start it.'
+      text = app.reason
+        ? `The last deploy failed. ${app.reason}`
+        : 'It uses no memory or CPU until you start it.'
       actions = (
         <button className="pill hot" disabled={busy} onClick={() => run(() => api.start(name))}>
           <PlayIcon weight="fill" />
@@ -216,16 +231,24 @@ function Highlight({ text, query }: { text: string; query: string }) {
   )
 }
 
-function Deploys({ app }: { app: AppStatus }) {
-  const [deploys, setDeploys] = useState<Deploy[] | null>(null)
+function WithDetails({ app, tab }: { app: AppStatus; tab: 'deploys' | 'domains' | 'settings' }) {
+  const [details, setDetails] = useState<AppDetails | null>(null)
   const { error, run } = useAction()
+  const { name } = app
+  const refresh = useCallback(() => {
+    run(async () => setDetails(await api.show(name)))
+  }, [name, run])
   const status = `${app.deploy?.id} ${app.deploy?.status}`
-  useEffect(() => {
-    run(async () => setDeploys((await api.show(app.name)).deploys))
-  }, [app.name, status, run])
+  useEffect(refresh, [status, refresh])
 
-  if (error) return <p className="empty">{error}</p>
-  if (!deploys) return <div className="list" aria-busy="true" />
+  if (!details) return error ? <p className="empty">{error}</p> : <div aria-busy="true" />
+  const props = { app, details, refresh }
+  if (tab === 'domains') return <Domains {...props} />
+  if (tab === 'settings') return <Settings {...props} />
+  return <Deploys details={details} />
+}
+
+function Deploys({ details: { deploys } }: { details: AppDetails }) {
   const live = deploys.find((deploy) => deploy.status === 'succeeded')
   return (
     <ol className="list">
@@ -255,74 +278,5 @@ function Deploys({ app }: { app: AppStatus }) {
         </li>
       ))}
     </ol>
-  )
-}
-
-function Settings({ app }: { app: AppStatus }) {
-  const [, navigate] = useLocation()
-  const update = useAction()
-  const removal = useAction()
-  const [image, setImage] = useState(app.image)
-  const [confirming, setConfirming] = useState(false)
-  const deploying = app.state === 'deploying'
-
-  const deploy = (event: FormEvent) => {
-    event.preventDefault()
-    update.run(() => api.deploy(app.name, image))
-  }
-  const remove = async () => {
-    if (await removal.run(() => api.remove(app.name))) navigate('/')
-  }
-
-  return (
-    <div className="settings">
-      <form className="card" onSubmit={deploy}>
-        <h2>Image</h2>
-        <label className="field">
-          Docker image
-          <input
-            value={image}
-            onChange={(event) => setImage(event.target.value)}
-            autoCapitalize="none"
-            spellCheck={false}
-            required
-          />
-          <small>The current version keeps running until the new one is ready.</small>
-        </label>
-        {update.error && (
-          <p className="error" role="alert">
-            {update.error}
-          </p>
-        )}
-        <button className="pill dark" disabled={update.busy || deploying}>
-          Deploy this image
-        </button>
-      </form>
-      <section className="card">
-        <h2>Delete {app.name}</h2>
-        <p>This stops the app and removes it, together with its logs. It cannot be undone.</p>
-        {removal.error && (
-          <p className="error" role="alert">
-            {removal.error}
-          </p>
-        )}
-        <div className="row">
-          {confirming ? (
-            <>
-              <button className="pill danger" onClick={remove} disabled={removal.busy}>
-                Yes, delete {app.name}
-              </button>
-              <button className="pill" onClick={() => setConfirming(false)} autoFocus>
-                Keep it
-              </button>
-            </>
-          ) : (
-            <button className="pill" onClick={() => setConfirming(true)} disabled={deploying}>
-              Delete app
-            </button>
-          )}
-        </div>
-      </section>
-    </div>
   )
 }
