@@ -11,10 +11,13 @@ use tokio::{
 };
 
 use crate::{
+    alerts::Alerts,
     apps::{App, Apps, Deploy, Step, crash_reason},
     db::now,
     docker::{Container, Engine},
     error::Result,
+    history::History,
+    metrics::{Metrics, SERVER, Usage},
 };
 
 /// An app that crashes in a loop is "running" for a moment between crashes.
@@ -22,10 +25,13 @@ use crate::{
 const RECOVERY_SECONDS: i64 = 10;
 const REFRESH: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
+#[sqlx(rename_all = "snake_case")]
 pub enum State {
     Running,
+    /// It works, but it is close to running out of memory or CPU.
+    HighUsage,
     Deploying,
     DeployFailed,
     Crashed,
@@ -40,6 +46,8 @@ pub struct Crash {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AppStatus {
+    #[serde(skip)]
+    pub id: i64,
     pub name: String,
     pub image: String,
     /// `owner/name` on GitHub, when it is built from code.
@@ -53,6 +61,7 @@ pub struct AppStatus {
     pub reason: Option<String>,
     /// Set while a deploy is in progress.
     pub step: Option<Step>,
+    pub usage: Option<Usage>,
     pub last_crash: Option<Crash>,
     pub deploy: Option<Deploy>,
     pub domains: Vec<String>,
@@ -65,130 +74,203 @@ pub struct Overview {
     pub docker_error: Option<String>,
     /// Set when domains are not being served.
     pub proxy_error: Option<String>,
+    /// Set when the server is running out of something.
+    pub server_problem: Option<String>,
+    /// What the whole server uses.
+    pub usage: Option<Usage>,
     pub apps: Vec<AppStatus>,
 }
 
-pub async fn watch(engine: Engine, apps: Apps, overview: watch::Sender<Overview>) {
-    let mut recovered = false;
-    let mut crashes = HashMap::new();
-    loop {
-        let result = follow(&engine, &apps, &overview, &mut crashes, &mut recovered).await;
-        if let Err(err) = result {
-            overview.send_if_modified(|current| {
-                let message = Some(err.to_string());
-                let changed = current.docker_error != message;
-                current.docker_error = message;
+#[derive(Clone)]
+pub struct Monitor {
+    pub engine: Engine,
+    pub apps: Apps,
+    pub metrics: Metrics,
+    pub history: History,
+    pub alerts: Alerts,
+}
+
+impl Monitor {
+    pub async fn watch(self, overview: watch::Sender<Overview>) {
+        let mut recovered = false;
+        let mut crashes = HashMap::new();
+        loop {
+            let result = self.follow(&overview, &mut crashes, &mut recovered).await;
+            if let Err(err) = result {
+                overview.send_if_modified(|current| {
+                    let message = Some(err.to_string());
+                    let changed = current.docker_error != message;
+                    current.docker_error = message;
+                    changed
+                });
+                self.tell(&overview).await;
+            }
+            sleep(Duration::from_secs(2)).await;
+        }
+    }
+
+    async fn follow(
+        &self,
+        overview: &watch::Sender<Overview>,
+        crashes: &mut HashMap<i64, Crash>,
+        recovered: &mut bool,
+    ) -> Result<()> {
+        if !*recovered {
+            self.apps.recover().await?;
+            *recovered = true;
+        }
+        let mut events = Box::pin(self.engine.events());
+        let mut refresh = interval(REFRESH);
+        loop {
+            tokio::select! {
+                event = events.next() => {
+                    // The stream ends when Docker restarts.
+                    let Some(event) = event.transpose()? else { return Ok(()) };
+                    if event.action.as_deref() == Some("die") {
+                        let at = event.time.unwrap_or_else(now);
+                        self.record_crash(event.actor.and_then(|a| a.id), at, crashes).await?;
+                    }
+                }
+                () = self.apps.changed.notified() => {}
+                _ = refresh.tick() => {}
+            }
+            let current = self.describe(crashes).await?;
+            if let Err(err) = self.history.record(&current.apps, now()).await {
+                eprintln!("error: could not record the state of the apps: {err}");
+            }
+            overview.send_if_modified(|previous| {
+                let changed = *previous != current;
+                *previous = current;
                 changed
             });
+            self.tell(overview).await;
         }
-        sleep(Duration::from_secs(2)).await;
     }
-}
 
-async fn follow(
-    engine: &Engine,
-    apps: &Apps,
-    overview: &watch::Sender<Overview>,
-    crashes: &mut HashMap<i64, Crash>,
-    recovered: &mut bool,
-) -> Result<()> {
-    if !*recovered {
-        apps.recover().await?;
-        *recovered = true;
+    async fn tell(&self, overview: &watch::Sender<Overview>) {
+        let overview = overview.borrow().clone();
+        if let Err(err) = self.alerts.update(&overview, &self.apps, now()).await {
+            eprintln!("error: could not check for alerts: {err}");
+        }
     }
-    let mut events = Box::pin(engine.events());
-    let mut refresh = interval(REFRESH);
-    loop {
-        tokio::select! {
-            event = events.next() => {
-                // The stream ends when Docker restarts.
-                let Some(event) = event.transpose()? else { return Ok(()) };
-                if event.action.as_deref() == Some("die") {
-                    let at = event.time.unwrap_or_else(now);
-                    record_crash(engine, apps, event.actor.and_then(|a| a.id), at, crashes).await?;
+
+    async fn record_crash(
+        &self,
+        container_id: Option<String>,
+        at: i64,
+        crashes: &mut HashMap<i64, Crash>,
+    ) -> Result<()> {
+        let Some(id) = container_id else {
+            return Ok(());
+        };
+        let Some(container) = self.engine.container(&id).await? else {
+            return Ok(());
+        };
+        // Containers also die when someone stops, replaces, or deletes the app.
+        let current = self.apps.current_deploys().await?.remove(&container.app_id);
+        if current.is_none_or(|deploy| deploy.id != container.deploy_id) {
+            return Ok(());
+        }
+        let app = self
+            .apps
+            .list()
+            .await?
+            .into_iter()
+            .find(|app| app.id == container.app_id);
+        let Some(app) = app.filter(|app| !app.stopped) else {
+            return Ok(());
+        };
+        let reason = crash_reason(container.exit_code, container.out_of_memory, app.memory_mb);
+        crashes.insert(app.id, Crash { at, reason });
+        Ok(())
+    }
+
+    async fn describe(&self, crashes: &HashMap<i64, Crash>) -> Result<Overview> {
+        let apps = &self.apps;
+        let containers = self.engine.containers().await?;
+        let mut latest = apps.latest_deploys(i64::MAX).await?;
+        let current = apps.current_deploys().await?;
+        let mut domains = apps.all_domains().await?;
+        let list = apps
+            .list()
+            .await?
+            .into_iter()
+            .map(|app| {
+                let container = current
+                    .get(&app.id)
+                    .and_then(|deploy| containers.iter().find(|c| c.deploy_id == deploy.id));
+                let deploy = latest.remove(&app.id);
+                let crash = crashes.get(&app.id);
+                let (mut state, mut reason) = state(&app, container, deploy.as_ref(), crash, now());
+                if state == State::Running
+                    && let Some(problem) = self.metrics.problem(app.id)
+                {
+                    (state, reason) = (State::HighUsage, Some(problem));
                 }
-            }
-            () = apps.changed.notified() => {}
-            _ = refresh.tick() => {}
-        }
-        let current = describe(engine, apps, crashes).await?;
-        overview.send_if_modified(|previous| {
-            let changed = *previous != current;
-            *previous = current;
-            changed
-        });
+                AppStatus {
+                    id: app.id,
+                    step: apps.step(app.id),
+                    domains: domains.remove(&app.id).unwrap_or_default(),
+                    name: app.name,
+                    image: app.image,
+                    repo: app.repo,
+                    branch: app.branch,
+                    memory_mb: app.memory_mb,
+                    state,
+                    up: container.is_some_and(|container| container.running),
+                    reason,
+                    usage: self.metrics.latest(app.id),
+                    last_crash: crash.cloned(),
+                    deploy,
+                    created_at: app.created_at,
+                }
+            })
+            .collect();
+        Ok(Overview {
+            docker_error: None,
+            proxy_error: apps.proxy.problem(),
+            server_problem: self.metrics.problem(SERVER),
+            usage: self.metrics.latest(SERVER),
+            apps: list,
+        })
     }
-}
 
-async fn record_crash(
-    engine: &Engine,
-    apps: &Apps,
-    container_id: Option<String>,
-    at: i64,
-    crashes: &mut HashMap<i64, Crash>,
-) -> Result<()> {
-    let Some(id) = container_id else {
-        return Ok(());
-    };
-    let Some(container) = engine.container(&id).await? else {
-        return Ok(());
-    };
-    // Containers also die when someone stops, replaces, or deletes the app.
-    let current = apps.current_deploys().await?.remove(&container.app_id);
-    if current.is_none_or(|deploy| deploy.id != container.deploy_id) {
-        return Ok(());
-    }
-    let app = apps
-        .list()
-        .await?
-        .into_iter()
-        .find(|app| app.id == container.app_id);
-    let Some(app) = app.filter(|app| !app.stopped) else {
-        return Ok(());
-    };
-    let reason = crash_reason(container.exit_code, container.out_of_memory, app.memory_mb);
-    crashes.insert(app.id, Crash { at, reason });
-    Ok(())
-}
-
-async fn describe(engine: &Engine, apps: &Apps, crashes: &HashMap<i64, Crash>) -> Result<Overview> {
-    let containers = engine.containers().await?;
-    let mut latest = apps.latest_deploys().await?;
-    let current = apps.current_deploys().await?;
-    let mut domains = apps.all_domains().await?;
-    let list = apps
-        .list()
-        .await?
-        .into_iter()
-        .map(|app| {
-            let container = current
-                .get(&app.id)
-                .and_then(|deploy| containers.iter().find(|c| c.deploy_id == deploy.id));
-            let deploy = latest.remove(&app.id);
-            let crash = crashes.get(&app.id);
-            let (state, reason) = state(&app, container, deploy.as_ref(), crash, now());
-            AppStatus {
-                step: apps.step(app.id),
+    /// The same description, for a moment in the past. It has the apps that
+    /// still exist.
+    pub async fn past(&self, at: i64) -> Result<Overview> {
+        let mut events = self.history.at(at).await?;
+        let mut deploys = self.apps.latest_deploys(at).await?;
+        let mut domains = self.apps.all_domains().await?;
+        let mut apps = Vec::new();
+        for app in self.apps.list().await? {
+            let Some(event) = events.remove(&app.id) else {
+                continue;
+            };
+            let deploy = deploys.remove(&app.id).map(|deploy| deploy.seen_at(at));
+            apps.push(AppStatus {
+                id: app.id,
+                step: None,
                 domains: domains.remove(&app.id).unwrap_or_default(),
                 name: app.name,
                 image: app.image,
                 repo: app.repo,
                 branch: app.branch,
                 memory_mb: app.memory_mb,
-                state,
-                up: container.is_some_and(|container| container.running),
-                reason,
-                last_crash: crash.cloned(),
+                state: event.state,
+                up: event.up,
+                reason: event.reason,
+                usage: self.metrics.at(app.id, at).await?,
+                last_crash: None,
                 deploy,
                 created_at: app.created_at,
-            }
+            });
+        }
+        Ok(Overview {
+            usage: self.metrics.at(SERVER, at).await?,
+            apps,
+            ..Overview::default()
         })
-        .collect();
-    Ok(Overview {
-        docker_error: None,
-        proxy_error: apps.proxy.problem(),
-        apps: list,
-    })
+    }
 }
 
 fn state(
@@ -236,6 +318,27 @@ fn state(
                 Some("Its container is gone. Deploy it again.".to_owned()),
             ),
         },
+    }
+}
+
+#[cfg(test)]
+pub fn status(id: i64, state: State, reason: Option<&str>) -> AppStatus {
+    AppStatus {
+        id,
+        name: format!("app-{id}"),
+        image: "shop:latest".into(),
+        repo: None,
+        branch: None,
+        memory_mb: 512,
+        state,
+        up: matches!(state, State::Running | State::HighUsage),
+        reason: reason.map(Into::into),
+        step: None,
+        usage: None,
+        last_crash: None,
+        deploy: None,
+        domains: Vec::new(),
+        created_at: 0,
     }
 }
 

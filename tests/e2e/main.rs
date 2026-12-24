@@ -2,6 +2,7 @@
 //! default because they need one: `cargo test --test e2e -- --ignored`.
 
 mod github;
+mod telemetry;
 
 use std::{
     io::{BufRead, BufReader},
@@ -94,6 +95,12 @@ impl Panel {
             eprintln!("{path}: {status} {body}");
         }
         status
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        let (status, body) = self.send(Method::GET, path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        body
     }
 
     async fn set_up(&self) {
@@ -275,16 +282,6 @@ async fn an_app_from_deploy_to_removal() {
     panel.wait_state(&app, "running").await;
     let first = containers(&app);
     assert_eq!(first.len(), 1);
-
-    // Logs arrive without waiting for the app to write something new.
-    let logs = panel
-        .http
-        .get(format!("{}/api/apps/{app}/logs", panel.url))
-        .send()
-        .await
-        .unwrap();
-    let chunk = logs.bytes_stream().next().await.unwrap().unwrap();
-    assert!(String::from_utf8_lossy(&chunk).contains("\"text\""));
 
     // It crashes, says why, and recovers without help.
     docker(&["exec", &first[0], "kill", "1"]);

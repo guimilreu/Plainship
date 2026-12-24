@@ -7,7 +7,10 @@ use std::{
 
 use sqlx::{
     SqlitePool,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+    sqlite::{
+        SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions,
+        SqliteSynchronous,
+    },
 };
 
 /// Opens the database in `dir`, creating both when they do not exist.
@@ -19,19 +22,52 @@ pub async fn open(dir: &Path) -> io::Result<SqlitePool> {
     // The directory may have existed already, with wider permissions.
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
 
-    let options = SqliteConnectOptions::new()
-        .filename(dir.join("plainship.db"))
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal)
-        .foreign_keys(true);
-    let pool = SqlitePoolOptions::new()
-        .max_connections(4)
-        .connect_with(options)
-        .await
-        .map_err(io::Error::other)?;
+    let pool = connect(options(dir, "plainship.db"), 4).await?;
     migrate(&pool).await?;
     Ok(pool)
+}
+
+/// Opens the usage and state history. It is apart from the rest so that its
+/// size and its work do not get in the way of what matters more.
+pub async fn open_metrics(dir: &Path) -> io::Result<SqlitePool> {
+    let pool = connect(options(dir, "metrics.db"), 2).await?;
+    migrate_metrics(&pool).await?;
+    Ok(pool)
+}
+
+pub async fn open_logs(dir: &Path) -> io::Result<SqlitePool> {
+    let pool = connect(options(dir, "logs.db"), 2).await?;
+    migrate_logs(&pool).await?;
+    Ok(pool)
+}
+
+fn options(dir: &Path, file: &str) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(dir.join(file))
+        .create_if_missing(true)
+        // Lets the file shrink after something is deleted.
+        .auto_vacuum(SqliteAutoVacuum::Incremental)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .foreign_keys(true)
+}
+
+async fn connect(options: SqliteConnectOptions, connections: u32) -> io::Result<SqlitePool> {
+    SqlitePoolOptions::new()
+        .max_connections(connections)
+        .connect_with(options)
+        .await
+        .map_err(io::Error::other)
+}
+
+async fn migrate_metrics(pool: &SqlitePool) -> io::Result<()> {
+    let migrator = sqlx::migrate!("migrations/metrics");
+    migrator.run(pool).await.map_err(io::Error::other)
+}
+
+async fn migrate_logs(pool: &SqlitePool) -> io::Result<()> {
+    let migrator = sqlx::migrate!("migrations/logs");
+    migrator.run(pool).await.map_err(io::Error::other)
 }
 
 async fn migrate(pool: &SqlitePool) -> io::Result<()> {
@@ -60,8 +96,26 @@ pub fn now() -> i64 {
 
 #[cfg(test)]
 pub async fn test_pool() -> SqlitePool {
+    let pool = empty_pool().await;
+    migrate(&pool).await.unwrap();
+    pool
+}
+
+#[cfg(test)]
+pub async fn test_store(kind: &str) -> SqlitePool {
+    let pool = empty_pool().await;
+    match kind {
+        "metrics" => migrate_metrics(&pool).await.unwrap(),
+        "logs" => migrate_logs(&pool).await.unwrap(),
+        _ => panic!("there is no {kind} store"),
+    }
+    pool
+}
+
+#[cfg(test)]
+async fn empty_pool() -> SqlitePool {
     // Each in-memory connection is its own database, so there must be only one.
-    let pool = SqlitePoolOptions::new()
+    SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
             SqliteConnectOptions::new()
@@ -69,7 +123,5 @@ pub async fn test_pool() -> SqlitePool {
                 .foreign_keys(true),
         )
         .await
-        .unwrap();
-    migrate(&pool).await.unwrap();
-    pool
+        .unwrap()
 }

@@ -1,0 +1,727 @@
+//! Tells the administrator about problems, by email and webhook.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use lettre::{
+    AsyncSmtpTransport, AsyncTransport, Message as Email, Tokio1Executor,
+    message::{Mailbox, header::ContentType},
+    transport::smtp::{
+        authentication::Credentials,
+        client::{Tls, TlsParameters},
+    },
+};
+use reqwest::{Client, Url, redirect::Policy};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::SqlitePool;
+use tokio::time::sleep;
+
+use crate::{
+    apps::Apps,
+    error::{Error, Result},
+    metrics::{SERVER, Thresholds},
+    monitor::{Overview, State},
+    settings::Sealed,
+};
+
+const SETTINGS: &str = "alerts";
+/// How long a problem has to be gone before it is over. An app that crashes
+/// again and again is one problem, and not a new one each time.
+const QUIET: i64 = 5 * 60;
+/// Docker and the proxy can be away for a moment while something restarts.
+const PATIENCE: i64 = 60;
+const TIMEOUT: Duration = Duration::from_secs(15);
+const RETRIES: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_secs(30),
+    Duration::from_secs(5 * 60),
+];
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct Settings {
+    pub email: Option<Mail>,
+    /// Slack and Discord addresses get the format that they expect.
+    pub webhook: Option<String>,
+    pub rules: Rules,
+    pub thresholds: Thresholds,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Mail {
+    pub to: String,
+    pub from: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    /// Never sent to the browser. `None` from there means "the saved one".
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Rules {
+    pub crashes: bool,
+    pub deploys: bool,
+    pub usage: bool,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            crashes: true,
+            deploys: true,
+            usage: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Crash,
+    Deploy,
+    Usage,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Problem {
+    key: String,
+    kind: Kind,
+    app: Option<String>,
+    title: String,
+    text: String,
+    /// How long it has to last before anyone hears about it.
+    patience: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct Message {
+    /// `problem` or `resolved`.
+    status: &'static str,
+    kind: Kind,
+    app: Option<String>,
+    title: String,
+    text: String,
+    at: i64,
+    url: Option<String>,
+}
+
+struct Open {
+    title: String,
+    /// Since when it seems to be over.
+    well_since: Option<i64>,
+}
+
+#[derive(Clone)]
+pub struct Alerts(Arc<Inner>);
+
+struct Inner {
+    db: SqlitePool,
+    sealed: Sealed,
+    http: Client,
+    open: Mutex<HashMap<String, Open>>,
+    /// Since when a problem exists that nobody heard about yet.
+    pending: Mutex<HashMap<String, i64>>,
+    /// Why the last message did not arrive.
+    failure: Mutex<Option<String>>,
+}
+
+impl Alerts {
+    pub async fn open(db: SqlitePool, sealed: Sealed) -> Result<Self> {
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT key, title FROM open_alerts")
+            .fetch_all(&db)
+            .await?;
+        let open = rows
+            .into_iter()
+            .map(|(key, title)| {
+                let open = Open {
+                    title,
+                    well_since: None,
+                };
+                (key, open)
+            })
+            .collect();
+        let http = Client::builder()
+            .timeout(TIMEOUT)
+            .redirect(Policy::none())
+            .build()
+            .map_err(|err| Error::Internal(err.to_string()))?;
+        Ok(Self(Arc::new(Inner {
+            db,
+            sealed,
+            http,
+            open: Mutex::new(open),
+            pending: Mutex::default(),
+            failure: Mutex::default(),
+        })))
+    }
+
+    pub async fn settings(&self) -> Result<Settings> {
+        Ok(self.0.sealed.get(SETTINGS).await?.unwrap_or_default())
+    }
+
+    pub fn failure(&self) -> Option<String> {
+        self.0.failure.lock().unwrap().clone()
+    }
+
+    pub async fn set(&self, mut settings: Settings) -> Result<Settings> {
+        settings.validate()?;
+        if let Some(mail) = &mut settings.email
+            && mail.password.is_none()
+            && !mail.user.is_empty()
+        {
+            // Only for the same account, or whoever can open the panel could
+            // send the saved password to a server of their own.
+            let saved = self.settings().await?.email.filter(|saved| {
+                (&saved.host, saved.port, &saved.user) == (&mail.host, mail.port, &mail.user)
+            });
+            mail.password = saved.and_then(|saved| saved.password);
+            if mail.password.is_none() {
+                return Err(Error::Invalid("Enter the password of the email.".into()));
+            }
+        }
+        self.0.sealed.set(SETTINGS, &settings).await?;
+        *self.0.failure.lock().unwrap() = None;
+        Ok(settings)
+    }
+
+    /// Sends a message now, and says what went wrong if it does not arrive.
+    pub async fn test(&self, now: i64) -> Result<()> {
+        let settings = self.settings().await?;
+        if settings.email.is_none() && settings.webhook.is_none() {
+            return Err(Error::Invalid(
+                "There is nowhere to send alerts yet.".into(),
+            ));
+        }
+        let message = Message {
+            status: "problem",
+            kind: Kind::Crash,
+            app: None,
+            title: "This is a test".into(),
+            text: "Alerts from Plainship arrive here.".into(),
+            at: now,
+            url: None,
+        };
+        self.0
+            .send(&settings, &message)
+            .await
+            .map_err(Error::Invalid)?;
+        *self.0.failure.lock().unwrap() = None;
+        Ok(())
+    }
+
+    /// Compares what is wrong now with what was told before.
+    pub async fn update(&self, overview: &Overview, apps: &Apps, now: i64) -> Result<()> {
+        let messages = self.compare(overview, now).await?;
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let settings = self.settings().await?;
+        let domain = apps.panel_domain().await?;
+        for mut message in messages {
+            let wanted = match message.kind {
+                Kind::Crash => settings.rules.crashes,
+                Kind::Deploy => settings.rules.deploys,
+                Kind::Usage => settings.rules.usage,
+            };
+            if !wanted || (settings.email.is_none() && settings.webhook.is_none()) {
+                continue;
+            }
+            message.url = domain.as_ref().map(|domain| match &message.app {
+                Some(app) => format!("https://{domain}/apps/{app}"),
+                None => format!("https://{domain}/"),
+            });
+            let (alerts, settings) = (self.clone(), settings.clone());
+            tokio::spawn(async move { alerts.deliver(settings, message).await });
+        }
+        Ok(())
+    }
+
+    async fn deliver(&self, settings: Settings, message: Message) {
+        let mut result = Ok(());
+        for delay in RETRIES {
+            sleep(delay).await;
+            result = self.0.send(&settings, &message).await;
+            if result.is_ok() {
+                break;
+            }
+        }
+        if let Err(err) = &result {
+            eprintln!("error: could not send an alert: {err}");
+        }
+        *self.0.failure.lock().unwrap() = result.err();
+    }
+
+    async fn compare(&self, overview: &Overview, now: i64) -> Result<Vec<Message>> {
+        let problems = problems(overview);
+        let mut messages = Vec::new();
+        {
+            let mut open = self.0.open.lock().unwrap();
+            let mut pending = self.0.pending.lock().unwrap();
+            pending.retain(|key, _| problems.iter().any(|problem| problem.key == *key));
+            for problem in &problems {
+                if let Some(open) = open.get_mut(&problem.key) {
+                    open.well_since = None;
+                    continue;
+                }
+                let since = *pending.entry(problem.key.clone()).or_insert(now);
+                if now - since < problem.patience {
+                    continue;
+                }
+                pending.remove(&problem.key);
+                messages.push((
+                    problem.key.clone(),
+                    Some(Message {
+                        status: "problem",
+                        kind: problem.kind,
+                        app: problem.app.clone(),
+                        title: problem.title.clone(),
+                        text: problem.text.clone(),
+                        at: now,
+                        url: None,
+                    }),
+                ));
+            }
+            for (key, open) in open.iter_mut() {
+                if problems.iter().any(|problem| problem.key == *key) {
+                    continue;
+                }
+                let since = *open.well_since.get_or_insert(now);
+                let quiet = if key.starts_with("deploy:") { 0 } else { QUIET };
+                if now - since >= quiet {
+                    messages.push((key.clone(), None));
+                }
+            }
+        }
+        let mut result = Vec::new();
+        for (key, message) in messages {
+            if let Some(message) = message {
+                sqlx::query("INSERT OR REPLACE INTO open_alerts VALUES (?, ?, ?)")
+                    .bind(&key)
+                    .bind(&message.title)
+                    .bind(now)
+                    .execute(&self.0.db)
+                    .await?;
+                let open = Open {
+                    title: message.title.clone(),
+                    well_since: None,
+                };
+                self.0.open.lock().unwrap().insert(key, open);
+                result.push(message);
+            } else {
+                sqlx::query("DELETE FROM open_alerts WHERE key = ?")
+                    .bind(&key)
+                    .execute(&self.0.db)
+                    .await?;
+                let open = self.0.open.lock().unwrap().remove(&key);
+                result.extend(open.and_then(|open| resolved(overview, &key, &open.title, now)));
+            }
+        }
+        Ok(result)
+    }
+}
+
+impl Inner {
+    async fn send(&self, settings: &Settings, message: &Message) -> Result<(), String> {
+        let mail = async {
+            match &settings.email {
+                Some(mail) => send_mail(mail, message)
+                    .await
+                    .map_err(|err| format!("The email was not sent. {err}")),
+                None => Ok(()),
+            }
+        };
+        let hook = async {
+            match &settings.webhook {
+                Some(url) => self
+                    .post(url, message)
+                    .await
+                    .map_err(|err| format!("The webhook did not work. {err}")),
+                None => Ok(()),
+            }
+        };
+        // One that does not work must not stop the other.
+        match tokio::join!(mail, hook) {
+            (Err(mail), Err(hook)) => Err(format!("{mail} {hook}")),
+            (mail, hook) => mail.and(hook),
+        }
+    }
+
+    async fn post(&self, url: &str, message: &Message) -> Result<(), String> {
+        let response = self
+            .http
+            .post(url)
+            .json(&body(url, message))
+            .send()
+            .await
+            // The address is a secret for most services.
+            .map_err(|err| describe(&err.without_url()))?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("It answered {}.", response.status()))
+        }
+    }
+}
+
+impl Settings {
+    /// Without what the browser must not have.
+    pub fn redacted(mut self) -> Self {
+        if let Some(mail) = &mut self.email {
+            mail.password = None;
+        }
+        self
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(mail) = &self.email {
+            for address in mail.to.split(',').chain([mail.from.as_str()]) {
+                address.trim().parse::<Mailbox>().map_err(|_| {
+                    Error::Invalid(format!("“{}” is not an email address.", address.trim()))
+                })?;
+            }
+            if mail.host.is_empty() || mail.host.contains(|c: char| c.is_whitespace() || c == '/') {
+                return Err(Error::Invalid(
+                    "Enter the server that sends the email, like smtp.example.com.".into(),
+                ));
+            }
+        }
+        if let Some(webhook) = &self.webhook {
+            let url = Url::parse(webhook).ok();
+            if !url.is_some_and(|url| matches!(url.scheme(), "http" | "https")) {
+                return Err(Error::Invalid(
+                    "The webhook must be an address that starts with https://.".into(),
+                ));
+            }
+        }
+        let Thresholds { cpu, memory, disk } = self.thresholds;
+        if [cpu, memory, disk].iter().any(|t| !(10..=100).contains(t)) {
+            return Err(Error::Invalid(
+                "Use from 10% to 100% for each limit.".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Everything that is wrong right now.
+fn problems(overview: &Overview) -> Vec<Problem> {
+    let general = |key: &str, title: &str, text: &Option<String>, kind, patience| {
+        text.as_ref().map(|text| Problem {
+            key: key.into(),
+            kind,
+            app: None,
+            title: title.into(),
+            text: text.clone(),
+            patience,
+        })
+    };
+    let mut problems: Vec<_> = [
+        general(
+            "docker",
+            "Docker is not answering",
+            &overview.docker_error,
+            Kind::Crash,
+            PATIENCE,
+        ),
+        general(
+            "proxy",
+            "Domains are not working",
+            &overview.proxy_error,
+            Kind::Crash,
+            PATIENCE,
+        ),
+        general(
+            &format!("usage:{SERVER}"),
+            "The server is running out of room",
+            &overview.server_problem,
+            Kind::Usage,
+            0,
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    // What it says about the apps is then from before.
+    if overview.docker_error.is_some() {
+        return problems;
+    }
+    for app in &overview.apps {
+        let name = &app.name;
+        let (key, kind, title) = match app.state {
+            State::Crashed => (
+                format!("crash:{}", app.id),
+                Kind::Crash,
+                format!("{name} crashed"),
+            ),
+            State::HighUsage => (
+                format!("usage:{}", app.id),
+                Kind::Usage,
+                format!("{name} is close to its limit"),
+            ),
+            State::DeployFailed => {
+                let failed = app
+                    .deploy
+                    .as_ref()
+                    .filter(|deploy| deploy.status == "failed");
+                let Some(deploy) = failed else { continue };
+                (
+                    format!("deploy:{}:{}", app.id, deploy.id),
+                    Kind::Deploy,
+                    if app.up {
+                        format!("{name} was not updated")
+                    } else {
+                        format!("{name} did not launch")
+                    },
+                )
+            }
+            State::Running | State::Deploying | State::Stopped => continue,
+        };
+        problems.push(Problem {
+            key,
+            kind,
+            app: Some(name.clone()),
+            title,
+            text: app.reason.clone().unwrap_or_default(),
+            patience: 0,
+        });
+    }
+    problems
+}
+
+/// Good news, unless the problem went away because someone removed or stopped
+/// the app.
+fn resolved(overview: &Overview, key: &str, before: &str, now: i64) -> Option<Message> {
+    let (kind, id) = key.split_once(':').unwrap_or((key, "0"));
+    let kind = match kind {
+        "deploy" => return None,
+        "usage" => Kind::Usage,
+        _ => Kind::Crash,
+    };
+    let id: i64 = id.parse().ok()?;
+    let app = if id == SERVER {
+        None
+    } else {
+        Some(overview.apps.iter().find(|app| app.id == id && app.up)?)
+    };
+    Some(Message {
+        status: "resolved",
+        kind,
+        app: app.map(|app| app.name.clone()),
+        title: match (app, kind) {
+            (Some(app), Kind::Crash) => format!("{} is running again", app.name),
+            (Some(app), _) => format!("{} is back within its limits", app.name),
+            (None, _) => "The server is fine again".into(),
+        },
+        text: format!("Before: {before}."),
+        at: now,
+        url: None,
+    })
+}
+
+/// What a service expects to receive.
+fn body(url: &str, message: &Message) -> Value {
+    let host = Url::parse(url).ok();
+    let host = host.as_ref().and_then(Url::host_str).unwrap_or_default();
+    let text = || {
+        let link = message.url.as_deref().unwrap_or_default();
+        format!("{}\n{}\n{link}", message.title, message.text)
+            .trim_end()
+            .to_owned()
+    };
+    match host {
+        "hooks.slack.com" => json!({ "text": text() }),
+        "discord.com" | "discordapp.com" => json!({ "content": text() }),
+        _ => json!(message),
+    }
+}
+
+async fn send_mail(mail: &Mail, message: &Message) -> Result<(), String> {
+    let mut email = Email::builder()
+        .from(mail.from.trim().parse().map_err(|err| describe(&err))?)
+        .subject(&message.title)
+        .header(ContentType::TEXT_PLAIN);
+    for to in mail.to.split(',') {
+        email = email.to(to.trim().parse().map_err(|err| describe(&err))?);
+    }
+    let link = message.url.as_deref().unwrap_or_default();
+    let text = format!("{}\n\n{link}", message.text);
+    let email = email
+        .body(text.trim_end().to_owned())
+        .map_err(|err| describe(&err))?;
+    transport(mail)?
+        .send(email)
+        .await
+        .map(|_| ())
+        .map_err(|err| describe(&err))
+}
+
+fn transport(mail: &Mail) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
+    let parameters = || TlsParameters::new(mail.host.clone()).map_err(|err| describe(&err));
+    let local = matches!(mail.host.as_str(), "localhost" | "127.0.0.1" | "::1");
+    let tls = if local {
+        Tls::None
+    } else if mail.port == 465 {
+        Tls::Wrapper(parameters()?)
+    } else if mail.user.is_empty() {
+        Tls::Opportunistic(parameters()?)
+    } else {
+        // A password never travels in the open.
+        Tls::Required(parameters()?)
+    };
+    let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&mail.host)
+        .port(mail.port)
+        .tls(tls)
+        .timeout(Some(TIMEOUT));
+    if let Some(password) = mail.password.clone().filter(|_| !mail.user.is_empty()) {
+        builder = builder.credentials(Credentials::new(mail.user.clone(), password));
+    }
+    Ok(builder.build())
+}
+
+/// An error and what caused it, because the first part alone says little.
+fn describe(err: &dyn std::error::Error) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(err) = source {
+        let cause = err.to_string();
+        if !text.contains(&cause) {
+            text = format!("{text}: {cause}");
+        }
+        source = err.source();
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        db::{test_pool, test_store},
+        monitor::status,
+        secrets::Secrets,
+    };
+
+    async fn alerts() -> Alerts {
+        let sealed = Sealed::new(test_pool().await, Secrets::test());
+        let db = test_store("metrics").await;
+        Alerts::open(db, sealed).await.unwrap()
+    }
+
+    fn overview(state: State, reason: Option<&str>) -> Overview {
+        Overview {
+            apps: vec![status(1, state, reason)],
+            ..Overview::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_app_that_crashes_again_and_again_is_one_problem() {
+        let alerts = alerts().await;
+        let crashed = overview(State::Crashed, Some("It ran out of memory."));
+        let running = overview(State::Running, None);
+        let mut told = Vec::new();
+        for (at, overview) in [
+            (0, &running),
+            (10, &crashed),
+            (15, &crashed),
+            (30, &running),
+            (90, &crashed),
+            (100, &running),
+            (100 + QUIET - 1, &running),
+            (100 + QUIET, &running),
+            (101 + QUIET, &running),
+        ] {
+            for message in alerts.compare(overview, at).await.unwrap() {
+                told.push((at, message.status, message.title));
+            }
+        }
+        let expected = [
+            (10, "problem", "app-1 crashed".to_owned()),
+            (100 + QUIET, "resolved", "app-1 is running again".to_owned()),
+        ];
+        assert_eq!(told, expected);
+    }
+
+    #[tokio::test]
+    async fn stopping_an_app_is_not_good_news_and_a_restart_forgets_nothing() {
+        let first = alerts().await;
+        let crashed = overview(State::Crashed, Some("It exited with code 1."));
+        assert_eq!(first.compare(&crashed, 0).await.unwrap().len(), 1);
+        let again = Alerts::open(first.0.db.clone(), first.0.sealed.clone())
+            .await
+            .unwrap();
+        assert!(again.compare(&crashed, 5).await.unwrap().is_empty());
+        let stopped = overview(State::Stopped, None);
+        assert!(again.compare(&stopped, 10).await.unwrap().is_empty());
+        let later = again.compare(&stopped, 10 + QUIET).await.unwrap();
+        assert!(later.is_empty());
+        assert!(again.0.open.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn docker_can_be_away_for_a_moment() {
+        let alerts = alerts().await;
+        let away = Overview {
+            docker_error: Some("Docker: connection refused".into()),
+            ..overview(State::Crashed, Some("old"))
+        };
+        assert!(alerts.compare(&away, 0).await.unwrap().is_empty());
+        assert!(alerts.compare(&away, 59).await.unwrap().is_empty());
+        let told = alerts.compare(&away, 60).await.unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].title, "Docker is not answering");
+    }
+
+    #[tokio::test]
+    async fn the_saved_password_stays_with_its_server() {
+        let alerts = alerts().await;
+        let mail = |host: &str, password: Option<&str>| Settings {
+            email: Some(Mail {
+                to: "ops@example.com, dev@example.com".into(),
+                from: "Plainship <panel@example.com>".into(),
+                host: host.into(),
+                port: 587,
+                user: "panel".into(),
+                password: password.map(Into::into),
+            }),
+            ..Settings::default()
+        };
+        assert!(alerts.set(mail("smtp.example.com", None)).await.is_err());
+        let first = mail("smtp.example.com", Some("secret"));
+        alerts.set(first.clone()).await.unwrap();
+        let kept = alerts.set(mail("smtp.example.com", None)).await.unwrap();
+        assert_eq!(kept, first);
+        assert!(kept.redacted().email.unwrap().password.is_none());
+        assert!(alerts.set(mail("evil.example.com", None)).await.is_err());
+        for bad in ["", "not an address", "a@b.c, "] {
+            let mut settings = first.clone();
+            settings.email.as_mut().unwrap().to = bad.into();
+            assert!(settings.validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn each_service_gets_its_format() {
+        let message = Message {
+            status: "problem",
+            kind: Kind::Crash,
+            app: Some("shop".into()),
+            title: "shop crashed".into(),
+            text: "It ran out of memory.".into(),
+            at: 5,
+            url: None,
+        };
+        let text = "shop crashed\nIt ran out of memory.";
+        let slack = body("https://hooks.slack.com/services/x", &message);
+        assert_eq!(slack, json!({ "text": text }));
+        let discord = body("https://discord.com/api/webhooks/x", &message);
+        assert_eq!(discord, json!({ "content": text }));
+        let other = body("https://example.com/hook", &message);
+        assert_eq!(other["kind"], "crash");
+        assert_eq!(other["status"], "problem");
+    }
+}

@@ -1,3 +1,4 @@
+mod alerts;
 mod apps;
 mod auth;
 mod builder;
@@ -5,8 +6,11 @@ mod db;
 mod docker;
 mod error;
 mod github;
+mod history;
 mod http;
 mod journal;
+mod logs;
+mod metrics;
 mod monitor;
 mod proxy;
 mod secrets;
@@ -23,12 +27,17 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    alerts::Alerts,
     apps::Apps,
     auth::Auth,
     docker::Engine,
     github::GitHub,
+    history::History,
     http::Panel,
     journal::Journals,
+    logs::Logs,
+    metrics::Metrics,
+    monitor::{Monitor, Overview},
     proxy::{Proxy, SOCKET_FILE},
     secrets::Secrets,
     settings::Sealed,
@@ -129,7 +138,8 @@ async fn serve(options: Options) -> io::Result<()> {
         (options.http_port, options.https_port),
         sockets.clone(),
     );
-    let github = GitHub::new(Sealed::new(db.clone(), secrets.clone())).map_err(io::Error::other)?;
+    let sealed = Sealed::new(db.clone(), secrets.clone());
+    let github = GitHub::new(sealed.clone()).map_err(io::Error::other)?;
     let apps = Apps::new(
         db.clone(),
         engine.clone(),
@@ -148,15 +158,35 @@ async fn serve(options: Options) -> io::Result<()> {
         None => eprintln!("Plainship is at http://{addr}"),
     }
 
-    let (overview_tx, overview) = watch::channel(monitor::Overview::default());
-    tokio::spawn(monitor::watch(engine.clone(), apps.clone(), overview_tx));
+    let store = db::open_metrics(&options.data).await?;
+    let metrics = Metrics::new(store.clone(), &options.data);
+    let alerts = Alerts::open(store.clone(), sealed.clone())
+        .await
+        .map_err(io::Error::other)?;
+    let settings = alerts.settings().await.map_err(io::Error::other)?;
+    metrics.set_thresholds(settings.thresholds);
+    let logs = Logs::open(db::open_logs(&options.data).await?, sealed)
+        .await
+        .map_err(io::Error::other)?;
+    tokio::spawn(metrics.clone().watch(engine.clone(), apps.clone()));
+    tokio::spawn(logs.clone().watch(engine.clone()));
+    let monitor = Monitor {
+        engine,
+        apps: apps.clone(),
+        metrics,
+        history: History::open(store).await.map_err(io::Error::other)?,
+        alerts,
+    };
+    let (overview_tx, overview) = watch::channel(Overview::default());
+    tokio::spawn(monitor.clone().watch(overview_tx));
     tokio::spawn(proxy.watch());
 
     let closing = CancellationToken::new();
     let panel = Arc::new(Panel {
         auth,
         apps,
-        engine,
+        monitor,
+        logs,
         overview,
         closing: closing.clone(),
     });

@@ -17,7 +17,6 @@ use crate::{
     error::{Error, Result},
 };
 
-const LOG_TAIL: u32 = 200;
 const JOURNAL_REFRESH: Duration = Duration::from_millis(400);
 
 #[derive(Deserialize)]
@@ -242,28 +241,10 @@ pub async fn remove(
 ) -> Result<StatusCode> {
     let app = panel.apps.get(&name).await?;
     panel.apps.delete(&app).await?;
+    panel.logs.forget(app.id).await?;
+    panel.monitor.metrics.forget(app.id).await?;
+    panel.monitor.history.forget(app.id).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// Follows the logs of the version that is running now. The stream ends when
-/// that version is replaced, and the browser then connects to the new one.
-pub async fn logs(
-    State(panel): State<Arc<Panel>>,
-    Path(name): Path<String>,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
-    let app = panel.apps.get(&name).await?;
-    let container = panel
-        .apps
-        .container(app.id)
-        .await?
-        .ok_or_else(|| Error::NotFound(format!("{name} has no logs yet.")))?;
-    let lines = panel
-        .engine
-        .follow_logs(&container.id, LOG_TAIL)
-        .take_while(|line| std::future::ready(line.is_ok()))
-        .filter_map(|line| async move { Some(Ok(to_event(&line.ok()?))) })
-        .take_until(panel.closing.clone().cancelled_owned());
-    Ok(Sse::new(lines).keep_alive(KeepAlive::default()))
 }
 
 /// Sends the log of a deploy, and follows it while the deploy is in progress.
@@ -306,7 +287,7 @@ fn to_events(lines: &[LogLine]) -> Vec<Result<Event, Infallible>> {
     lines.iter().map(|line| Ok(to_event(line))).collect()
 }
 
-fn to_event(value: &impl Serialize) -> Event {
+pub fn to_event(value: &impl Serialize) -> Event {
     // These types only hold text and numbers, which always become valid JSON.
     Event::default().json_data(value).unwrap_or_default()
 }

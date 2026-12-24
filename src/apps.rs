@@ -109,6 +109,18 @@ pub struct Deploy {
     pub port: Option<i64>,
 }
 
+impl Deploy {
+    /// How it looked at a moment, when it may not have ended yet.
+    pub fn seen_at(mut self, at: i64) -> Self {
+        if self.finished_at.is_some_and(|finished| finished > at) {
+            self.status = "active".into();
+            self.error = None;
+            self.finished_at = None;
+        }
+        self
+    }
+}
+
 /// What a deploy is doing right now.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -198,10 +210,12 @@ impl Apps {
         )
     }
 
-    /// The most recent deploy of every app, whatever its result.
-    pub async fn latest_deploys(&self) -> Result<HashMap<i64, Deploy>> {
+    /// The most recent deploy of every app at a moment, whatever its result.
+    pub async fn latest_deploys(&self, at: i64) -> Result<HashMap<i64, Deploy>> {
         self.deploys_by_app(
-            "SELECT * FROM deploys WHERE id IN (SELECT max(id) FROM deploys GROUP BY app_id)",
+            "SELECT * FROM deploys WHERE id IN
+             (SELECT max(id) FROM deploys WHERE started_at <= ? GROUP BY app_id)",
+            at,
         )
         .await
     }
@@ -210,13 +224,15 @@ impl Apps {
     pub async fn current_deploys(&self) -> Result<HashMap<i64, Deploy>> {
         self.deploys_by_app(
             "SELECT * FROM deploys WHERE id IN
-             (SELECT max(id) FROM deploys WHERE status = 'succeeded' GROUP BY app_id)",
+             (SELECT max(id) FROM deploys WHERE status = 'succeeded' AND started_at <= ?
+              GROUP BY app_id)",
+            i64::MAX,
         )
         .await
     }
 
-    async fn deploys_by_app(&self, query: &'static str) -> Result<HashMap<i64, Deploy>> {
-        let deploys: Vec<Deploy> = sqlx::query_as(query).fetch_all(&self.db).await?;
+    async fn deploys_by_app(&self, query: &'static str, at: i64) -> Result<HashMap<i64, Deploy>> {
+        let deploys: Vec<Deploy> = sqlx::query_as(query).bind(at).fetch_all(&self.db).await?;
         Ok(deploys.into_iter().map(|d| (d.app_id, d)).collect())
     }
 

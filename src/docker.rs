@@ -11,7 +11,8 @@ use bollard::{
     errors::Error as DockerError,
     exec::StartExecResults,
     models::{
-        ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum,
+        ContainerBlkioStatEntry, ContainerCreateBody, ContainerInspectResponse,
+        ContainerNetworkStats, ContainerStateStatusEnum, ContainerSummary,
         ContainerSummaryStateEnum, EventMessage, ExecConfig, HostConfig, HostConfigLogConfig,
         NetworkCreateRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum,
     },
@@ -19,8 +20,8 @@ use bollard::{
         CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
         DownloadFromContainerOptionsBuilder, EventsOptionsBuilder, ImportImageOptionsBuilder,
         InspectImageOptions, ListContainersOptionsBuilder, LogsOptionsBuilder,
-        RemoveContainerOptionsBuilder, RemoveImageOptions, StopContainerOptionsBuilder,
-        UploadToContainerOptionsBuilder,
+        RemoveContainerOptionsBuilder, RemoveImageOptions, StatsOptionsBuilder,
+        StopContainerOptionsBuilder, UploadToContainerOptionsBuilder,
     },
 };
 use futures_util::{Stream, StreamExt, TryStreamExt};
@@ -91,6 +92,24 @@ pub struct Service {
     pub id: String,
     pub running: bool,
     pub version: String,
+}
+
+/// Totals that grow for as long as a container runs, except memory.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Counters {
+    pub cpu_ns: i64,
+    pub memory: i64,
+    pub received: i64,
+    pub sent: i64,
+    pub read: i64,
+    pub written: i64,
+}
+
+pub struct Listed {
+    pub id: String,
+    pub app_id: i64,
+    pub deploy_id: i64,
+    pub running: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -531,14 +550,86 @@ impl Engine {
         docker.events(Some(options)).map_err(Error::from)
     }
 
-    /// The last `tail` lines, then new ones as they are written.
-    pub fn follow_logs(&self, id: &str, tail: u32) -> impl Stream<Item = Result<LogLine>> + use<> {
+    /// Every container of an app: its id, app, deploy, and whether it runs.
+    /// Cheaper than `containers`, which asks about each one.
+    pub async fn list_apps(&self) -> Result<Vec<Listed>> {
+        let label = format!("{LABEL_INSTANCE}={}", self.instance);
+        let filters = HashMap::from([("label", vec![label.as_str(), LABEL_APP])]);
+        let options = ListContainersOptionsBuilder::default()
+            .all(true)
+            .filters(&filters)
+            .build();
+        let found = self.docker.list_containers(Some(options)).await?;
+        let parse = |summary: ContainerSummary| {
+            let labels = summary.labels?;
+            Some(Listed {
+                id: summary.id?,
+                app_id: labels.get(LABEL_APP)?.parse().ok()?,
+                deploy_id: labels.get(LABEL_DEPLOY)?.parse().ok()?,
+                running: summary.state == Some(ContainerSummaryStateEnum::RUNNING),
+            })
+        };
+        Ok(found.into_iter().filter_map(parse).collect())
+    }
+
+    /// What a container used since it started, and its memory limit. `None`
+    /// when it is not running anymore.
+    pub async fn usage(&self, id: &str) -> Result<Option<(Counters, i64)>> {
+        let options = StatsOptionsBuilder::default()
+            .stream(false)
+            .one_shot(true)
+            .build();
+        let mut stats = Box::pin(self.docker.stats(id, Some(options)));
+        let Some(stats) = stats.try_next().await? else {
+            return Ok(None);
+        };
+        let memory = stats.memory_stats.unwrap_or_default();
+        let Some(used) = memory.usage else {
+            return Ok(None);
+        };
+        // Files that Linux keeps in memory while nobody needs the space.
+        let details = memory.stats.unwrap_or_default();
+        let cached = ["inactive_file", "total_inactive_file"]
+            .iter()
+            .find_map(|name| details.get(*name))
+            .copied()
+            .unwrap_or(0);
+        let cpu = stats.cpu_stats.and_then(|cpu| cpu.cpu_usage?.total_usage);
+        let networks = stats.networks.unwrap_or_default();
+        let network = |field: fn(&ContainerNetworkStats) -> Option<u64>| {
+            networks.values().filter_map(field).sum::<u64>() as i64
+        };
+        let blocks = stats
+            .blkio_stats
+            .and_then(|io| io.io_service_bytes_recursive)
+            .unwrap_or_default();
+        let disk = |name: &str| {
+            let wanted = |entry: &&ContainerBlkioStatEntry| {
+                let op = entry.op.as_deref();
+                op.is_some_and(|op| op.eq_ignore_ascii_case(name))
+            };
+            let values = blocks.iter().filter(wanted);
+            values.filter_map(|entry| entry.value).sum::<u64>() as i64
+        };
+        let counters = Counters {
+            cpu_ns: cpu.unwrap_or(0) as i64,
+            memory: used.saturating_sub(cached) as i64,
+            received: network(|n| n.rx_bytes),
+            sent: network(|n| n.tx_bytes),
+            read: disk("read"),
+            written: disk("write"),
+        };
+        Ok(Some((counters, memory.limit.unwrap_or(0) as i64)))
+    }
+
+    /// The lines since a moment, in seconds, then new ones as they are written.
+    pub fn follow_logs(&self, id: &str, since: i64) -> impl Stream<Item = Result<LogLine>> + use<> {
         let options = LogsOptionsBuilder::default()
             .follow(true)
             .stdout(true)
             .stderr(true)
             .timestamps(true)
-            .tail(&tail.to_string())
+            .since(i32::try_from(since).unwrap_or(0))
             .build();
         let docker = self.docker.clone();
         docker

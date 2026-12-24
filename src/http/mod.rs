@@ -4,6 +4,7 @@ mod account;
 mod apps;
 mod assets;
 mod github;
+mod telemetry;
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -24,15 +25,16 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     apps::Apps,
     auth::Auth,
-    docker::Engine,
     error::{Error, Result},
-    monitor::Overview,
+    logs::Logs,
+    monitor::{Monitor, Overview},
 };
 
 pub struct Panel {
     pub auth: Auth,
     pub apps: Apps,
-    pub engine: Engine,
+    pub monitor: Monitor,
+    pub logs: Logs,
     pub overview: watch::Receiver<Overview>,
     /// Ends the open streams, which would otherwise hold up a restart.
     pub closing: CancellationToken,
@@ -60,7 +62,21 @@ pub fn router(panel: Arc<Panel>) -> Router {
         .route("/api/apps/{name}/restart", post(apps::restart))
         .route("/api/apps/{name}/start", post(apps::restart))
         .route("/api/apps/{name}/stop", post(apps::stop))
-        .route("/api/apps/{name}/logs", get(apps::logs))
+        .route("/api/apps/{name}/logs", get(telemetry::logs))
+        .route("/api/apps/{name}/logs/live", get(telemetry::live_logs))
+        .route("/api/apps/{name}/usage", get(telemetry::app_usage))
+        .route("/api/apps/{name}/history", get(telemetry::history))
+        .route("/api/usage", get(telemetry::server_usage))
+        .route("/api/past", get(telemetry::past))
+        .route(
+            "/api/alerts",
+            get(telemetry::alerts).put(telemetry::set_alerts),
+        )
+        .route("/api/alerts/test", post(telemetry::test_alerts))
+        .route(
+            "/api/retention",
+            get(telemetry::retention).put(telemetry::set_retention),
+        )
         .route("/api/apps/{name}/source", put(apps::set_source))
         .route("/api/apps/{name}/cancel", post(apps::cancel))
         .route("/api/apps/{name}/rollback", post(apps::roll_back))

@@ -43,6 +43,11 @@ impl Secrets {
         Ok(Self(cipher))
     }
 
+    #[cfg(test)]
+    pub fn test() -> Self {
+        Self(XChaCha20Poly1305::new(&[7; 32].into()))
+    }
+
     /// `context` says what the value is for. Decrypting requires the same one,
     /// so a value moved to another place in the database is refused.
     pub fn encrypt(&self, context: &str, value: &str) -> Result<Vec<u8>> {
