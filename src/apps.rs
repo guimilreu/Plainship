@@ -1,5 +1,6 @@
 //! Apps and the operations an administrator can run on them.
 
+pub mod data;
 mod deploy;
 
 use std::{
@@ -15,6 +16,7 @@ use tokio::{
     time::timeout,
 };
 
+use self::data::Kind;
 use crate::{
     builder::Builder,
     db::now,
@@ -38,6 +40,7 @@ const MAX_ENV_VALUE: usize = 100_000;
 pub struct App {
     pub id: i64,
     pub name: String,
+    pub kind: Kind,
     pub image: String,
     pub memory_mb: i64,
     pub cpu_millis: Option<i64>,
@@ -129,6 +132,8 @@ pub enum Step {
     Queued,
     Downloading,
     Building,
+    /// Loading a backup, while the current data is still in use.
+    Restoring,
     Starting,
     Checking,
 }
@@ -148,6 +153,9 @@ pub struct Apps {
     active: Arc<Mutex<HashMap<i64, deploy::Active>>>,
     /// Apps with a push that is waiting for the current deploy to end.
     pushes: Arc<Mutex<HashSet<i64>>>,
+    /// Containers that Plainship is stopping, so that it does not look like a
+    /// crash.
+    ending: Arc<Mutex<HashSet<String>>>,
     /// Wakes the monitor when something changed that Docker does not report.
     pub changed: Arc<Notify>,
 }
@@ -173,6 +181,7 @@ impl Apps {
             steps: Arc::default(),
             active: Arc::default(),
             pushes: Arc::default(),
+            ending: Arc::default(),
             changed: Arc::default(),
         }
     }
@@ -350,7 +359,7 @@ impl Apps {
         let stopped = async {
             self.proxy.sync().await?;
             if let Some(container) = self.container(app.id).await? {
-                self.engine.stop(&container.id).await?;
+                self.end(&container).await?;
             }
             Ok(())
         }
@@ -365,9 +374,15 @@ impl Apps {
 
     pub async fn delete(&self, app: &App) -> Result<()> {
         let _guard = self.lock(app).await?;
+        self.refuse_during_backup(app).await?;
         // Otherwise its end would look like a crash.
         self.set_stopped(app, true).await?;
         self.remove_containers(|c| c.app_id == app.id).await?;
+        let volumes: Vec<String> = sqlx::query_scalar("SELECT name FROM volumes WHERE app_id = ?")
+            .bind(app.id)
+            .fetch_all(&self.db)
+            .await?;
+        self.forget_volumes(volumes).await?;
         let deploys: Vec<Deploy> = sqlx::query_as("SELECT * FROM deploys WHERE app_id = ?")
             .bind(app.id)
             .fetch_all(&self.db)
@@ -390,6 +405,7 @@ impl Apps {
     /// them. A stopped app uses them when it starts.
     pub async fn configure(&self, app: &App, settings: &Settings) -> Result<()> {
         settings.validate()?;
+        app.kind.valid_memory(settings.memory_mb)?;
         let guard = self.lock(app).await?;
         sqlx::query(
             "UPDATE apps SET memory_mb = ?, cpu_millis = ?, port = ?, health_path = ? WHERE id = ?",
@@ -420,6 +436,7 @@ impl Apps {
 
     /// Replaces all the variables, and applies them like `configure`.
     pub async fn set_env(&self, app: &App, variables: &[Variable]) -> Result<()> {
+        refuse_database(app)?;
         validate_env(variables)?;
         let guard = self.lock(app).await?;
         let mut tx = self.db.begin().await?;
@@ -470,6 +487,7 @@ impl Apps {
     }
 
     pub async fn add_domain(&self, app: &App, domain: &str) -> Result<()> {
+        refuse_database(app)?;
         let domain = normalize_domain(domain)?;
         let current = self.current_deploys().await?.remove(&app.id);
         // Versions from before domains existed did not record their port.
@@ -546,6 +564,16 @@ impl Apps {
         .bind(now())
         .execute(&self.db)
         .await?;
+        // Uploads that nobody finished, and tests that nobody waits for.
+        sqlx::query(
+            "UPDATE backups SET status = CASE WHEN key IS NULL THEN 'failed' ELSE 'succeeded' END,
+             error = CASE WHEN key IS NULL THEN 'Plainship stopped during this backup.' END,
+             finished_at = ? WHERE status = 'active'",
+        )
+        .bind(now())
+        .execute(&self.db)
+        .await?;
+        self.engine.clean_up(None).await?;
         // A build nobody waits for anymore.
         self.engine.stop_builder().await?;
         // Visitors must not be on a container that is about to go. If this
@@ -556,6 +584,22 @@ impl Apps {
             let wanted = current.get(&container.app_id).map(|deploy| deploy.id);
             if wanted != Some(container.deploy_id) {
                 self.engine.remove(&container.id).await?;
+            } else if container.paused {
+                self.engine.resume(&container.id).await?;
+            }
+        }
+        let unfinished: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT deploy_id FROM volumes WHERE deploy_id IS NOT NULL",
+        )
+        .fetch_all(&self.db)
+        .await?;
+        for deploy_id in unfinished {
+            self.give_back_folders(deploy_id).await?;
+        }
+        // One that was stopped for a new version that never came.
+        for app in self.list().await? {
+            if let Err(err) = self.bring_back(&app).await {
+                eprintln!("error: could not start {} again: {err}", app.name);
             }
         }
         Ok(())
@@ -564,10 +608,41 @@ impl Apps {
     async fn remove_containers(&self, matches: impl Fn(&Container) -> bool) -> Result<()> {
         for container in self.engine.containers().await? {
             if matches(&container) {
-                self.engine.stop(&container.id).await?;
+                self.end(&container).await?;
                 self.engine.remove(&container.id).await?;
+                self.ending.lock().unwrap().remove(&container.id);
             }
         }
+        Ok(())
+    }
+
+    async fn end(&self, container: &Container) -> Result<()> {
+        self.ending.lock().unwrap().insert(container.id.clone());
+        if container.paused {
+            // It would not hear that it has to stop.
+            self.engine.resume(&container.id).await?;
+        }
+        self.engine.stop(&container.id).await
+    }
+
+    pub fn is_ending(&self, container_id: &str) -> bool {
+        self.ending.lock().unwrap().contains(container_id)
+    }
+
+    /// Starts the current version again if it is down and should not be.
+    async fn bring_back(&self, app: &App) -> Result<()> {
+        let app = self.get(&app.name).await?;
+        let Some(container) = self.container(app.id).await?.filter(|_| !app.stopped) else {
+            return Ok(());
+        };
+        if self.is_ending(&container.id) {
+            // Docker may still be stopping it, and would win.
+            self.engine.stop(&container.id).await?;
+        } else if container.running {
+            return Ok(());
+        }
+        self.engine.start(&container.id).await?;
+        self.ending.lock().unwrap().remove(&container.id);
         Ok(())
     }
 
@@ -708,6 +783,17 @@ fn taken(name: &str) -> Error {
 
 fn env_context(app: &App, key: &str) -> String {
     format!("env/{}/{key}", app.id)
+}
+
+fn refuse_database(app: &App) -> Result<()> {
+    if app.kind == Kind::App {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!(
+            "{} is a database, so Plainship takes care of that.",
+            app.name
+        )))
+    }
 }
 
 fn no_port() -> Error {

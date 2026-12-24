@@ -1,6 +1,7 @@
 mod alerts;
 mod apps;
 mod auth;
+mod backups;
 mod builder;
 mod db;
 mod docker;
@@ -16,6 +17,7 @@ mod proxy;
 mod secrets;
 mod server;
 mod settings;
+mod storage;
 
 use std::{env, io, path::PathBuf, process::ExitCode, sync::Arc};
 
@@ -30,6 +32,7 @@ use crate::{
     alerts::Alerts,
     apps::Apps,
     auth::Auth,
+    backups::Backups,
     docker::Engine,
     github::GitHub,
     history::History,
@@ -148,6 +151,7 @@ async fn serve(options: Options) -> io::Result<()> {
         github,
         Journals::open(options.data.join("deploys"))?,
     );
+    let state = db.clone();
     let auth = Auth::new(db).await.map_err(io::Error::other)?;
 
     let listener = TcpListener::bind(&options.addr).await?;
@@ -165,6 +169,13 @@ async fn serve(options: Options) -> io::Result<()> {
         .map_err(io::Error::other)?;
     let settings = alerts.settings().await.map_err(io::Error::other)?;
     metrics.set_thresholds(settings.thresholds);
+    let backups = Backups::new(
+        state,
+        engine.clone(),
+        apps.clone(),
+        metrics.clone(),
+        sealed.clone(),
+    );
     let logs = Logs::open(db::open_logs(&options.data).await?, sealed)
         .await
         .map_err(io::Error::other)?;
@@ -180,6 +191,7 @@ async fn serve(options: Options) -> io::Result<()> {
     let (overview_tx, overview) = watch::channel(Overview::default());
     tokio::spawn(monitor.clone().watch(overview_tx));
     tokio::spawn(proxy.watch());
+    tokio::spawn(backups.clone().watch());
 
     let closing = CancellationToken::new();
     let panel = Arc::new(Panel {
@@ -187,6 +199,7 @@ async fn serve(options: Options) -> io::Result<()> {
         apps,
         monitor,
         logs,
+        backups: backups.clone(),
         overview,
         closing: closing.clone(),
     });
@@ -206,7 +219,10 @@ async fn serve(options: Options) -> io::Result<()> {
         }
         closing.cancel();
     })
-    .await
+    .await?;
+    // An app can be waiting for its files to be copied.
+    backups.close().await;
+    Ok(())
 }
 
 #[cfg(test)]

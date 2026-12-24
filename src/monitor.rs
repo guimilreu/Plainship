@@ -12,7 +12,7 @@ use tokio::{
 
 use crate::{
     alerts::Alerts,
-    apps::{App, Apps, Deploy, Step, crash_reason},
+    apps::{App, Apps, Deploy, Step, crash_reason, data::Kind},
     db::now,
     docker::{Container, Engine},
     error::Result,
@@ -49,6 +49,7 @@ pub struct AppStatus {
     #[serde(skip)]
     pub id: i64,
     pub name: String,
+    pub kind: Kind,
     pub image: String,
     /// `owner/name` on GitHub, when it is built from code.
     pub repo: Option<String>,
@@ -65,6 +66,10 @@ pub struct AppStatus {
     pub last_crash: Option<Crash>,
     pub deploy: Option<Deploy>,
     pub domains: Vec<String>,
+    /// Where it keeps data that outlives its containers.
+    pub folders: Vec<String>,
+    /// What is wrong with its last backup.
+    pub backup_problem: Option<String>,
     pub created_at: i64,
 }
 
@@ -166,6 +171,9 @@ impl Monitor {
         let Some(container) = self.engine.container(&id).await? else {
             return Ok(());
         };
+        if self.apps.is_ending(&id) {
+            return Ok(());
+        }
         // Containers also die when someone stops, replaces, or deletes the app.
         let current = self.apps.current_deploys().await?.remove(&container.app_id);
         if current.is_none_or(|deploy| deploy.id != container.deploy_id) {
@@ -191,6 +199,8 @@ impl Monitor {
         let mut latest = apps.latest_deploys(i64::MAX).await?;
         let current = apps.current_deploys().await?;
         let mut domains = apps.all_domains().await?;
+        let mut folders = apps.all_folders().await?;
+        let mut backup_problems = apps.backup_problems().await?;
         let list = apps
             .list()
             .await?
@@ -211,7 +221,10 @@ impl Monitor {
                     id: app.id,
                     step: apps.step(app.id),
                     domains: domains.remove(&app.id).unwrap_or_default(),
+                    folders: folders.remove(&app.id).unwrap_or_default(),
+                    backup_problem: backup_problems.remove(&app.id),
                     name: app.name,
+                    kind: app.kind,
                     image: app.image,
                     repo: app.repo,
                     branch: app.branch,
@@ -241,6 +254,7 @@ impl Monitor {
         let mut events = self.history.at(at).await?;
         let mut deploys = self.apps.latest_deploys(at).await?;
         let mut domains = self.apps.all_domains().await?;
+        let mut folders = self.apps.all_folders().await?;
         let mut apps = Vec::new();
         for app in self.apps.list().await? {
             let Some(event) = events.remove(&app.id) else {
@@ -251,7 +265,10 @@ impl Monitor {
                 id: app.id,
                 step: None,
                 domains: domains.remove(&app.id).unwrap_or_default(),
+                folders: folders.remove(&app.id).unwrap_or_default(),
+                backup_problem: None,
                 name: app.name,
+                kind: app.kind,
                 image: app.image,
                 repo: app.repo,
                 branch: app.branch,
@@ -326,6 +343,7 @@ pub fn status(id: i64, state: State, reason: Option<&str>) -> AppStatus {
     AppStatus {
         id,
         name: format!("app-{id}"),
+        kind: Kind::App,
         image: "shop:latest".into(),
         repo: None,
         branch: None,
@@ -338,6 +356,8 @@ pub fn status(id: i64, state: State, reason: Option<&str>) -> AppStatus {
         last_crash: None,
         deploy: None,
         domains: Vec::new(),
+        folders: Vec::new(),
+        backup_problem: None,
         created_at: 0,
     }
 }
@@ -352,6 +372,7 @@ mod tests {
         App {
             id: 1,
             name: "shop".into(),
+            kind: Kind::App,
             image: "shop:latest".into(),
             memory_mb: 512,
             cpu_millis: None,
@@ -374,6 +395,7 @@ mod tests {
             app_id: 1,
             deploy_id: 1,
             running,
+            paused: false,
             restarts: 0,
             exit_code: 1,
             out_of_memory: false,

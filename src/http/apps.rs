@@ -12,7 +12,7 @@ use tokio::time::sleep;
 
 use super::Panel;
 use crate::{
-    apps::{Deploy, Settings, Source, Variable},
+    apps::{Deploy, Settings, Source, Variable, data::Kind},
     docker::LogLine,
     error::{Error, Result},
 };
@@ -30,6 +30,7 @@ pub struct NewApp {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum From {
+    Database { database: Kind, version: String },
     Image { image: String },
     Source(Source),
 }
@@ -56,6 +57,9 @@ pub struct Details {
     /// The port in use, chosen or found.
     port: Option<i64>,
     domains: Vec<Domain>,
+    folders: Vec<String>,
+    /// What other apps use to connect, when it is a database.
+    connection: Option<String>,
     deploys: Vec<Deploy>,
 }
 
@@ -87,6 +91,11 @@ pub async fn create(
 ) -> Result<StatusCode> {
     let (name, memory_mb) = (&app.name, app.memory_mb);
     match app.from {
+        From::Database { database, version } => {
+            let apps = &panel.apps;
+            apps.create_database(name, database, &version, memory_mb)
+                .await?
+        }
         From::Image { image } => panel.apps.create(name, &image, memory_mb).await?,
         From::Source(source) => panel.apps.create_from(name, source, memory_mb).await?,
     };
@@ -105,8 +114,12 @@ pub async fn show(
         panel.apps.proxy.secured().await?
     };
     let deploys = panel.apps.deploys(app.id).await?;
+    let connection = panel.apps.connection(&app).await?;
+    let folders = panel.apps.folders(app.id).await?;
     let current = deploys.iter().find(|deploy| deploy.status == "succeeded");
     Ok(Json(Details {
+        connection,
+        folders: folders.into_iter().map(|folder| folder.path).collect(),
         port: current.and_then(|deploy| deploy.port).or(app.port),
         settings: Settings {
             memory_mb: app.memory_mb,

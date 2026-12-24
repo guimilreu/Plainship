@@ -13,19 +13,20 @@ use bollard::{
     models::{
         ContainerBlkioStatEntry, ContainerCreateBody, ContainerInspectResponse,
         ContainerNetworkStats, ContainerStateStatusEnum, ContainerSummary,
-        ContainerSummaryStateEnum, EventMessage, ExecConfig, HostConfig, HostConfigLogConfig,
-        NetworkCreateRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum,
+        ContainerSummaryStateEnum, EndpointSettings, EventMessage, ExecConfig, HostConfig,
+        HostConfigLogConfig, Mount, MountType, NetworkCreateRequest, NetworkingConfig, PortBinding,
+        RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
     },
     query_parameters::{
         CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
         DownloadFromContainerOptionsBuilder, EventsOptionsBuilder, ImportImageOptionsBuilder,
-        InspectImageOptions, ListContainersOptionsBuilder, LogsOptionsBuilder,
-        RemoveContainerOptionsBuilder, RemoveImageOptions, StatsOptionsBuilder,
-        StopContainerOptionsBuilder, UploadToContainerOptionsBuilder,
+        InspectImageOptions, ListContainersOptionsBuilder, ListVolumesOptionsBuilder,
+        LogsOptionsBuilder, RemoveContainerOptionsBuilder, RemoveImageOptions, RemoveVolumeOptions,
+        StatsOptionsBuilder, StopContainerOptions, UploadToContainerOptionsBuilder,
     },
 };
 use futures_util::{Stream, StreamExt, TryStreamExt};
-use tokio::time::sleep;
+use tokio::{io::AsyncWriteExt, time::sleep};
 
 use crate::{
     error::{Error, Result},
@@ -40,12 +41,20 @@ const LABEL_DEPLOY: &str = "plainship.deploy";
 const LABEL_PROXY: &str = "plainship.proxy";
 /// Marks the container that runs BuildKit, with how it was created.
 const LABEL_BUILDER: &str = "plainship.builder";
-const STOP_SECONDS: i32 = 10;
+/// Marks what exists only for one task, like testing a backup, with the name of
+/// the task. Whatever is found when the panel starts is a leftover.
+const LABEL_TASK: &str = "plainship.task";
+/// How long something with data has to write it all to the disk when it stops.
+/// Docker gives everything else 10 seconds.
+const STOP_WITH_DATA_SECONDS: i64 = 60;
 /// The last words of a version that did not start.
 const LAST_LOGS: &str = "50";
 /// What BuildKit keeps so that the next build is faster.
 const BUILD_CACHE_MB: &str = "4000";
 const GB: i64 = 1024 * 1024 * 1024;
+/// PostgreSQL shares memory between its processes, and Docker's 64 MB are not
+/// enough for large queries. What is used counts for the limit of the app.
+const SHARED_MEMORY: i64 = 256 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -65,6 +74,26 @@ pub struct Spec<'a> {
     pub cpu_millis: Option<i64>,
     /// `NAME=value` pairs.
     pub env: Vec<String>,
+    /// Runs this instead of what the image says.
+    pub command: Option<Vec<String>>,
+    pub folders: &'a [Folder],
+}
+
+/// A Docker volume, and where it appears inside a container.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct Folder {
+    pub name: String,
+    pub path: String,
+}
+
+/// A container for one task on some folders. It has no network.
+pub struct Helper<'a> {
+    pub task: &'a str,
+    pub image: &'a str,
+    pub memory_mb: i64,
+    pub env: Vec<String>,
+    pub command: Option<Vec<String>>,
+    pub folders: &'a [Folder],
 }
 
 pub struct ProxySpec<'a> {
@@ -118,6 +147,8 @@ pub struct Container {
     pub app_id: i64,
     pub deploy_id: i64,
     pub running: bool,
+    /// Waiting while its folders are copied. It counts as running.
+    pub paused: bool,
     pub restarts: i64,
     pub exit_code: i64,
     pub out_of_memory: bool,
@@ -153,8 +184,13 @@ impl Engine {
         self.ensure_network().await?;
         let name = container_name(spec.app_name, spec.deploy_id);
         let memory = spec.memory_mb * 1024 * 1024;
+        let has_data = !spec.folders.is_empty();
+        for folder in spec.folders {
+            self.create_volume(&folder.name, None).await?;
+        }
         let body = ContainerCreateBody {
             image: Some(spec.image.to_owned()),
+            cmd: spec.command.clone(),
             env: Some(spec.env.clone()),
             labels: Some(HashMap::from([
                 (LABEL_INSTANCE.to_owned(), self.instance.clone()),
@@ -169,7 +205,21 @@ impl Engine {
                 nano_cpus: spec.cpu_millis.map(|millis| millis * 1_000_000),
                 pids_limit: Some(2048),
                 init: Some(true),
+                mounts: Some(mounts(spec.folders)),
+                shm_size: Some(SHARED_MEMORY),
                 ..common_config()
+            }),
+            stop_timeout: has_data.then_some(STOP_WITH_DATA_SECONDS),
+            // Two versions never run at the same time when there is data, so
+            // the name of the app always leads to the right one.
+            networking_config: has_data.then(|| NetworkingConfig {
+                endpoints_config: Some(HashMap::from([(
+                    NETWORK.to_owned(),
+                    EndpointSettings {
+                        aliases: Some(vec![spec.app_name.to_owned()]),
+                        ..Default::default()
+                    },
+                )])),
             }),
             ..Default::default()
         };
@@ -498,10 +548,220 @@ impl Engine {
     }
 
     pub async fn stop(&self, id: &str) -> Result<()> {
-        let options = StopContainerOptionsBuilder::default()
-            .t(STOP_SECONDS)
+        let stopped = self.docker.stop_container(id, None::<StopContainerOptions>);
+        ignore_missing(stopped.await)
+    }
+
+    /// Freezes every program of a container, until `resume`.
+    pub async fn pause(&self, id: &str) -> Result<()> {
+        self.docker.pause_container(id).await?;
+        Ok(())
+    }
+
+    pub async fn resume(&self, id: &str) -> Result<()> {
+        match self.docker.unpause_container(id).await {
+            // It stopped or resumed in the meantime.
+            Err(DockerError::DockerResponseServerError {
+                status_code: 409 | 500,
+                ..
+            }) => Ok(()),
+            result => ignore_missing(result),
+        }
+    }
+
+    /// `task` marks a volume that is not the data of any app.
+    pub async fn create_volume(&self, name: &str, task: Option<&str>) -> Result<()> {
+        let mut labels = HashMap::from([(LABEL_INSTANCE.to_owned(), self.instance.clone())]);
+        labels.extend(task.map(|task| (LABEL_TASK.to_owned(), task.to_owned())));
+        // Docker returns the existing one when there is one.
+        let request = VolumeCreateRequest {
+            name: Some(name.to_owned()),
+            labels: Some(labels),
+            ..Default::default()
+        };
+        self.docker.create_volume(request).await?;
+        Ok(())
+    }
+
+    pub async fn remove_volume(&self, name: &str) -> Result<()> {
+        let removed = self
+            .docker
+            .remove_volume(name, None::<RemoveVolumeOptions>)
+            .await;
+        ignore_missing(removed)
+    }
+
+    /// A new name for the data of an app.
+    pub fn volume_name(&self, app_name: &str, id: &str) -> String {
+        format!("plainship-data-{}-{app_name}-{id}", self.instance)
+    }
+
+    /// Creates a container for a task, without starting it.
+    pub async fn create_helper(&self, helper: &Helper<'_>) -> Result<String> {
+        let memory = helper.memory_mb * 1024 * 1024;
+        let body = ContainerCreateBody {
+            image: Some(helper.image.to_owned()),
+            cmd: helper.command.clone(),
+            env: Some(helper.env.clone()),
+            labels: Some(HashMap::from([
+                (LABEL_INSTANCE.to_owned(), self.instance.clone()),
+                (LABEL_TASK.to_owned(), helper.task.to_owned()),
+            ])),
+            host_config: Some(HostConfig {
+                memory: Some(memory),
+                memory_swap: Some(memory),
+                shm_size: Some(SHARED_MEMORY),
+                // The apps go first when there is not enough for everyone.
+                cpu_shares: Some(256),
+                oom_score_adj: Some(500),
+                init: Some(true),
+                mounts: Some(mounts(helper.folders)),
+                network_mode: Some("none".to_owned()),
+                restart_policy: None,
+                ..common_config()
+            }),
+            stop_timeout: Some(STOP_WITH_DATA_SECONDS),
+            ..Default::default()
+        };
+        Ok(self.docker.create_container(None, body).await?.id)
+    }
+
+    /// Removes the containers and volumes of a task, or of all of them.
+    pub async fn clean_up(&self, task: Option<&str>) -> Result<()> {
+        let instance = format!("{LABEL_INSTANCE}={}", self.instance);
+        let task = task.map_or(LABEL_TASK.to_owned(), |task| format!("{LABEL_TASK}={task}"));
+        let filters = HashMap::from([("label", vec![instance.as_str(), task.as_str()])]);
+        let options = ListContainersOptionsBuilder::default()
+            .all(true)
+            .filters(&filters)
             .build();
-        ignore_missing(self.docker.stop_container(id, Some(options)).await)
+        for container in self.docker.list_containers(Some(options)).await? {
+            if let Some(id) = container.id {
+                self.remove(&id).await?;
+            }
+        }
+        let options = ListVolumesOptionsBuilder::default()
+            .filters(&filters)
+            .build();
+        let found = self.docker.list_volumes(Some(options)).await?;
+        for volume in found.volumes.unwrap_or_default() {
+            self.remove_volume(&volume.name).await?;
+        }
+        Ok(())
+    }
+
+    /// Everything under a path of a container, as a tar.
+    pub fn archive(
+        &self,
+        id: &str,
+        path: &str,
+    ) -> impl Stream<Item = Result<Bytes>> + Send + Unpin + use<> {
+        let options = DownloadFromContainerOptionsBuilder::default()
+            .path(path)
+            .build();
+        let docker = self.docker.clone();
+        let archive = docker.download_from_container(id, Some(options));
+        Box::pin(archive.map_err(Error::from))
+    }
+
+    /// What was added to a container outside of its folders.
+    pub async fn added_files(&self, id: &str) -> Result<Vec<String>> {
+        let changes = self.docker.container_changes(id).await?;
+        let paths = changes.unwrap_or_default().into_iter();
+        Ok(paths.map(|change| change.path).collect())
+    }
+
+    /// What a program inside a container prints. It ends with an error when
+    /// the program does.
+    pub async fn output(
+        &self,
+        id: &str,
+        command: &[&str],
+    ) -> Result<impl Stream<Item = Result<Bytes>> + Send + Unpin + use<>> {
+        let command: Vec<_> = command.iter().map(|&arg| arg.to_owned()).collect();
+        let (exec, output) = self.stream(id, &command, &[]).await?;
+        let state = Some((self.clone(), exec, output, String::new()));
+        Ok(Box::pin(futures_util::stream::try_unfold(
+            state,
+            |state| async move {
+                let Some((engine, exec, mut output, mut errors)) = state else {
+                    return Ok(None);
+                };
+                while let Some(chunk) = output.try_next().await? {
+                    match chunk {
+                        LogOutput::StdErr { message } => {
+                            keep_end(&mut errors, &String::from_utf8_lossy(&message));
+                        }
+                        chunk => {
+                            let bytes = chunk.into_bytes();
+                            return Ok(Some((bytes, Some((engine, exec, output, errors)))));
+                        }
+                    }
+                }
+                match engine.exit_code(&exec).await? {
+                    0 => Ok(None),
+                    code => Err(failure(code, &errors)),
+                }
+            },
+        )))
+    }
+
+    /// Runs a program inside a container with `input`, and fails if it does.
+    pub async fn feed(
+        &self,
+        id: &str,
+        command: &[&str],
+        mut input: impl Stream<Item = Result<Bytes>> + Unpin,
+    ) -> Result<()> {
+        let config = ExecConfig {
+            attach_stdin: Some(true),
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            cmd: Some(command.iter().map(|&arg| arg.to_owned()).collect()),
+            ..Default::default()
+        };
+        let exec = self.docker.create_exec(id, config).await?.id;
+        let StartExecResults::Attached {
+            mut output,
+            input: mut stdin,
+        } = self.docker.start_exec(&exec, None).await?
+        else {
+            return Err(Error::Internal(
+                "Docker did not attach to the program.".into(),
+            ));
+        };
+        let mut printed = String::new();
+        let write = async {
+            while let Some(chunk) = input.try_next().await? {
+                if stdin.write_all(&chunk).await.is_err() {
+                    // The program ended early, and its exit code says why.
+                    return Ok(());
+                }
+            }
+            let _ = stdin.shutdown().await;
+            Ok::<_, Error>(())
+        };
+        // Reading at the same time, or a program that prints a lot would wait
+        // forever.
+        let read = async {
+            while let Some(chunk) = output.try_next().await? {
+                keep_end(&mut printed, &String::from_utf8_lossy(&chunk.into_bytes()));
+            }
+            Ok::<_, Error>(())
+        };
+        tokio::pin!(write, read);
+        tokio::select! {
+            result = &mut write => {
+                result?;
+                read.await?;
+            }
+            // It ended without waiting for the rest of the input.
+            result = &mut read => result?,
+        }
+        match self.exit_code(&exec).await? {
+            0 => Ok(()),
+            code => Err(failure(code, &printed)),
+        }
     }
 
     pub async fn remove(&self, id: &str) -> Result<()> {
@@ -671,6 +931,35 @@ impl Engine {
     }
 }
 
+fn mounts(folders: &[Folder]) -> Vec<Mount> {
+    let mount = |folder: &Folder| Mount {
+        typ: Some(MountType::VOLUME),
+        source: Some(folder.name.clone()),
+        target: Some(folder.path.clone()),
+        ..Default::default()
+    };
+    folders.iter().map(mount).collect()
+}
+
+/// Adds to a text that only matters for its last lines.
+fn keep_end(text: &mut String, more: &str) {
+    const KEPT: usize = 2_000;
+    text.push_str(more);
+    if text.len() > KEPT {
+        let start = text.ceil_char_boundary(text.len() - KEPT);
+        text.drain(..start);
+    }
+}
+
+fn failure(code: i64, printed: &str) -> Error {
+    let mut lines = printed.lines().map(str::trim);
+    let last = lines.rfind(|line| !line.is_empty());
+    Error::Internal(match last {
+        Some(line) => line.to_owned(),
+        None => format!("The program ended with code {code}."),
+    })
+}
+
 /// What every container gets, whatever it runs.
 fn common_config() -> HostConfig {
     HostConfig {
@@ -732,7 +1021,11 @@ fn parse(details: ContainerInspectResponse) -> Option<Container> {
         id: details.id?,
         app_id: labels.get(LABEL_APP)?.parse().ok()?,
         deploy_id: labels.get(LABEL_DEPLOY)?.parse().ok()?,
-        running: state.status == Some(ContainerStateStatusEnum::RUNNING),
+        running: matches!(
+            state.status,
+            Some(ContainerStateStatusEnum::RUNNING | ContainerStateStatusEnum::PAUSED)
+        ),
+        paused: state.status == Some(ContainerStateStatusEnum::PAUSED),
         restarts: details.restart_count.unwrap_or(0),
         exit_code: state.exit_code.unwrap_or(0),
         out_of_memory: state.oom_killed.unwrap_or(false),

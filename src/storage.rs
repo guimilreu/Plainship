@@ -1,0 +1,521 @@
+//! Where backups are kept: any storage that speaks the S3 protocol.
+
+use std::{io, time::Duration};
+
+use axum::body::Bytes;
+use flate2::{
+    Compression,
+    write::{GzEncoder, MultiGzDecoder},
+};
+use futures_util::{Stream, TryStreamExt, stream};
+use io::Write;
+use reqwest::{Client, Method, Response, StatusCode, Url, header::ETAG, redirect::Policy};
+use rusty_s3::{
+    Bucket, Credentials, S3Action, UrlStyle,
+    actions::{CreateMultipartUpload, ListObjectsV2},
+};
+use serde::{Deserialize, Serialize};
+use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    auth,
+    error::{Error, Result},
+};
+
+/// S3 takes up to 10 000 parts, of 5 MB or more. Each one is in memory while
+/// it is sent, so they start small and only grow for very large backups.
+const PART: usize = 8 * 1024 * 1024;
+const LARGE_PART: usize = 32 * 1024 * 1024;
+const LARGE_AFTER: u16 = 1_000;
+const MAX_PARTS: u16 = 10_000;
+const SIGNED_FOR: Duration = Duration::from_secs(60 * 60);
+const TIMEOUT: Duration = Duration::from_secs(30);
+/// For one part, on a slow connection.
+const PART_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const RETRIES: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_secs(2),
+    Duration::from_secs(15),
+];
+/// A page of a list has up to 1000 files.
+const MAX_PAGES: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Destination {
+    /// Like `https://s3.eu-west-1.amazonaws.com`.
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    /// A folder inside the bucket, for a bucket with other things.
+    pub folder: String,
+    pub access_key: String,
+    /// Never sent to the browser. `None` from there means "the saved one".
+    pub secret_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Found {
+    pub key: String,
+    pub size: i64,
+}
+
+#[derive(Clone)]
+pub struct Storage {
+    http: Client,
+    bucket: Bucket,
+    credentials: Credentials,
+    folder: String,
+}
+
+impl Destination {
+    /// Without what the browser must not have.
+    pub fn redacted(mut self) -> Self {
+        self.secret_key = None;
+        self
+    }
+
+    /// Whether a saved secret can be used for this one too. If anything else
+    /// changed, whoever can open the panel could send the secret elsewhere.
+    pub fn same_account(&self, other: &Self) -> bool {
+        (&self.endpoint, &self.access_key) == (&other.endpoint, &other.access_key)
+    }
+
+    pub fn normalize(&mut self) {
+        for text in [
+            &mut self.endpoint,
+            &mut self.region,
+            &mut self.bucket,
+            &mut self.access_key,
+        ] {
+            *text = text.trim().to_owned();
+        }
+        self.folder = self.folder.trim().trim_matches('/').to_owned();
+        if !self.endpoint.is_empty() && !self.endpoint.contains("://") {
+            self.endpoint.insert_str(0, "https://");
+        }
+        if self.region.is_empty() {
+            self.region = "us-east-1".into();
+        }
+    }
+}
+
+impl Storage {
+    pub fn new(to: &Destination) -> Result<Self> {
+        let invalid = |message: &str| Error::Invalid(message.to_owned());
+        let endpoint = Url::parse(&to.endpoint)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+            .ok_or_else(|| {
+                invalid(
+                    "Enter the address of the storage, like https://s3.eu-west-1.amazonaws.com.",
+                )
+            })?;
+        let secret = to.secret_key.as_deref().unwrap_or_default();
+        if to.bucket.is_empty() || to.bucket.contains('/') {
+            return Err(invalid("Enter the name of the bucket."));
+        }
+        if to.access_key.is_empty() || secret.is_empty() {
+            return Err(invalid("Enter the access key and its secret."));
+        }
+        if to.folder.len() > 200 || to.folder.chars().any(char::is_control) {
+            return Err(invalid("That is not a name for a folder."));
+        }
+        let bucket = Bucket::new(
+            endpoint,
+            UrlStyle::Path,
+            to.bucket.clone(),
+            to.region.clone(),
+        )
+        .map_err(|err| invalid(&err.to_string()))?;
+        let http = Client::builder()
+            .connect_timeout(TIMEOUT)
+            .redirect(Policy::none())
+            .build()
+            .map_err(|err| Error::Internal(err.to_string()))?;
+        Ok(Self {
+            http,
+            bucket,
+            credentials: Credentials::new(&to.access_key, secret),
+            folder: to.folder.clone(),
+        })
+    }
+
+    /// Where a file with this name goes.
+    pub fn key(&self, name: &str) -> String {
+        if self.folder.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}/{name}", self.folder)
+        }
+    }
+
+    /// Does everything that a backup needs, with a tiny file.
+    pub async fn check(&self) -> Result<()> {
+        let id = &auth::token()?[..8];
+        let key = self.key(&format!("plainship-test-{id}"));
+        let test = stream::iter([Ok(Bytes::from_static(b"Plainship can write here.\n"))]);
+        self.upload(&key, test, &CancellationToken::new()).await?;
+        let read: Vec<Bytes> = self.download(&key).await?.try_collect().await?;
+        self.delete(&key).await?;
+        self.list().await?;
+        if read.concat().starts_with(b"Plainship") {
+            Ok(())
+        } else {
+            Err(Error::Internal(
+                "The storage did not return what was sent to it.".into(),
+            ))
+        }
+    }
+
+    /// Sends a file of any size, and returns how large it was. Until it ends,
+    /// the storage has nothing with that name.
+    pub async fn upload(
+        &self,
+        key: &str,
+        content: impl Stream<Item = Result<Bytes>> + Unpin,
+        cancel: &CancellationToken,
+    ) -> Result<i64> {
+        let action = self
+            .bucket
+            .create_multipart_upload(Some(&self.credentials), key);
+        let created = self
+            .send(Method::POST, action.sign(SIGNED_FOR), Bytes::new(), TIMEOUT)
+            .await?;
+        let created = text(created).await?;
+        let upload = CreateMultipartUpload::parse_response(&created).map_err(strange)?;
+        let id = upload.upload_id();
+        let sent = tokio::select! {
+            sent = self.upload_parts(key, id, content) => sent,
+            () = cancel.cancelled() => Err(Error::Conflict("It was canceled.".into())),
+        };
+        if sent.is_err() {
+            // What was sent would stay there, and be paid for, unseen.
+            let action = self
+                .bucket
+                .abort_multipart_upload(Some(&self.credentials), key, id);
+            let aborted = self
+                .send(
+                    Method::DELETE,
+                    action.sign(SIGNED_FOR),
+                    Bytes::new(),
+                    TIMEOUT,
+                )
+                .await;
+            if let Err(err) = aborted {
+                eprintln!("error: could not remove an incomplete backup: {err}");
+            }
+        }
+        sent
+    }
+
+    async fn upload_parts(
+        &self,
+        key: &str,
+        id: &str,
+        mut content: impl Stream<Item = Result<Bytes>> + Unpin,
+    ) -> Result<i64> {
+        let mut tags = Vec::new();
+        let mut size = 0;
+        let mut rest = Vec::with_capacity(PART);
+        let mut ended = false;
+        for number in 1..=MAX_PARTS {
+            let wanted = if number <= LARGE_AFTER {
+                PART
+            } else {
+                LARGE_PART
+            };
+            while rest.len() < wanted && !ended {
+                match content.try_next().await? {
+                    Some(chunk) => rest.extend_from_slice(&chunk),
+                    None => ended = true,
+                }
+            }
+            let next = rest.split_off(rest.len().min(wanted));
+            let part = Bytes::from(std::mem::replace(&mut rest, next));
+            size += part.len() as i64;
+            let action = self
+                .bucket
+                .upload_part(Some(&self.credentials), key, number, id);
+            let response = self
+                .send(Method::PUT, action.sign(SIGNED_FOR), part, PART_TIMEOUT)
+                .await?;
+            let tag = response.headers().get(ETAG).and_then(|t| t.to_str().ok());
+            tags.push(tag.ok_or_else(|| strange("no ETag"))?.to_owned());
+            if ended && rest.is_empty() {
+                let tags = tags.iter().map(String::as_str);
+                let action =
+                    self.bucket
+                        .complete_multipart_upload(Some(&self.credentials), key, id, tags);
+                let url = action.sign(SIGNED_FOR);
+                let response = self
+                    .send(Method::POST, url, action.body().into(), PART_TIMEOUT)
+                    .await?;
+                // S3 can answer 200 here and describe an error in the body.
+                let answer = text(response).await?;
+                return if answer.contains("<Error>") {
+                    Err(refused(StatusCode::OK, &answer))
+                } else {
+                    Ok(size)
+                };
+            }
+        }
+        Err(Error::Internal(
+            "It is too large for one backup, which can have up to 290 GB.".into(),
+        ))
+    }
+
+    pub async fn download(
+        &self,
+        key: &str,
+    ) -> Result<impl Stream<Item = Result<Bytes>> + Send + Unpin + use<>> {
+        let action = self.bucket.get_object(Some(&self.credentials), key);
+        let request = self.http.get(action.sign(SIGNED_FOR)).send();
+        let response = timeout(TIMEOUT, request)
+            .await
+            .map_err(|_| Error::Internal("The storage did not answer in time.".into()))?
+            .map_err(unreachable)?;
+        let response = accepted(response).await?;
+        let chunks = response.bytes_stream().map_err(unreachable);
+        Ok(Box::pin(stream::try_unfold(
+            Box::pin(chunks),
+            |mut chunks| async move {
+                let chunk = timeout(TIMEOUT, chunks.try_next()).await.map_err(|_| {
+                    Error::Internal("The storage stopped sending the backup.".into())
+                })??;
+                Ok(chunk.map(|chunk| (chunk, chunks)))
+            },
+        )))
+    }
+
+    pub async fn delete(&self, key: &str) -> Result<()> {
+        let action = self.bucket.delete_object(Some(&self.credentials), key);
+        self.send(
+            Method::DELETE,
+            action.sign(SIGNED_FOR),
+            Bytes::new(),
+            TIMEOUT,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Every file in the folder.
+    pub async fn list(&self) -> Result<Vec<Found>> {
+        let mut found = Vec::new();
+        let mut token = None;
+        for _ in 0..MAX_PAGES {
+            let mut action = self.bucket.list_objects_v2(Some(&self.credentials));
+            action.with_prefix(self.key(""));
+            if let Some(token) = token.take() {
+                action.with_continuation_token(token);
+            }
+            let response = self
+                .send(Method::GET, action.sign(SIGNED_FOR), Bytes::new(), TIMEOUT)
+                .await?;
+            let page = ListObjectsV2::parse_response(&text(response).await?).map_err(strange)?;
+            found.extend(page.contents.into_iter().map(|file| Found {
+                key: file.key,
+                size: file.size.unwrap_or(0) as i64,
+            }));
+            match page.next_continuation_token {
+                Some(next) => token = Some(next),
+                None => break,
+            }
+        }
+        Ok(found)
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        url: Url,
+        body: Bytes,
+        limit: Duration,
+    ) -> Result<Response> {
+        let mut result = Err(Error::Internal(String::new()));
+        for delay in RETRIES {
+            sleep(delay).await;
+            let request = self
+                .http
+                .request(method.clone(), url.clone())
+                .timeout(limit)
+                .body(body.clone());
+            result = match request.send().await {
+                Ok(response) => {
+                    let temporary = response.status().is_server_error()
+                        || response.status() == StatusCode::TOO_MANY_REQUESTS;
+                    let response = accepted(response).await;
+                    if !temporary {
+                        return response;
+                    }
+                    response
+                }
+                Err(err) => Err(unreachable(err)),
+            };
+        }
+        result
+    }
+}
+
+async fn accepted(response: Response) -> Result<Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let body = response.text().await.unwrap_or_default();
+    Err(refused(status, &body))
+}
+
+/// The storage says why in XML.
+fn refused(status: StatusCode, body: &str) -> Error {
+    let field = |name: &str| {
+        let (_, rest) = body.split_once(&format!("<{name}>"))?;
+        let (value, _) = rest.split_once(&format!("</{name}>"))?;
+        Some(value.trim()).filter(|value| !value.is_empty())
+    };
+    let reason = field("Message").or_else(|| field("Code"));
+    Error::Internal(match reason {
+        Some(reason) => format!("The storage refused it: {reason}"),
+        None => format!("The storage answered {status}."),
+    })
+}
+
+async fn text(response: Response) -> Result<String> {
+    response.text().await.map_err(unreachable)
+}
+
+fn unreachable(err: reqwest::Error) -> Error {
+    // The address has a signature, which is as good as the secret for a while.
+    let err = err.without_url();
+    let mut cause: &dyn std::error::Error = &err;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    Error::Internal(format!("The storage cannot be reached: {cause}"))
+}
+
+fn strange(err: impl std::fmt::Display) -> Error {
+    Error::Internal(format!(
+        "The storage gave an answer that Plainship does not understand: {err}"
+    ))
+}
+
+pub fn compress(
+    content: impl Stream<Item = Result<Bytes>> + Send + Unpin,
+) -> impl Stream<Item = Result<Bytes>> + Send + Unpin {
+    let encoder = GzEncoder::new(Vec::new(), Compression::new(6));
+    Box::pin(stream::try_unfold(
+        Some((content, encoder)),
+        |state| async move {
+            let Some((mut content, mut encoder)) = state else {
+                return Ok(None);
+            };
+            while let Some(chunk) = content.try_next().await? {
+                encoder.write_all(&chunk).map_err(damaged)?;
+                if !encoder.get_ref().is_empty() {
+                    let ready = std::mem::take(encoder.get_mut());
+                    return Ok(Some((Bytes::from(ready), Some((content, encoder)))));
+                }
+            }
+            let last = encoder.finish().map_err(damaged)?;
+            Ok(Some((Bytes::from(last), None)))
+        },
+    ))
+}
+
+/// Fails at the end if the content is not all there.
+pub fn decompress(
+    content: impl Stream<Item = Result<Bytes>> + Send + Unpin,
+) -> impl Stream<Item = Result<Bytes>> + Send + Unpin {
+    /// A few bytes can turn into a thousand times more.
+    const STEP: usize = 4 * 1024;
+    let decoder = MultiGzDecoder::new(Vec::new());
+    let state = Some((content, Bytes::new(), decoder));
+    Box::pin(stream::try_unfold(state, |state| async move {
+        let Some((mut content, mut waiting, mut decoder)) = state else {
+            return Ok(None);
+        };
+        loop {
+            if waiting.is_empty() {
+                match content.try_next().await? {
+                    Some(chunk) => waiting = chunk,
+                    None => {
+                        let last = decoder.finish().map_err(damaged)?;
+                        return Ok(Some((Bytes::from(last), None)));
+                    }
+                }
+            }
+            let step = waiting.split_to(waiting.len().min(STEP));
+            decoder.write_all(&step).map_err(damaged)?;
+            if !decoder.get_ref().is_empty() {
+                let ready = std::mem::take(decoder.get_mut());
+                let state = Some((content, waiting, decoder));
+                return Ok(Some((Bytes::from(ready), state)));
+            }
+        }
+    }))
+}
+
+fn damaged(err: io::Error) -> Error {
+    Error::Internal(format!("The backup is damaged: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunks(parts: &[&[u8]]) -> impl Stream<Item = Result<Bytes>> + Send + Unpin + use<> {
+        let parts: Vec<_> = parts
+            .iter()
+            .map(|p| Ok(Bytes::copy_from_slice(p)))
+            .collect();
+        stream::iter(parts)
+    }
+
+    async fn all(content: impl Stream<Item = Result<Bytes>>) -> Result<Vec<u8>> {
+        Ok(content.try_collect::<Vec<_>>().await?.concat())
+    }
+
+    #[tokio::test]
+    async fn a_backup_that_is_cut_short_is_noticed() {
+        let text = b"INSERT INTO orders VALUES (1);\n".repeat(20_000);
+        let parts: Vec<&[u8]> = text.chunks(9_000).collect();
+        let packed = all(compress(chunks(&parts))).await.unwrap();
+        assert!(packed.len() < text.len() / 10);
+
+        let parts: Vec<&[u8]> = packed.chunks(700).collect();
+        assert_eq!(all(decompress(chunks(&parts))).await.unwrap(), text);
+        let cut = &parts[..parts.len() - 1];
+        assert!(all(decompress(chunks(cut))).await.is_err());
+        assert!(all(decompress(chunks(&[b"not a backup"]))).await.is_err());
+    }
+
+    #[test]
+    fn a_destination_accepts_what_people_paste() {
+        let mut to = Destination {
+            endpoint: " s3.eu-west-1.amazonaws.com ".into(),
+            region: String::new(),
+            bucket: "acme".into(),
+            folder: "/plainship/".into(),
+            access_key: "key".into(),
+            secret_key: Some("secret".into()),
+        };
+        to.normalize();
+        assert_eq!(to.endpoint, "https://s3.eu-west-1.amazonaws.com");
+        assert_eq!(to.region, "us-east-1");
+        let storage = Storage::new(&to).unwrap();
+        assert_eq!(storage.key("shop/a.gz"), "plainship/shop/a.gz");
+        to.secret_key = None;
+        assert!(Storage::new(&to).is_err());
+    }
+
+    #[test]
+    fn a_refusal_is_explained() {
+        let body = "<Error><Code>AccessDenied</Code><Message>Access Denied.</Message></Error>";
+        let err = refused(StatusCode::FORBIDDEN, body).to_string();
+        assert_eq!(err, "The storage refused it: Access Denied.");
+        let err = refused(StatusCode::BAD_GATEWAY, "").to_string();
+        assert_eq!(err, "The storage answered 502 Bad Gateway.");
+    }
+}

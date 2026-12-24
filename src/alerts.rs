@@ -66,6 +66,13 @@ pub struct Rules {
     pub crashes: bool,
     pub deploys: bool,
     pub usage: bool,
+    #[serde(default = "yes")]
+    pub backups: bool,
+}
+
+/// For settings from before backups existed.
+fn yes() -> bool {
+    true
 }
 
 impl Default for Rules {
@@ -74,6 +81,7 @@ impl Default for Rules {
             crashes: true,
             deploys: true,
             usage: true,
+            backups: true,
         }
     }
 }
@@ -84,6 +92,7 @@ enum Kind {
     Crash,
     Deploy,
     Usage,
+    Backup,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -226,6 +235,7 @@ impl Alerts {
                 Kind::Crash => settings.rules.crashes,
                 Kind::Deploy => settings.rules.deploys,
                 Kind::Usage => settings.rules.usage,
+                Kind::Backup => settings.rules.backups,
             };
             if !wanted || (settings.email.is_none() && settings.webhook.is_none()) {
                 continue;
@@ -290,7 +300,8 @@ impl Alerts {
                     continue;
                 }
                 let since = *open.well_since.get_or_insert(now);
-                let quiet = if key.starts_with("deploy:") { 0 } else { QUIET };
+                let once = key.starts_with("deploy:") || key.starts_with("backup:");
+                let quiet = if once { 0 } else { QUIET };
                 if now - since >= quiet {
                     messages.push((key.clone(), None));
                 }
@@ -451,6 +462,14 @@ fn problems(overview: &Overview) -> Vec<Problem> {
     }
     for app in &overview.apps {
         let name = &app.name;
+        problems.extend(app.backup_problem.as_ref().map(|problem| Problem {
+            key: format!("backup:{}", app.id),
+            kind: Kind::Backup,
+            app: Some(name.clone()),
+            title: format!("{name} has no good backup"),
+            text: problem.clone(),
+            patience: 0,
+        }));
         let (key, kind, title) = match app.state {
             State::Crashed => (
                 format!("crash:{}", app.id),

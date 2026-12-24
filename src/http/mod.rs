@@ -3,6 +3,7 @@
 mod account;
 mod apps;
 mod assets;
+mod data;
 mod github;
 mod telemetry;
 
@@ -25,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     apps::Apps,
     auth::Auth,
+    backups::Backups,
     error::{Error, Result},
     logs::Logs,
     monitor::{Monitor, Overview},
@@ -35,6 +37,7 @@ pub struct Panel {
     pub apps: Apps,
     pub monitor: Monitor,
     pub logs: Logs,
+    pub backups: Backups,
     pub overview: watch::Receiver<Overview>,
     /// Ends the open streams, which would otherwise hold up a restart.
     pub closing: CancellationToken,
@@ -82,6 +85,23 @@ pub fn router(panel: Arc<Panel>) -> Router {
         .route("/api/apps/{name}/cancel", post(apps::cancel))
         .route("/api/apps/{name}/rollback", post(apps::roll_back))
         .route("/api/apps/{name}/deploys/{id}/log", get(apps::deploy_log))
+        .route("/api/apps/{name}/folders", put(data::set_folders))
+        .route(
+            "/api/apps/{name}/backups",
+            get(data::backups)
+                .post(data::back_up)
+                .put(data::set_schedule),
+        )
+        .route("/api/apps/{name}/backups/cancel", post(data::cancel))
+        .route("/api/apps/{name}/backups/others", get(data::others))
+        .route("/api/apps/{name}/restore", post(data::restore))
+        .route("/api/apps/{name}/restore/undo", post(data::undo_restore))
+        .route(
+            "/api/backups",
+            get(data::destination)
+                .put(data::set_destination)
+                .delete(data::forget_destination),
+        )
         .route("/api/github", get(github::show).delete(github::disconnect))
         .route("/api/github/manifest", post(github::manifest))
         .route("/api/github/connect", post(github::connect))
