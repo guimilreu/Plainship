@@ -1,0 +1,25 @@
+# Security policy
+
+## Report a problem
+
+Please do not open a public issue for a vulnerability. Use [**Report a vulnerability**](https://github.com/guimilreu/Plainship/security/advisories/new) instead, which only the maintainer can read. Say which version it is, what someone could do with it, and how to reproduce it.
+
+You can expect a first answer within a week. Once there is a fix, it is released together with an advisory that credits you, unless you prefer otherwise.
+
+## Supported versions
+
+Only the latest release gets fixes. `sudo plainship upgrade` installs it, and `sudo plainship revert` goes back.
+
+## What to expect
+
+Whoever controls the panel controls Docker, and with it the server. These are the limits that Plainship keeps, and a way around any of them is a vulnerability:
+
+- Nobody gets into the panel without the password, or the setup link before there is one.
+- An app cannot reach the panel, the proxy's controls, or the secrets of another app.
+- Building a repository cannot read or change the server, the secrets of another app, or anything that runs.
+- Passwords are hashed, and other secrets are encrypted on disk. They are not written to logs, and the panel does not send saved keys back to the browser.
+
+These are not vulnerabilities:
+
+- The administrator, or someone with root or in the `docker` group, can do anything on the server.
+- Apps on the same server can open connections to each other, and share its kernel. Builds share one builder, which keeps the caches of each app apart, but a Dockerfile that chooses its own `# syntax` can get around that. Do not run code from people you do not trust next to things that matter.

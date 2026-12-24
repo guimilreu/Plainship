@@ -13,26 +13,23 @@ It is free, all of it: no paid plan, no locked features, no project limit.
 </picture>
 
 > [!WARNING]
-> **Plainship is young.** There is no installer and no upgrade command yet, and nobody has reviewed its security. Use it for experiments until [0.9.0](#roadmap).
+> **Plainship is young.** This is a release candidate: everything planned for 1.0.0 is here, and it now needs to run on servers other than ours. Keep a backup of anything that you would miss.
 
 **Contents:** [Try it](#try-it) · [Why](#why) · [Features](#features) · [Comparison](#how-it-compares-with-easypanel) · [How it works](#how-it-works) · [Security](#security) · [Roadmap](#roadmap) · [Development](#development) · [Contributing](#contributing) · [FAQ](#faq)
 
 ## Try it
 
-You need Linux with [Docker](https://docs.docker.com/engine/install/), on x86-64 or ARM64. Download the binary for your machine from the [latest release](https://github.com/guimilreu/Plainship/releases), and run it as a user that can access Docker:
+You need a Linux server with systemd, on x86-64 or ARM64. This installs Plainship as a service, and Docker if it is missing:
 
 ```sh
-tar -xzf plainship-*.tar.gz
-./plainship serve --data ./plainship-data
+curl -fsSL https://github.com/guimilreu/Plainship/releases/latest/download/install.sh | sudo sh
 ```
 
-It prints a link to create your account. The panel listens only on the server itself, so to open it from your computer, forward the port first:
+It ends with a link to create your account. The panel listens only on the server itself until you give it a domain, so the installer also prints the command that brings it to your computer.
 
-```sh
-ssh -L 4600:127.0.0.1:4600 you@your-server
-```
+`sudo plainship upgrade` installs the latest version while your apps keep running. If it does not start, the one before comes back on its own, and `sudo plainship revert` goes back whenever you want.
 
-Then point a domain to the server and add it to your app. Give the panel a domain too, in its settings, and you can connect GitHub there for private repositories and push to deploy. There is no installer yet; it comes with 0.9.0.
+The [guide](docs/GUIDE.md) covers domains, GitHub, databases, backups, moving to another server, and what to do when something is wrong.
 
 ## Why
 
@@ -85,9 +82,10 @@ A backup that was never restored is a hope. Plainship loads yours into an empty 
 - Chart CPU, memory, disk, and network for the server and each app, for up to 90 days
 - Follow logs live, and search the ones from last week, even after their container is gone
 - Hear about crashes, failed deploys, bad backups, and usage near a limit by email, Slack, Discord, or webhook
+- Install with one command, and upgrade with a way back
 - Dark mode, phones, keyboards, and screen readers
 
-An installer and upgrades that can be reverted come before 1.0.0. An API, a CLI, an MCP server, Docker Compose, teams, and multiple servers come [after 1.0.0](docs/PLAN.md#after-100).
+An API, a CLI, an MCP server, Docker Compose, teams, and multiple servers come [after 1.0.0](docs/PLAN.md#after-100).
 
 ## How it compares with Easypanel
 
@@ -142,7 +140,7 @@ A deployment panel controls Docker, and access to Docker is equivalent to root o
 - The panel listens only on the local machine unless you choose to expose it.
 - Every endpoint requires authentication unless it is explicitly listed as public.
 
-Until there is a private channel, please report problems as [issues](https://github.com/guimilreu/Plainship/issues) without the details of how to exploit them. A security policy and a security review are part of the road to 1.0.0.
+To report a problem, follow the [security policy](SECURITY.md).
 
 ## Roadmap
 
@@ -155,8 +153,8 @@ Each milestone is a release that is useful on its own. It ships when it is demon
 | 0.3.0 | **Build from source:** GitHub, push to deploy, rollback | **Released** |
 | 0.4.0 | **See everything:** metrics, log search, rewind, alerts | **Released** |
 | 0.5.0 | **Keep data safe:** databases, volumes, backups, restore | **Released** |
-| 0.9.0 | **Release candidate:** installer, upgrades, documentation, security review | Next |
-| 1.0.0 | **Stable:** no new features, only what 0.9.0 proved it needed | Planned |
+| 0.9.0 | **Release candidate:** installer, upgrades, documentation, security review | **Released** |
+| 1.0.0 | **Stable:** no new features, only what 0.9.0 proved it needed | Next |
 
 There are no dates. The [plan](docs/PLAN.md#road-to-100) says exactly what "done" means for each release.
 
@@ -178,6 +176,8 @@ The panel opens on `127.0.0.1:4600` with the interface inside it. To work on the
 |---|---|
 | `plainship serve` | Starts the panel on `127.0.0.1:4600`, with its data in `./data` |
 | `plainship serve --addr <host:port> --data <directory>` | Starts it somewhere else |
+| `plainship install`, `upgrade`, and `revert` | Manage the service. Only for servers, as root |
+| `plainship reset-password` | Gives the administrator a new password |
 | `plainship version` | Prints the version |
 
 CI runs these on every push, and builds static Linux binaries for x86-64 and ARM64. The last two need Docker, and the last one also needs Chrome:
@@ -195,6 +195,8 @@ npm --prefix web test
 | [`src`](src) | The server: accounts, apps, Docker, and the HTTP API |
 | [`web`](web) | The interface, and its browser tests |
 | [`tests`](tests) | Tests of the server against a real Docker |
+| [`install.sh`](install.sh) | What the install command runs |
+| [`docs/GUIDE.md`](docs/GUIDE.md) | How to use Plainship |
 | [`docs/PLAN.md`](docs/PLAN.md) | Scope, architecture, milestones, and risks |
 
 ## Contributing
@@ -211,13 +213,13 @@ Contributions are accepted under the project's license.
 ## FAQ
 
 **Can I use it now?**
-For experiments, yes. For production, wait for 0.9.0: upgrades and a security review are not there yet. Watch the repository's releases to follow along.
+Yes, with the care that a release candidate deserves. Set up backups first, and watch the repository's releases to hear about 1.0.0.
 
 **Will there be a paid version?**
 No. There is no paid plan and no feature reserved for one.
 
 **What will I need to run it?**
-A Linux server with Docker, on x86-64 or ARM64. Exact requirements will be published with the first release, once they have been measured.
+A Linux server with systemd, on x86-64 or ARM64. The panel itself needs little: with six apps and metrics on, it used 12 MB of memory. Builds need more, so 2 GB is a comfortable start.
 
 **Will my apps go down if Plainship stops?**
 No. Apps and the proxy run in their own containers, separate from the panel. Upgrading Plainship without interrupting a running app is a requirement for 1.0.0.

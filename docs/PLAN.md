@@ -60,6 +60,7 @@ flowchart LR
 - **Caddy** runs in its own container. Restarting or upgrading Plainship must not interrupt app traffic. Its admin API can change every route, so it is never on the network that apps use: Plainship runs commands inside the container instead.
 - **Plain Docker, not Swarm.** A deploy starts the new container, waits for it to be healthy, switches the proxy, then stops the old one. The switch replaces a file that the route reads, because reloading Caddy can close a connection that a visitor is about to use.
 - **An app with folders stops first,** because two versions must not write to the same files. If the new version does not start, the old one comes back. Databases are apps with a folder.
+- **The installer is the binary.** The script only downloads it, and an upgrade does the same and lets the new version install itself, so the steps are always the ones that the new version needs. The state is copied before, and the service tells systemd when it is ready, which is how an upgrade knows that it worked.
 - **Backups of databases are dumps, not copies of their files,** so they also restore into a newer version. All backups stream to the storage in parts, and are never written to the disk of the server first. A restore fills new volumes while the current ones are in use, so one that fails changes nothing, and one that was a mistake can be undone for three days.
 
 ## Security rules
