@@ -232,7 +232,11 @@ function Image({ app }: { app: AppStatus }) {
       <h2>Image</h2>
       <Field
         label="Docker image"
-        hint="The current version keeps running until the new one is ready."
+        hint={
+          app.folders.length > 0
+            ? 'If the new version does not start, the current one comes back.'
+            : 'The current version keeps running until the new one is ready.'
+        }
         value={image}
         onChange={(event) => setImage(event.target.value)}
         required

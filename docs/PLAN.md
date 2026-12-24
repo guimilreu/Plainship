@@ -59,6 +59,8 @@ flowchart LR
 - **Metrics** are sampled every 10 seconds and kept for a day, then summarized by minute for 14 days and by 10 minutes for 90. Each summary keeps the highest CPU and memory, because a short peak is often what explains a crash.
 - **Caddy** runs in its own container. Restarting or upgrading Plainship must not interrupt app traffic. Its admin API can change every route, so it is never on the network that apps use: Plainship runs commands inside the container instead.
 - **Plain Docker, not Swarm.** A deploy starts the new container, waits for it to be healthy, switches the proxy, then stops the old one. The switch replaces a file that the route reads, because reloading Caddy can close a connection that a visitor is about to use.
+- **An app with folders stops first,** because two versions must not write to the same files. If the new version does not start, the old one comes back. Databases are apps with a folder.
+- **Backups of databases are dumps, not copies of their files,** so they also restore into a newer version. All backups stream to the storage in parts, and are never written to the disk of the server first. A restore fills new volumes while the current ones are in use, so one that fails changes nothing, and one that was a mistake can be undone for three days.
 
 ## Security rules
 
@@ -166,6 +168,7 @@ A dependency is added in the commit that first uses it.
 | HTTP server | `axum`, on `tokio` | Widely used and maintained |
 | Docker API | `bollard` | Most complete Docker client for Rust; community maintained |
 | Storage | SQLite through `sqlx` | Built-in migrations and checked queries |
+| Backup storage | `rusty-s3`, and `flate2` | Only signs requests, which go through the HTTP client that is already there. The whole AWS SDK is many times larger |
 | Secrets at rest | `chacha20poly1305` | Pure Rust, from RustCrypto |
 | Builds | BuildKit, in its own container | Limits on memory and CPU, and its cache has a maximum size. It stops when nothing is being built |
 | Builds without a Dockerfile | Railpack | Nixpacks is in maintenance mode and recommends it as the replacement |

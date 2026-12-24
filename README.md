@@ -3,7 +3,7 @@
 [![CI](https://github.com/guimilreu/Plainship/actions/workflows/ci.yml/badge.svg)](https://github.com/guimilreu/Plainship/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-Plainship is a self-hosted panel for running apps on your own server. Choose a GitHub repository or a Docker image, and Plainship builds it, runs it, gives it HTTPS, updates it on every push without downtime, and shows you what happened when it goes down. Databases and backups are [on the way](#roadmap).
+Plainship is a self-hosted panel for running apps on your own server. Choose a GitHub repository or a Docker image, and Plainship builds it, runs it, gives it HTTPS, updates it on every push without downtime, and shows you what happened when it goes down. It runs your databases too, and proves that their backups work by restoring them.
 
 It is free, all of it: no paid plan, no locked features, no project limit.
 
@@ -13,7 +13,7 @@ It is free, all of it: no paid plan, no locked features, no project limit.
 </picture>
 
 > [!WARNING]
-> **Plainship is young.** It builds and runs apps and serves them on your domains. There are no backups or upgrades yet, so use it for experiments, not for something you would miss.
+> **Plainship is young.** There is no installer and no upgrade command yet, and nobody has reviewed its security. Use it for experiments until [0.9.0](#roadmap).
 
 **Contents:** [Try it](#try-it) · [Why](#why) · [Features](#features) · [Comparison](#how-it-compares-with-easypanel) · [How it works](#how-it-works) · [Security](#security) · [Roadmap](#roadmap) · [Development](#development) · [Contributing](#contributing) · [FAQ](#faq)
 
@@ -61,6 +61,15 @@ Drag the chart, and the whole panel goes back with it: states, usage, logs, and 
   <img src="docs/images/rewind-light.png" alt="An app at the moment it crashed the day before: its memory climbs until it reaches the limit, and the last lines of the log say why">
 </picture>
 
+### Backups that were tried
+
+A backup that was never restored is a hope. Plainship loads yours into an empty copy, counts what is there, and tells you if it did not work. A restore keeps the data that it replaced for three days, in case it was the wrong one.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/backups-dark.png">
+  <img src="docs/images/backups-light.png" alt="The backups of a database: one for each night, with its tables, its size, and the result of restoring it in a test">
+</picture>
+
 ### Available now
 
 - Build a GitHub repository, with its Dockerfile or without one, and deploy on every push
@@ -69,13 +78,16 @@ Drag the chart, and the whole panel goes back with it: states, usage, logs, and 
 - Put it on your own domains, with HTTPS certificates that are issued and renewed for you
 - Update it without losing a request: visitors move to the new version once it answers, and never if it does not
 - Set environment variables, encrypted on disk
+- Run PostgreSQL and Redis, and connect an app to them in one click
+- Keep the folders of an app between versions
+- Back up databases and folders to any S3-compatible storage, on a schedule, and restore them here or on another server
 - See what crashed and why, such as running out of memory, while Plainship starts it again
 - Chart CPU, memory, disk, and network for the server and each app, for up to 90 days
 - Follow logs live, and search the ones from last week, even after their container is gone
-- Hear about crashes, failed deploys, and usage near a limit by email, Slack, Discord, or webhook
+- Hear about crashes, failed deploys, bad backups, and usage near a limit by email, Slack, Discord, or webhook
 - Dark mode, phones, keyboards, and screen readers
 
-PostgreSQL, Redis, volumes, and scheduled backups that are verified and can be restored come before 1.0.0. An API, a CLI, an MCP server, Docker Compose, teams, and multiple servers come [after 1.0.0](docs/PLAN.md#after-100).
+An installer and upgrades that can be reverted come before 1.0.0. An API, a CLI, an MCP server, Docker Compose, teams, and multiple servers come [after 1.0.0](docs/PLAN.md#after-100).
 
 ## How it compares with Easypanel
 
@@ -87,7 +99,7 @@ PostgreSQL, Redis, volumes, and scheduled backups that are verified and can be r
 | Projects | 3 on the free plan | No limit |
 | Metrics | Basic on the free plan, advanced on paid plans | All included, with history and Rewind |
 | Notifications | Paid plans | Included |
-| Database backups | Paid plans | Included, planned for 0.5.0 |
+| Database backups | Paid plans | Included, and tested by restoring them |
 | Multiple users | Paid plans | Included, planned after 1.0.0 |
 | One-click templates | More than 890, free | Planned after 1.0.0 |
 | API, CLI, and MCP | Available, free | Planned after 1.0.0 |
@@ -142,8 +154,8 @@ Each milestone is a release that is useful on its own. It ships when it is demon
 | 0.2.0 | **Serve it:** domains, HTTPS, deploys without downtime | **Released** |
 | 0.3.0 | **Build from source:** GitHub, push to deploy, rollback | **Released** |
 | 0.4.0 | **See everything:** metrics, log search, rewind, alerts | **Released** |
-| 0.5.0 | **Keep data safe:** databases, volumes, backups, restore | Next |
-| 0.9.0 | **Release candidate:** installer, upgrades, documentation, security review | Planned |
+| 0.5.0 | **Keep data safe:** databases, volumes, backups, restore | **Released** |
+| 0.9.0 | **Release candidate:** installer, upgrades, documentation, security review | Next |
 | 1.0.0 | **Stable:** no new features, only what 0.9.0 proved it needed | Planned |
 
 There are no dates. The [plan](docs/PLAN.md#road-to-100) says exactly what "done" means for each release.
@@ -199,7 +211,7 @@ Contributions are accepted under the project's license.
 ## FAQ
 
 **Can I use it now?**
-For experiments, yes. For production, wait for 0.9.0: backups and upgrades are not there yet. Watch the repository's releases to follow along.
+For experiments, yes. For production, wait for 0.9.0: upgrades and a security review are not there yet. Watch the repository's releases to follow along.
 
 **Will there be a paid version?**
 No. There is no paid plan and no feature reserved for one.
