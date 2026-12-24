@@ -142,14 +142,14 @@ Each milestone is a tagged release that works on its own. A milestone ships when
 
 ### 1.0.0
 
-1.0.0 is 0.9.0 with its problems fixed. It adds no features. All of these must hold:
+1.0.0 is 0.9.0 with its problems fixed. It adds no features. All of these must hold, and CI checks all but the fifth on every change:
 
-- [ ] The panel idles under 50 MB of memory while collecting metrics from 20 apps
-- [ ] Upgrading Plainship does not interrupt a running app
-- [ ] An upgrade from every 0.x release since 0.5.0 keeps all data
-- [ ] A backup restores on a different server
-- [ ] No known critical or high severity vulnerability is open
-- [ ] Every screen works with a keyboard and at 360 px wide
+- [x] The panel idles under 50 MB of memory while collecting metrics from 20 apps. It used 17 MB in [`tests/install.sh`](../tests/install.sh).
+- [x] Upgrading Plainship does not interrupt a running app. Someone visits one during an upgrade and the way back, and no visit fails.
+- [x] An upgrade from every 0.x release since 0.5.0 keeps all data. The same test starts from each of them.
+- [x] A backup restores on a different server. In [`tests/e2e/data.rs`](../tests/e2e/data.rs), a second installation that knows only the storage restores what the first one saved.
+- [x] No known critical or high severity vulnerability is open. The review before 0.9.0 found none that serious, its five medium findings are fixed, and no dependency had a known vulnerability on 24 December 2026.
+- [x] Every screen works with a keyboard and at 360 px wide. [`web/tests`](../web/tests/panel.spec.ts) goes through each one.
 
 ## Risks
 

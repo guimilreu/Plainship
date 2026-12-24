@@ -13,7 +13,7 @@ It is free, all of it: no paid plan, no locked features, no project limit.
 </picture>
 
 > [!WARNING]
-> **Plainship is young.** This is a release candidate: everything planned for 1.0.0 is here, and it now needs to run on servers other than ours. Keep a backup of anything that you would miss.
+> **Plainship is new.** Every change is installed, upgraded, broken, and restored on a real Linux machine before a release, but few servers run it yet. Set up backups before you trust it with something that you would miss, and [tell us](https://github.com/guimilreu/Plainship/issues) what goes wrong.
 
 **Contents:** [Try it](#try-it) · [Why](#why) · [Features](#features) · [Comparison](#how-it-compares-with-easypanel) · [How it works](#how-it-works) · [Security](#security) · [Roadmap](#roadmap) · [Development](#development) · [Contributing](#contributing) · [FAQ](#faq)
 
@@ -38,7 +38,7 @@ Running your own server is cheap. Running it comfortably often means paying for 
 Plainship is built around four commitments:
 
 1. **Free.** Everything is Apache-2.0. There is no paid edition to move features into.
-2. **Light.** One binary with the web interface inside it, and no separate database, queue, or runtime to operate. The target is under 50 MB of memory at idle, with metrics collection on.
+2. **Light.** One binary with the web interface inside it, and no separate database, queue, or runtime to operate. With 20 apps and metrics collection on, it uses 17 MB of memory.
 3. **Observable.** You can answer "what is wrong, and since when?" without installing anything else.
 4. **Private.** Plainship sends no usage data anywhere. Your metrics and logs stay on your server.
 
@@ -154,7 +154,7 @@ Each milestone is a release that is useful on its own. It ships when it is demon
 | 0.4.0 | **See everything:** metrics, log search, rewind, alerts | **Released** |
 | 0.5.0 | **Keep data safe:** databases, volumes, backups, restore | **Released** |
 | 0.9.0 | **Release candidate:** installer, upgrades, documentation, security review | **Released** |
-| 1.0.0 | **Stable:** no new features, only what 0.9.0 proved it needed | Next |
+| 1.0.0 | **Stable:** no new features, only [proof](docs/PLAN.md#100) of what it promises | **Released** |
 
 There are no dates. The [plan](docs/PLAN.md#road-to-100) says exactly what "done" means for each release.
 
@@ -213,16 +213,16 @@ Contributions are accepted under the project's license.
 ## FAQ
 
 **Can I use it now?**
-Yes, with the care that a release candidate deserves. Set up backups first, and watch the repository's releases to hear about 1.0.0.
+Yes. It is new, so set up backups first.
 
 **Will there be a paid version?**
 No. There is no paid plan and no feature reserved for one.
 
 **What will I need to run it?**
-A Linux server with systemd, on x86-64 or ARM64. The panel itself needs little: with six apps and metrics on, it used 12 MB of memory. Builds need more, so 2 GB is a comfortable start.
+A Linux server with systemd, on x86-64 or ARM64. The panel itself needs little: with 20 apps and metrics on, it used 17 MB of memory. Builds need more, so 2 GB is a comfortable start.
 
 **Will my apps go down if Plainship stops?**
-No. Apps and the proxy run in their own containers, separate from the panel. Upgrading Plainship without interrupting a running app is a requirement for 1.0.0.
+No. Apps and the proxy run in their own containers, separate from the panel. Every release is upgraded while someone visits an app, and no visit may fail.
 
 **Why not Kubernetes?**
 Plainship is for people with one server. Plain Docker is enough for that, and much easier to understand when something goes wrong.

@@ -158,13 +158,14 @@ First, the panel. Your apps keep running without it:
 
 ```sh
 sudo systemctl disable --now plainship
-sudo rm -r /etc/systemd/system/plainship.service /usr/local/bin/plainship /usr/local/lib/plainship
+sudo rm -rf /etc/systemd/system/plainship.service /usr/local/bin/plainship /usr/local/lib/plainship
+sudo systemctl daemon-reload
 ```
 
 Then, only if you want to delete your apps **and their data** too:
 
 ```sh
-docker rm -f $(docker ps -aq --filter name=plainship-)
+docker rm -f $(docker ps -aq --filter label=plainship.instance)
 docker volume rm $(docker volume ls -q --filter name=plainship-)
 docker network rm plainship
 sudo rm -r /var/lib/plainship
