@@ -3,13 +3,13 @@
 [![CI](https://github.com/guimilreu/Plainship/actions/workflows/ci.yml/badge.svg)](https://github.com/guimilreu/Plainship/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-Plainship is a self-hosted panel for running apps on your own server. Choose a GitHub repository or a Docker image, and Plainship builds it, runs it, gives it HTTPS, updates it on every push without downtime, and tells you what happened when it goes down. Metrics and databases are [on the way](#roadmap).
+Plainship is a self-hosted panel for running apps on your own server. Choose a GitHub repository or a Docker image, and Plainship builds it, runs it, gives it HTTPS, updates it on every push without downtime, and shows you what happened when it goes down. Databases and backups are [on the way](#roadmap).
 
 It is free, all of it: no paid plan, no locked features, no project limit.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/apps-dark.png">
-  <img src="docs/images/apps-light.png" alt="The Plainship overview: a headline says that everything is running, above a card for each app">
+  <img src="docs/images/apps-light.png" alt="The Plainship overview: the memory of the last 24 hours drawn in dots, with a rocket at the end, above a card for each app">
 </picture>
 
 > [!WARNING]
@@ -52,7 +52,16 @@ Plainship is built around four commitments:
   <img src="docs/images/launch-light.png" alt="Launching an app from GitHub: a rocket fires its engines while Plainship builds it and shows the last line of the build">
 </picture>
 
-**Available now**
+### Go back to the moment it broke
+
+Drag the chart, and the whole panel goes back with it: states, usage, logs, and deploys, as they were at that minute.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/rewind-dark.png">
+  <img src="docs/images/rewind-light.png" alt="An app at the moment it crashed the day before: its memory climbs until it reaches the limit, and the last lines of the log say why">
+</picture>
+
+### Available now
 
 - Build a GitHub repository, with its Dockerfile or without one, and deploy on every push
 - Go back to an earlier version in seconds, without building it again
@@ -61,17 +70,12 @@ Plainship is built around four commitments:
 - Update it without losing a request: visitors move to the new version once it answers, and never if it does not
 - Set environment variables, encrypted on disk
 - See what crashed and why, such as running out of memory, while Plainship starts it again
-- Follow and filter logs live
+- Chart CPU, memory, disk, and network for the server and each app, for up to 90 days
+- Follow logs live, and search the ones from last week, even after their container is gone
+- Hear about crashes, failed deploys, and usage near a limit by email, Slack, Discord, or webhook
 - Dark mode, phones, keyboards, and screen readers
 
-**Planned for 1.0.0**
-
-| | |
-|---|---|
-| Observe | CPU, memory, disk, and network with history, log search, alerts by email and webhook, and Rewind: the whole panel as it was at an earlier moment |
-| Data | PostgreSQL, Redis, volumes, and scheduled backups that are verified and can be restored |
-
-An API, a CLI, an MCP server, Docker Compose, teams, and multiple servers come [after 1.0.0](docs/PLAN.md#after-100).
+PostgreSQL, Redis, volumes, and scheduled backups that are verified and can be restored come before 1.0.0. An API, a CLI, an MCP server, Docker Compose, teams, and multiple servers come [after 1.0.0](docs/PLAN.md#after-100).
 
 ## How it compares with Easypanel
 
@@ -81,8 +85,8 @@ An API, a CLI, an MCP server, Docker Compose, teams, and multiple servers come [
 |---|---|---|
 | Price | Free plan, and paid plans per server | Free |
 | Projects | 3 on the free plan | No limit |
-| Metrics | Basic on the free plan, advanced on paid plans | All included, planned for 0.4.0 |
-| Notifications | Paid plans | Included, planned for 0.4.0 |
+| Metrics | Basic on the free plan, advanced on paid plans | All included, with history and Rewind |
+| Notifications | Paid plans | Included |
 | Database backups | Paid plans | Included, planned for 0.5.0 |
 | Multiple users | Paid plans | Included, planned after 1.0.0 |
 | One-click templates | More than 890, free | Planned after 1.0.0 |
@@ -109,7 +113,7 @@ flowchart LR
 |---|---|---|
 | Server | Rust, with `axum` | One static binary with low memory use |
 | Interface | React and TypeScript | Compiled into the binary, so there is no Node.js on the server |
-| State | SQLite | No database server to run, upgrade, or back up separately |
+| State, metrics, and logs | SQLite | No database server to run, upgrade, or back up separately |
 | Containers | Docker Engine API | Works with the Docker you already have, without Swarm |
 | Proxy and HTTPS | Caddy, in its own container | Your apps stay online while Plainship restarts or upgrades |
 | Builds without a Dockerfile | Railpack | Detects the language and builds the image |
@@ -137,8 +141,8 @@ Each milestone is a release that is useful on its own. It ships when it is demon
 | 0.1.0 | **Run an image:** sign in, deploy a Docker image, watch its logs | **Released** |
 | 0.2.0 | **Serve it:** domains, HTTPS, deploys without downtime | **Released** |
 | 0.3.0 | **Build from source:** GitHub, push to deploy, rollback | **Released** |
-| 0.4.0 | **See everything:** metrics, log search, rewind, alerts | Next |
-| 0.5.0 | **Keep data safe:** databases, volumes, backups, restore | Planned |
+| 0.4.0 | **See everything:** metrics, log search, rewind, alerts | **Released** |
+| 0.5.0 | **Keep data safe:** databases, volumes, backups, restore | Next |
 | 0.9.0 | **Release candidate:** installer, upgrades, documentation, security review | Planned |
 | 1.0.0 | **Stable:** no new features, only what 0.9.0 proved it needed | Planned |
 

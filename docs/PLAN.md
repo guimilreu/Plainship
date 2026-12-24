@@ -55,7 +55,8 @@ flowchart LR
 ```
 
 - **Rust** produces one static binary with the web UI embedded in it.
-- **SQLite** stores state, so there is no database server to run or upgrade.
+- **SQLite** stores state, so there is no database server to run or upgrade. Metrics and logs have a file each, so their size and their work never get in the way of the state.
+- **Metrics** are sampled every 10 seconds and kept for a day, then summarized by minute for 14 days and by 10 minutes for 90. Each summary keeps the highest CPU and memory, because a short peak is often what explains a crash.
 - **Caddy** runs in its own container. Restarting or upgrading Plainship must not interrupt app traffic. Its admin API can change every route, so it is never on the network that apps use: Plainship runs commands inside the container instead.
 - **Plain Docker, not Swarm.** A deploy starts the new container, waits for it to be healthy, switches the proxy, then stops the old one. The switch replaces a file that the route reads, because reloading Caddy can close a connection that a visitor is about to use.
 
@@ -78,7 +79,7 @@ A state is always written as a word, never shown by color alone.
 | Running | The container is up, after its health check passed |
 | Deploying | A new version is being built or started |
 | Rolling back | A previous version is being restored |
-| High memory or CPU | A threshold is crossed while the app still runs |
+| High usage | Memory or CPU stays above a threshold while the app still runs |
 | Deploy failed | The new version did not start; the previous one still serves traffic |
 | Crashed | The app stopped without being asked to |
 | Stopped | A person stopped the app |
@@ -152,7 +153,7 @@ Each milestone is a tagged release that works on its own. A milestone ships when
 | Risk | Response |
 |---|---|
 | Builds exhaust a small server and take apps down | Builds get half of the memory and yield the CPU to the apps, and run one at a time |
-| Metrics and logs fill the disk | Hard size limits, enforced from the first version that stores them |
+| Metrics and logs fill the disk | Logs have a hard limit of 500 MB, or what the administrator chooses, and the app that writes the most loses its lines first. Metrics have a fixed number of rows for each app |
 | `bollard` falls behind the Docker API | Keep Docker calls behind one module |
 | Scope grows faster than the product | New ideas go to "After 1.0.0" unless something else leaves 1.0.0 |
 
