@@ -1,29 +1,35 @@
 import { RocketLaunchIcon } from '@phosphor-icons/react'
-import { type FormEvent, useCallback, useState } from 'react'
+import { type FormEvent, useCallback, useEffect, useState } from 'react'
 import { Link } from 'wouter'
-import { api } from '../api'
-import { useAction, useLive, useTitle } from '../hooks'
+import { type Repository, api } from '../api'
+import { verbatim } from '../form'
+import { useAction, useDeployLog, useLive, useTitle } from '../hooks'
 import { Panel, type Pose } from '../panel'
 import { STEPS, memory } from '../status'
 
 const MEMORY = [256, 512, 1024, 2048]
 
-/** `ghcr.io/acme/My_Shop:2` suggests `my-shop`. */
-const suggestName = (image: string) =>
-  (image.split('/').pop() ?? '')
-    .replace(/[:@].*$/, '')
+/** `ghcr.io/acme/My_Shop:2` and `github.com/acme/My_Shop` suggest `my-shop`. */
+const suggestName = (from: string) =>
+  (from.replace(/\/+$/, '').split('/').pop() ?? '')
+    .replace(/[:@].*$|\.git$/, '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^[^a-z]+|-+$/g, '')
     .slice(0, 32)
 
-type Stage = 'image' | 'name' | 'launching' | 'launched'
+type Stage = 'what' | 'name' | 'launching' | 'launched'
+type Kind = 'repository' | 'image'
 
 export function NewApp() {
   const { overview } = useLive()
   const { busy, error, run } = useAction()
-  const [stage, setStage] = useState<Stage>('image')
-  const [image, setImage] = useState('')
+  const [stage, setStage] = useState<Stage>('what')
+  const [kind, setKind] = useState<Kind>('repository')
+  const [from, setFrom] = useState('')
+  const [branch, setBranch] = useState('')
+  const [directory, setDirectory] = useState('')
+  const repositories = useRepositories()
   const [name, setName] = useState('')
   const [memoryMb, setMemoryMb] = useState(512)
   useTitle('New app')
@@ -32,14 +38,19 @@ export function NewApp() {
   const taken = stage === 'name' && app !== undefined
   const failed = stage === 'launching' && app?.state !== 'running' && app?.state !== 'deploying'
 
-  const chooseImage = (event: FormEvent) => {
-    event.preventDefault()
-    setName(suggestName(image))
+  const choose = (from: string) => {
+    setFrom(from)
+    setName(suggestName(from))
     setStage('name')
   }
   const launch = async (event: FormEvent) => {
     event.preventDefault()
-    if (await run(() => api.create(name, image, memoryMb))) setStage('launching')
+    const known = repositories?.find(({ name }) => name === from)
+    const source =
+      kind === 'image'
+        ? { image: from }
+        : { repo: from, branch, root_dir: directory, installation_id: known?.installation_id }
+    if (await run(() => api.create(name, memoryMb, source))) setStage('launching')
   }
   const launched = useCallback(() => setStage('launched'), [])
 
@@ -50,24 +61,62 @@ export function NewApp() {
 
   return (
     <Panel pose={stage === 'launched' ? 'gone' : pose} centered onLaunched={launched}>
-      {stage === 'image' && (
-        <form onSubmit={chooseImage}>
+      {stage === 'what' && (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault()
+            choose(from.trim())
+          }}
+        >
           <h1 data-clear>
-            <label htmlFor="image">What are we launching?</label>
+            <label htmlFor="from">What are we launching?</label>
           </h1>
+          <fieldset className="segments">
+            <legend className="visually-hidden">Where it comes from</legend>
+            {(['repository', 'image'] as const).map((k) => (
+              <label key={k}>
+                <input
+                  type="radio"
+                  name="kind"
+                  checked={kind === k}
+                  onChange={() => {
+                    setKind(k)
+                    setFrom('')
+                  }}
+                />
+                {{ repository: 'GitHub', image: 'Docker image' }[k]}
+              </label>
+            ))}
+          </fieldset>
           <input
-            id="image"
+            id="from"
+            key={kind}
             className="entry"
-            value={image}
-            onChange={(event) => setImage(event.target.value)}
-            placeholder="nginx or ghcr.io/user/app:1.2"
-            autoCapitalize="none"
-            autoComplete="off"
-            spellCheck={false}
+            value={from}
+            onChange={(event) => setFrom(event.target.value)}
+            aria-describedby="from-hint"
+            placeholder={{ repository: 'owner/name', image: 'nginx or ghcr.io/user/app:1.2' }[kind]}
             required
             autoFocus
+            {...verbatim}
           />
-          <p data-clear>Enter the name of a public Docker image.</p>
+          {kind === 'repository' && repositories ? (
+            <Choices repositories={repositories} query={from} onChoose={choose} />
+          ) : (
+            <p data-clear id="from-hint">
+              {kind === 'image' ? (
+                'Enter the name of a public Docker image.'
+              ) : (
+                <>
+                  Enter a public repository, or{' '}
+                  <Link href="/settings" className="link">
+                    connect GitHub
+                  </Link>{' '}
+                  to use private ones and deploy on every push.
+                </>
+              )}
+            </p>
+          )}
           <div className="row">
             <Link href="/" className="pill ghost">
               Cancel
@@ -88,12 +137,10 @@ export function NewApp() {
             onChange={(event) => setName(event.target.value)}
             aria-describedby="name-hint"
             aria-invalid={taken || error !== null}
-            autoCapitalize="none"
-            autoComplete="off"
-            spellCheck={false}
             maxLength={32}
             required
             autoFocus
+            {...verbatim}
           />
           <p data-clear id="name-hint" role={error || taken ? 'alert' : undefined}>
             {taken
@@ -114,8 +161,28 @@ export function NewApp() {
               </label>
             ))}
           </fieldset>
+          {kind === 'repository' && (
+            <div className="row">
+              <input
+                className="entry small"
+                value={branch}
+                onChange={(event) => setBranch(event.target.value)}
+                aria-label="Branch"
+                placeholder="Branch: default"
+                {...verbatim}
+              />
+              <input
+                className="entry small"
+                value={directory}
+                onChange={(event) => setDirectory(event.target.value)}
+                aria-label="Directory"
+                placeholder="Directory: all"
+                {...verbatim}
+              />
+            </div>
+          )}
           <div className="row">
-            <button type="button" className="pill ghost" onClick={() => setStage('image')}>
+            <button type="button" className="pill ghost" onClick={() => setStage('what')}>
               Back
             </button>
             <button className="pill hot" disabled={busy || taken}>
@@ -126,9 +193,12 @@ export function NewApp() {
         </form>
       )}
       {stage === 'launching' && !(app && failed) && (
-        <div role="status">
+        <div>
           <h1 data-clear>Launching {name}</h1>
-          <p data-clear>{app?.step ? STEPS[app.step] : 'Getting ready'}</p>
+          <p data-clear role="status">
+            {app?.step ? STEPS[app.step] : 'Getting ready'}
+          </p>
+          {app?.repo && app.state === 'deploying' && <Ticker name={name} id={app.deploy?.id} />}
         </div>
       )}
       {stage === 'launching' && app && failed && (
@@ -136,8 +206,13 @@ export function NewApp() {
           <h1 data-clear>{name} did not launch</h1>
           <p data-clear>{app.reason}</p>
           <div className="row">
+            {app.repo && (
+              <Link href={`/apps/${name}/deploys`} className="pill ghost">
+                See the log
+              </Link>
+            )}
             <Link href={`/apps/${name}/settings`} className="pill ghost">
-              Change the image
+              {app.repo ? 'Settings' : 'Change the image'}
             </Link>
             <button className="pill hot" disabled={busy} onClick={() => run(() => api.deploy(name))}>
               Try again
@@ -160,5 +235,58 @@ export function NewApp() {
         </div>
       )}
     </Panel>
+  )
+}
+
+/** Null until GitHub is connected. */
+function useRepositories() {
+  const [repositories, setRepositories] = useState<Repository[] | null>(null)
+  useEffect(() => {
+    // Without the list there is still the field, so a problem is no obstacle.
+    api
+      .github()
+      .then((connected) => connected && api.repositories().then(setRepositories))
+      .catch(() => {})
+  }, [])
+  return repositories
+}
+
+interface ChoicesProps {
+  repositories: Repository[]
+  query: string
+  onChoose: (name: string) => void
+}
+
+/** The repositories that changed last, among the ones that match. */
+function Choices({ repositories, query, onChoose }: ChoicesProps) {
+  const wanted = query.trim().toLowerCase()
+  const found = repositories.filter(({ name }) => name.toLowerCase().includes(wanted)).slice(0, 5)
+  return (
+    <>
+      {found.length > 0 && (
+        <div className="row" role="group" aria-label="Your repositories">
+          {found.map(({ name }) => (
+            <button key={name} type="button" className="pill ghost" onClick={() => onChoose(name)}>
+              {name}
+            </button>
+          ))}
+        </div>
+      )}
+      <p data-clear id="from-hint">
+        {found.length > 0
+          ? 'Choose one of yours, or enter a public one.'
+          : 'None of yours matches. A public repository works too.'}
+      </p>
+    </>
+  )
+}
+
+/** The last line of the build, so that a long one does not look stuck. */
+function Ticker({ name, id }: { name: string; id: number | undefined }) {
+  const line = useDeployLog(name, id).at(-1)
+  return (
+    <p data-clear className="ticker" aria-hidden="true">
+      {line?.text.replace(/^#\d+ (?:[\d.]+ )?/, '').slice(0, 120)}
+    </p>
   )
 }

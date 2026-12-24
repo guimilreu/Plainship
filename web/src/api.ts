@@ -1,10 +1,15 @@
 export type State = 'running' | 'deploying' | 'deploy_failed' | 'crashed' | 'stopped'
-export type Step = 'downloading' | 'starting' | 'checking'
+export type Step = 'queued' | 'downloading' | 'building' | 'starting' | 'checking'
 
 export interface Deploy {
   id: number
+  kind: 'deploy' | 'restart' | 'rollback'
   image: string
-  status: 'active' | 'succeeded' | 'failed'
+  /** Null once the image was removed to free space. */
+  image_id: string | null
+  commit_sha: string | null
+  commit_message: string | null
+  status: 'active' | 'succeeded' | 'failed' | 'canceled'
   error: string | null
   started_at: number
   finished_at: number | null
@@ -13,6 +18,9 @@ export interface Deploy {
 export interface AppStatus {
   name: string
   image: string
+  /** `owner/name` on GitHub, when it is built from code. */
+  repo: string | null
+  branch: string | null
   memory_mb: number
   state: State
   up: boolean
@@ -38,6 +46,27 @@ export interface AppSettings {
   health_path: string | null
 }
 
+export interface Source {
+  repo: string
+  branch: string
+  installation_id: number | null
+  root_dir: string
+  dockerfile: string | null
+  auto_deploy: boolean
+}
+
+export interface Repository {
+  name: string
+  private: boolean
+  branch: string
+  installation_id: number
+}
+
+export interface GitHubApp {
+  name: string
+  url: string
+}
+
 export interface Domain {
   name: string
   /** Whether it has a certificate, which means that it works. */
@@ -46,6 +75,7 @@ export interface Domain {
 
 export interface AppDetails {
   settings: AppSettings
+  source: Source | null
   /** The port in use, chosen or found. */
   port: number | null
   domains: Domain[]
@@ -114,8 +144,8 @@ export const api = {
   signIn: (email: string, password: string) =>
     request<void>('POST', '/sign-in', { email, password }),
   signOut: () => request<void>('POST', '/sign-out'),
-  create: (name: string, image: string, memory_mb: number) =>
-    request<void>('POST', '/apps', { name, image, memory_mb }),
+  create: (name: string, memory_mb: number, from: { image: string } | Partial<Source>) =>
+    request<void>('POST', '/apps', { name, memory_mb, ...from }),
   show: (name: string) => request<AppDetails>('GET', app(name)),
   configure: (name: string, settings: AppSettings) =>
     request<void>('PUT', app(name, '/settings'), settings),
@@ -128,9 +158,20 @@ export const api = {
   panel: () => request<PanelInfo>('GET', '/panel'),
   setPanelDomain: (domain: string | null) => request<void>('PUT', '/panel/domain', { domain }),
   deploy: (name: string, image?: string) => request<void>('POST', app(name, '/deploy'), { image }),
+  setSource: (name: string, source: Source) => request<void>('PUT', app(name, '/source'), source),
+  cancel: (name: string) => request<void>('POST', app(name, '/cancel')),
+  rollBack: (name: string, deploy_id: number) =>
+    request<void>('POST', app(name, '/rollback'), { deploy_id }),
+  github: () => request<GitHubApp | undefined>('GET', '/github'),
+  githubManifest: () => request<{ manifest: string; state: string }>('POST', '/github/manifest'),
+  connectGitHub: (code: string, state: string) =>
+    request<{ url: string }>('POST', '/github/connect', { code, state }),
+  disconnectGitHub: () => request<void>('DELETE', '/github'),
+  repositories: () => request<Repository[]>('GET', '/github/repositories'),
   restart: (name: string) => request<void>('POST', app(name, '/restart')),
   start: (name: string) => request<void>('POST', app(name, '/start')),
   stop: (name: string) => request<void>('POST', app(name, '/stop')),
   remove: (name: string) => request<void>('DELETE', app(name)),
   logsUrl: (name: string) => `/api${app(name, '/logs')}`,
+  deployLogUrl: (name: string, id: number) => `/api${app(name, `/deploys/${id}/log`)}`,
 }

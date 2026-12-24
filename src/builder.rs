@@ -246,6 +246,7 @@ impl Builder {
         let engine = self.engine.clone();
         let mut loading = Some(tokio::spawn(async move { engine.load_image(image).await }));
         let mut partial = String::new();
+        let mut disk_is_full = false;
         let read = async {
             while let Some(chunk) = output.try_next().await? {
                 match chunk {
@@ -257,6 +258,7 @@ impl Builder {
                     other => {
                         partial.push_str(&String::from_utf8_lossy(&other.into_bytes()));
                         while let Some((line, rest)) = partial.split_once('\n') {
+                            disk_is_full |= line.to_lowercase().contains("no space left on device");
                             if let Some(line) = readable(line) {
                                 journal.write(line);
                             }
@@ -273,7 +275,12 @@ impl Builder {
         read?;
         if self.engine.exit_code(&exec).await? != 0 {
             return Err(Error::Internal(
-                "The build failed. Its log says where.".into(),
+                if disk_is_full {
+                    "The build failed because the disk of this server is full."
+                } else {
+                    "The build failed. Its log says where."
+                }
+                .into(),
             ));
         }
         loaded.map_err(|err| Error::Internal(err.to_string()))?

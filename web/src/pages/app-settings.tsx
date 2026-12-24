@@ -1,7 +1,7 @@
 import { ArrowSquareOutIcon, PlusIcon, TrashIcon } from '@phosphor-icons/react'
 import { type ClipboardEvent, type FormEvent, useEffect, useState } from 'react'
 import { useLocation } from 'wouter'
-import { type AppDetails, type AppStatus, type Variable, api } from '../api'
+import { type AppDetails, type AppStatus, type Source, type Variable, api } from '../api'
 import { toDomain } from '../domain'
 import { ErrorText, Field, verbatim } from '../form'
 import { useAction } from '../hooks'
@@ -152,7 +152,10 @@ export function Environment({ app }: { app: AppStatus }) {
           {revealed ? 'Hide values' : 'Show values'}
         </button>
       </div>
-      <p>Stored encrypted. You can paste a whole .env file into a name.</p>
+      <p>
+        Stored encrypted. You can paste a whole .env file into a name.
+        {app.repo && ' If your build uses them too, deploy again after saving.'}
+      </p>
       <ul className="variables">
         {variables.map(({ key, value }, index) => (
           <li key={index}>
@@ -206,7 +209,11 @@ export function Environment({ app }: { app: AppStatus }) {
 export function Settings({ app, details, refresh }: Props) {
   return (
     <div className="settings">
-      <Image app={app} />
+      {details.source ? (
+        <Code app={app} source={details.source} refresh={refresh} />
+      ) : (
+        <Image app={app} />
+      )}
       <Resources app={app} details={details} refresh={refresh} />
       <Removal app={app} />
     </div>
@@ -235,6 +242,83 @@ function Image({ app }: { app: AppStatus }) {
       <button className="pill dark" disabled={busy || app.state === 'deploying'}>
         Deploy this image
       </button>
+    </form>
+  )
+}
+
+interface CodeProps {
+  app: AppStatus
+  source: Source
+  refresh: () => void
+}
+
+function Code({ app, source, refresh }: CodeProps) {
+  const { busy, error, run } = useAction()
+  const save = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const text = (name: string) => String(form.get(name)).trim()
+    const deploy = (event.nativeEvent as SubmitEvent).submitter?.id === 'deploy'
+    const saved = await run(async () => {
+      await api.setSource(app.name, {
+        repo: source.repo,
+        installation_id: source.installation_id,
+        branch: text('branch'),
+        root_dir: text('directory'),
+        dockerfile: text('dockerfile') || null,
+        auto_deploy: form.has('auto'),
+      })
+      if (deploy) await api.deploy(app.name)
+    })
+    if (saved) refresh()
+  }
+  return (
+    <form className="card" onSubmit={save}>
+      <div className="card-head">
+        <h2>Code</h2>
+        <a
+          className="link"
+          href={`https://github.com/${source.repo}`}
+          target="_blank"
+          rel="noreferrer"
+        >
+          {source.repo}
+        </a>
+      </div>
+      <div className="fields">
+        <Field label="Branch" name="branch" defaultValue={source.branch} required {...verbatim} />
+        <Field
+          label="Directory"
+          hint="Where the app is, if it is not the whole repository."
+          name="directory"
+          defaultValue={source.root_dir}
+          placeholder="apps/web"
+          {...verbatim}
+        />
+        <Field
+          label="Dockerfile"
+          hint="Without one, Railpack finds out how to build the app."
+          name="dockerfile"
+          defaultValue={source.dockerfile ?? ''}
+          placeholder="Dockerfile"
+          {...verbatim}
+        />
+        <label className="check">
+          <input type="checkbox" name="auto" defaultChecked={source.auto_deploy} />
+          {source.installation_id === null
+            ? 'Deploy on every push, once GitHub is connected'
+            : 'Deploy on every push'}
+        </label>
+      </div>
+      <ErrorText text={error} />
+      <div className="row">
+        <button id="deploy" className="pill dark" disabled={busy || app.state === 'deploying'}>
+          Save and deploy
+        </button>
+        <button className="pill" disabled={busy}>
+          Only save
+        </button>
+      </div>
     </form>
   )
 }
@@ -292,7 +376,7 @@ function Resources({ app, details, refresh }: Props) {
           min={1}
           max={65535}
           defaultValue={settings.port ?? ''}
-          placeholder={port === null ? 'Not known' : `${port}, from the image`}
+          placeholder={port === null ? 'Not known' : `${port}, found automatically`}
         />
         <Field
           label="Health check path"

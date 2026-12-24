@@ -3,7 +3,7 @@
 [![CI](https://github.com/guimilreu/Plainship/actions/workflows/ci.yml/badge.svg)](https://github.com/guimilreu/Plainship/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-Plainship is a self-hosted panel for running apps on your own server. Choose a Docker image and a domain, and Plainship runs it, gives it HTTPS, updates it without downtime, and tells you what happened when it goes down. Building from GitHub, metrics, and databases are [on the way](#roadmap).
+Plainship is a self-hosted panel for running apps on your own server. Choose a GitHub repository or a Docker image, and Plainship builds it, runs it, gives it HTTPS, updates it on every push without downtime, and tells you what happened when it goes down. Metrics and databases are [on the way](#roadmap).
 
 It is free, all of it: no paid plan, no locked features, no project limit.
 
@@ -13,7 +13,7 @@ It is free, all of it: no paid plan, no locked features, no project limit.
 </picture>
 
 > [!WARNING]
-> **Plainship is young.** It runs Docker images and serves them on your domains. There are no backups or upgrades yet, so use it for experiments, not for something you would miss.
+> **Plainship is young.** It builds and runs apps and serves them on your domains. There are no backups or upgrades yet, so use it for experiments, not for something you would miss.
 
 **Contents:** [Try it](#try-it) · [Why](#why) · [Features](#features) · [Comparison](#how-it-compares-with-easypanel) · [How it works](#how-it-works) · [Security](#security) · [Roadmap](#roadmap) · [Development](#development) · [Contributing](#contributing) · [FAQ](#faq)
 
@@ -32,7 +32,7 @@ It prints a link to create your account. The panel listens only on the server it
 ssh -L 4600:127.0.0.1:4600 you@your-server
 ```
 
-Then point a domain to the server and add it to your app. The panel can have a domain too, in its settings. There is no installer yet; it comes with 0.9.0.
+Then point a domain to the server and add it to your app. Give the panel a domain too, in its settings, and you can connect GitHub there for private repositories and push to deploy. There is no installer yet; it comes with 0.9.0.
 
 ## Why
 
@@ -49,11 +49,13 @@ Plainship is built around four commitments:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/launch-dark.png">
-  <img src="docs/images/launch-light.png" alt="Launching an app: a rocket fires its engines while Plainship starts the new container">
+  <img src="docs/images/launch-light.png" alt="Launching an app from GitHub: a rocket fires its engines while Plainship builds it and shows the last line of the build">
 </picture>
 
 **Available now**
 
+- Build a GitHub repository, with its Dockerfile or without one, and deploy on every push
+- Go back to an earlier version in seconds, without building it again
 - Run any public Docker image, with limits for memory and CPU
 - Put it on your own domains, with HTTPS certificates that are issued and renewed for you
 - Update it without losing a request: visitors move to the new version once it answers, and never if it does not
@@ -66,7 +68,6 @@ Plainship is built around four commitments:
 
 | | |
 |---|---|
-| Deploy | GitHub, push to deploy, Dockerfile or automatic builds, rollback |
 | Observe | CPU, memory, disk, and network with history, log search, alerts by email and webhook, and Rewind: the whole panel as it was at an earlier moment |
 | Data | PostgreSQL, Redis, volumes, and scheduled backups that are verified and can be restored |
 
@@ -113,7 +114,7 @@ flowchart LR
 | Proxy and HTTPS | Caddy, in its own container | Your apps stay online while Plainship restarts or upgrades |
 | Builds without a Dockerfile | Railpack | Detects the language and builds the image |
 
-The builds are not there yet. The reasoning and the risks are in the [plan](docs/PLAN.md#architecture).
+GitHub access goes through a GitHub App that your server creates and only you own. The reasoning and the risks are in the [plan](docs/PLAN.md#architecture).
 
 ## Security
 
@@ -135,8 +136,8 @@ Each milestone is a release that is useful on its own. It ships when it is demon
 |---|---|---|
 | 0.1.0 | **Run an image:** sign in, deploy a Docker image, watch its logs | **Released** |
 | 0.2.0 | **Serve it:** domains, HTTPS, deploys without downtime | **Released** |
-| 0.3.0 | **Build from source:** GitHub, push to deploy, rollback | Next |
-| 0.4.0 | **See everything:** metrics, log search, rewind, alerts | Planned |
+| 0.3.0 | **Build from source:** GitHub, push to deploy, rollback | **Released** |
+| 0.4.0 | **See everything:** metrics, log search, rewind, alerts | Next |
 | 0.5.0 | **Keep data safe:** databases, volumes, backups, restore | Planned |
 | 0.9.0 | **Release candidate:** installer, upgrades, documentation, security review | Planned |
 | 1.0.0 | **Stable:** no new features, only what 0.9.0 proved it needed | Planned |

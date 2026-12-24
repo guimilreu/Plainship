@@ -181,8 +181,11 @@ fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
-/// Removes the proxy of this test and its certificates.
-fn remove_proxy(panel: &Panel) {
+/// Removes the proxy of this test and its certificates. The panel ends first,
+/// because it would start the proxy again.
+fn remove_proxy(panel: &mut Panel) {
+    panel.process.kill().unwrap();
+    panel.process.wait().unwrap();
     let data = panel.data.file_name().unwrap().to_str().unwrap();
     let format = "{{.Names}} {{.Label \"plainship.proxy\"}}";
     let proxies = docker(&[
@@ -331,7 +334,7 @@ async fn an_app_from_deploy_to_removal() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn a_domain_never_loses_a_request_during_deploys() {
-    let panel = Panel::start("serve");
+    let mut panel = Panel::start("serve");
     let app = format!("e2e-serve-{}", std::process::id());
     let domain = format!("{app}.localhost");
     let url = format!("https://{domain}:{}/", panel.https_port);
@@ -452,7 +455,7 @@ async fn a_domain_never_loses_a_request_during_deploys() {
 
     let (status, _) = panel.send(Method::DELETE, &path, json!({})).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    remove_proxy(&panel);
+    remove_proxy(&mut panel);
     std::fs::remove_dir_all(&panel.data).unwrap();
 }
 

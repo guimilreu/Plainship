@@ -151,7 +151,7 @@ Each milestone is a tagged release that works on its own. A milestone ships when
 
 | Risk | Response |
 |---|---|
-| Builds exhaust a small server and take apps down | Limit build memory and CPU, and run one build at a time by default |
+| Builds exhaust a small server and take apps down | Builds get half of the memory and yield the CPU to the apps, and run one at a time |
 | Metrics and logs fill the disk | Hard size limits, enforced from the first version that stores them |
 | `bollard` falls behind the Docker API | Keep Docker calls behind one module |
 | Scope grows faster than the product | New ideas go to "After 1.0.0" unless something else leaves 1.0.0 |
@@ -166,5 +166,6 @@ A dependency is added in the commit that first uses it.
 | Docker API | `bollard` | Most complete Docker client for Rust; community maintained |
 | Storage | SQLite through `sqlx` | Built-in migrations and checked queries |
 | Secrets at rest | `chacha20poly1305` | Pure Rust, from RustCrypto |
+| Builds | BuildKit, in its own container | Limits on memory and CPU, and its cache has a maximum size. It stops when nothing is being built |
 | Builds without a Dockerfile | Railpack | Nixpacks is in maintenance mode and recommends it as the replacement |
 | Web UI | React, TypeScript, Vite | Build-time only; the output is embedded in the binary |

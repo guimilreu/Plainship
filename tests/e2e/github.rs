@@ -227,7 +227,7 @@ async fn clean_up(panel: &Panel, app: &str) {
 #[ignore = "needs Docker"]
 async fn a_push_becomes_a_version_and_an_old_one_can_come_back() {
     let github = GitHub::default();
-    let panel = Panel::start_with_github("github", &github.start().await);
+    let mut panel = Panel::start_with_github("github", &github.start().await);
     let app = format!("e2e-push-{}", std::process::id());
     let path = format!("/api/apps/{app}");
     panel.set_up().await;
@@ -280,7 +280,7 @@ async fn a_push_becomes_a_version_and_an_old_one_can_come_back() {
     assert!(log.contains("Change number 2"), "{log}");
     assert!(log.contains("built with [hidden]"), "{log}");
     assert!(!log.contains("a-private-greeting"), "{log}");
-    assert!(log.contains("event: end"), "{log}");
+    assert!(log.contains("event: end\ndata: end"), "{log}");
 
     // A version that does not build changes nothing.
     github
@@ -345,15 +345,15 @@ async fn a_push_becomes_a_version_and_an_old_one_can_come_back() {
     ];
     assert_eq!(history, expected);
 
-    remove_proxy(&panel);
     clean_up(&panel, &app).await;
+    remove_proxy(&mut panel);
 }
 
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn code_without_a_dockerfile_is_built_too() {
     let github = GitHub::default();
-    let panel = Panel::start_with_github("railpack", &github.start().await);
+    let mut panel = Panel::start_with_github("railpack", &github.start().await);
     let app = format!("e2e-node-{}", std::process::id());
     panel.set_up().await;
     let (_, asked) = {
@@ -402,6 +402,6 @@ async fn code_without_a_dockerfile_is_built_too() {
         sleep(Duration::from_millis(300)).await;
     }
 
-    remove_proxy(&panel);
     clean_up(&panel, &app).await;
+    remove_proxy(&mut panel);
 }

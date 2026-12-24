@@ -42,7 +42,7 @@ function Tile({ app }: { app: AppStatus }) {
       <AppIcon app={app} />
       <span className="names">
         <strong>{app.name}</strong>
-        <small>{app.domains[0] ?? shortImage(app.image)}</small>
+        <small>{app.domains[0] ?? app.repo ?? shortImage(app.image)}</small>
       </span>
       <span className="facts">
         <StateLabel state={app.state} />
@@ -77,7 +77,7 @@ function Summary({ overview: { docker_error, proxy_error, apps } }: { overview: 
   if (apps.length === 0) {
     return (
       <Message pose="parked" title="Launch your first app">
-        <p data-clear>Choose a Docker image and Plainship keeps it running.</p>
+        <p data-clear>Choose a repository or a Docker image, and Plainship keeps it running.</p>
         <div className="row">
           <Link href="/new" className="pill hot">
             <PlusIcon weight="bold" />

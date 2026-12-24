@@ -44,20 +44,29 @@ export function useLiveSource(): Live {
 const KEPT_LINES = 2000
 
 /** `version` changes when a new container replaces the one being followed. */
-export function useLogs(name: string, version: number | undefined) {
+export const useLogs = (name: string, version: number | undefined) =>
+  useLines(version === undefined ? null : api.logsUrl(name), version)
+
+/** What happened during a deploy, followed while it is in progress. */
+export const useDeployLog = (name: string, id: number | undefined) =>
+  useLines(id === undefined ? null : api.deployLogUrl(name, id), id)
+
+function useLines(url: string | null, version: number | undefined) {
   const [lines, setLines] = useState<LogLine[]>([])
   useEffect(() => {
     setLines([])
-    if (version === undefined) return
+    if (url === null) return
     // A busy app can write thousands of lines a second. Painting them together
     // keeps the page responsive.
     let pending: LogLine[] = []
     let frame = 0
-    const source = new EventSource(api.logsUrl(name))
+    const source = new EventSource(url)
     source.onopen = () => {
       pending = []
       setLines([])
     }
+    // Without this the browser would ask for the finished log again and again.
+    source.addEventListener('end', () => source.close())
     source.onmessage = (event) => {
       pending.push(JSON.parse(event.data))
       frame ||= requestAnimationFrame(() => {
@@ -71,7 +80,7 @@ export function useLogs(name: string, version: number | undefined) {
       cancelAnimationFrame(frame)
       source.close()
     }
-  }, [name, version])
+  }, [url, version])
   return lines
 }
 

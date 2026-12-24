@@ -354,6 +354,10 @@ svg {
     color: #ffb4b4;
   }
 
+  & .link {
+    color: #fff;
+  }
+
   & .row {
     justify-content: center;
     margin-top: 6px;
@@ -361,7 +365,10 @@ svg {
 }
 
 .centered.panel {
-  height: 520px;
+  height: auto;
+  min-height: 520px;
+  /* Room for the ship. */
+  padding-bottom: 136px;
 }
 
 .centered .message {
@@ -387,6 +394,18 @@ svg {
     color: #ffffff99;
     font-weight: 500;
   }
+}
+
+.entry.small {
+  width: min(204px, 100%);
+  height: 50px;
+  padding: 0 18px;
+  font-size: 1rem;
+}
+
+.ticker {
+  min-height: 3em;
+  font: 400 0.84rem/1.5 'Geist Mono Variable', ui-monospace, monospace !important;
 }
 
 .segments {
@@ -666,7 +685,7 @@ svg {
   display: grid;
   gap: 8px;
 
-  & li {
+  & > li {
     display: flex;
     align-items: center;
     gap: 16px;
@@ -676,11 +695,11 @@ svg {
     background: var(--mist);
   }
 
-  & li:has(> .mark) {
+  & > li:has(> .mark) {
     padding-left: 14px;
   }
 
-  & li > div {
+  & > li > div {
     flex: 1;
   }
 
@@ -702,6 +721,40 @@ svg {
   }
 }
 
+.deploy {
+  flex-wrap: wrap;
+
+  & > .log {
+    flex: 0 0 100%;
+    margin: 0 8px 8px 0;
+    background: var(--bg);
+  }
+
+  & > div:not(.row) {
+    flex: 1 1 200px;
+  }
+
+  & > .row {
+    flex: none;
+  }
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 32px;
+  font-weight: 650;
+  cursor: pointer;
+
+  & input {
+    width: 22px;
+    height: 22px;
+    margin: 0;
+    accent-color: var(--ink);
+  }
+}
+
 .mark {
   display: grid;
   place-items: center;
@@ -718,6 +771,10 @@ svg {
 
   &.active {
     background: var(--go);
+  }
+
+  &.canceled {
+    background: var(--off);
   }
 }
 

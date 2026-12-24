@@ -289,7 +289,8 @@ pub async fn deploy_log(
                     return Some((to_events(&lines), Some(next)));
                 }
                 if status.as_deref() != Some("active") {
-                    let end = Event::default().event("end").data("");
+                    // Browsers ignore an event without data.
+                    let end = Event::default().event("end").data("end");
                     return Some((vec![Ok(end)], None));
                 }
                 offset = next;

@@ -16,6 +16,7 @@ interface Props {
 export function Panel({ pose, centered = false, onLaunched, children }: Props) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const ship = useRef<HTMLDivElement>(null)
+  const message = useRef<HTMLDivElement>(null)
   const field = useRef<Field>(null)
 
   const place = useCallback(() => {
@@ -49,11 +50,15 @@ export function Panel({ pose, centered = false, onLaunched, children }: Props) {
     place()
   }, [place])
 
-  // Whatever is written over the dots may have changed.
+  // The dots leave room for what is written, whichever component changes it.
   useEffect(() => {
-    field.current!.refresh()
-    document.fonts.ready.then(() => field.current?.refresh())
-  }, [children])
+    const refresh = () => field.current?.refresh()
+    const observer = new MutationObserver(refresh)
+    observer.observe(message.current!, { childList: true, characterData: true, subtree: true })
+    refresh()
+    document.fonts.ready.then(refresh)
+    return () => observer.disconnect()
+  }, [])
 
   useEffect(() => {
     if (pose !== 'warming' || prefersCalm()) return
@@ -106,7 +111,7 @@ export function Panel({ pose, centered = false, onLaunched, children }: Props) {
   return (
     <section className={centered ? 'panel centered' : 'panel'} onPointerMove={warm}>
       <canvas ref={canvas} aria-hidden="true" />
-      <div className="message">{children}</div>
+      <div ref={message} className="message">{children}</div>
       <div ref={ship} className={`rocket ${pose}`}>
         <Ship />
       </div>

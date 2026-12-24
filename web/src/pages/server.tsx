@@ -1,5 +1,6 @@
+import { GithubLogoIcon } from '@phosphor-icons/react'
 import { type FormEvent, useCallback, useEffect, useState } from 'react'
-import { type PanelInfo, api } from '../api'
+import { type GitHubApp, type PanelInfo, api } from '../api'
 import { toDomain } from '../domain'
 import { ErrorText, Field, verbatim } from '../form'
 import { useAction, useTitle } from '../hooks'
@@ -62,7 +63,90 @@ export function Server() {
           Save
         </button>
       </form>
+      <Code reachable={domain?.ready === true} />
       <p className="fine">Plainship {version}</p>
     </div>
+  )
+}
+
+function Code({ reachable }: { reachable: boolean }) {
+  const [app, setApp] = useState<GitHubApp | null>()
+  const { busy, error, run } = useAction()
+  useEffect(() => {
+    run(async () => setApp((await api.github()) ?? null))
+  }, [run])
+
+  const connect = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const organization = String(new FormData(event.currentTarget).get('organization')).trim()
+    run(async () => {
+      const { manifest, state } = await api.githubManifest()
+      const owner = organization ? `organizations/${encodeURIComponent(organization)}/` : ''
+      // GitHub only takes this from a form that the browser submits.
+      const form = document.createElement('form')
+      form.method = 'post'
+      form.action = `https://github.com/${owner}settings/apps/new?state=${state}`
+      const input = document.createElement('input')
+      input.type = 'hidden'
+      input.name = 'manifest'
+      input.value = manifest
+      form.append(input)
+      document.body.append(form)
+      form.submit()
+    })
+  }
+  const disconnect = () =>
+    run(async () => {
+      await api.disconnectGitHub()
+      setApp(null)
+    })
+
+  if (app) {
+    return (
+      <section className="card">
+        <h2>GitHub</h2>
+        <p>
+          Connected as {app.name}. A push deploys the apps that use its branch, and only the
+          repositories you chose can be read.
+        </p>
+        <ErrorText text={error} />
+        <div className="row">
+          <a className="pill dark" href={`${app.url}/installations/new`}>
+            Choose repositories
+          </a>
+          <button className="pill" onClick={disconnect} disabled={busy}>
+            Disconnect
+          </button>
+        </div>
+      </section>
+    )
+  }
+  return (
+    <form className="card" onSubmit={connect}>
+      <h2>GitHub</h2>
+      <p>
+        Deploy private repositories, and deploy again on every push. Plainship creates a GitHub App
+        that belongs to you, so nobody else gets access to your code.
+      </p>
+      <Field
+        label="Organization"
+        hint="Leave it empty for the repositories of your own account."
+        name="organization"
+        placeholder="acme"
+        {...verbatim}
+      />
+      <ErrorText text={error} />
+      <div className="save">
+        <button className="pill dark" disabled={busy || !reachable || app === undefined}>
+          <GithubLogoIcon weight="fill" />
+          Connect GitHub
+        </button>
+        {!reachable && (
+          <small>
+            The panel needs a working domain first, because that is where GitHub sends pushes.
+          </small>
+        )}
+      </div>
+    </form>
   )
 }

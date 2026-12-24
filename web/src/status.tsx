@@ -1,11 +1,12 @@
 import {
   CubeIcon,
   DatabaseIcon,
+  GithubLogoIcon,
   GlobeSimpleIcon,
   LightningIcon,
   StackIcon,
 } from '@phosphor-icons/react'
-import type { AppStatus, State, Step } from './api'
+import type { AppStatus, Deploy, State, Step } from './api'
 import type { Pose } from './panel'
 
 const STATES: Record<State, { label: string; color: string; pose: Pose }> = {
@@ -17,7 +18,9 @@ const STATES: Record<State, { label: string; color: string; pose: Pose }> = {
 }
 
 export const STEPS: Record<Step, string> = {
-  downloading: 'Getting the image',
+  queued: 'Waiting for another build to finish',
+  downloading: 'Downloading it',
+  building: 'Building it',
   starting: 'Starting it',
   checking: 'Checking that it stays up',
 }
@@ -58,9 +61,10 @@ const ICONS = [
 ]
 const COLORS = ['#e5484d', '#3b6fe0', '#b45309', '#7c4fe0', '#0f8a7e', '#5b6b84', '#2f6690', '#c2447a']
 
-export function AppIcon({ app }: { app: Pick<AppStatus, 'name' | 'image'> }) {
-  const about = `${app.name} ${app.image}`
-  const Icon = ICONS.find(({ match }) => match.test(about))?.icon ?? CubeIcon
+export function AppIcon({ app }: { app: Pick<AppStatus, 'name' | 'image' | 'repo'> }) {
+  const about = app.repo ? app.name : `${app.name} ${app.image}`
+  const Icon =
+    ICONS.find(({ match }) => match.test(about))?.icon ?? (app.repo ? GithubLogoIcon : CubeIcon)
   const sum = [...app.name].reduce((total, letter) => total * 31 + letter.charCodeAt(0), 7)
   return (
     <span className="app-icon" style={{ background: COLORS[sum % COLORS.length] }}>
@@ -74,6 +78,12 @@ export const memory = (mb: number) => (mb >= 1024 ? `${+(mb / 1024).toFixed(1)} 
 /** `nginx:latest` says nothing more than `nginx`. */
 export const shortImage = (image: string) =>
   image.replace(/:latest$/, '').replace(/@sha256:(.{12}).*$/, '@$1')
+
+/** What a version is, for a person: its commit, or its image. */
+export const versionOf = (deploy: Deploy) =>
+  deploy.commit_sha
+    ? deploy.commit_message || `Commit ${deploy.commit_sha.slice(0, 7)}`
+    : shortImage(deploy.image) || 'The last commit'
 
 export function ago(seconds: number): string {
   const elapsed = Math.max(0, Date.now() / 1000 - seconds)

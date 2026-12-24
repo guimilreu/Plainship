@@ -5,6 +5,7 @@ import { LiveContext, useLiveSource } from './hooks'
 import { Layout } from './layout'
 import { Account } from './pages/account'
 import { AppPage } from './pages/app-page'
+import { GitHub } from './pages/github'
 import { Home } from './pages/home'
 import { NewApp } from './pages/new-app'
 import { Server } from './pages/server'
@@ -51,6 +52,7 @@ function SignedIn({ onSignedOut }: { onSignedOut: () => void }) {
         <Switch>
           <Route path="/" component={Home} />
           <Route path="/new" component={NewApp} />
+          <Route path="/github" component={GitHub} />
           <Route path="/settings" component={Server} />
           <Route path="/apps/:name/:tab?">
             {({ name, tab }) => <AppPage key={name} name={name} tab={tab} />}
