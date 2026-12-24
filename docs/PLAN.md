@@ -9,23 +9,25 @@ This is the single source of truth for scope and architecture. Change it in the 
 3. **Observable.** An operator can answer "what is wrong and since when?" without installing another tool.
 4. **Private.** Plainship sends no usage data anywhere.
 
-## Scope of v1
+## Scope of 1.0.0
 
-One server, managed from one web panel.
+One server, one administrator, one web panel.
 
 | Area | Included |
 |---|---|
 | Sources | GitHub repository, Dockerfile, prebuilt image |
 | Networking | Custom domains, automatic HTTPS |
-| Operations | Environment variables, rollback, zero-downtime deploys |
+| Operations | Environment variables, health checks, memory and CPU limits, rollback, zero-downtime deploys |
+| Overview | Server usage and every app on one screen, with problems first |
 | Metrics | CPU, memory, disk, and network, for the server and each container, with history |
 | Logs | Live and searchable, with configurable retention |
-| Alerts | Failed deploys, unhealthy apps, and resource thresholds, by email and webhook |
+| Rewind | Move the whole panel to any moment in the retained history: states, metrics, logs, and deploys together |
+| Alerts | Failed deploys, crashed apps, and resource thresholds, by email and webhook |
 | Databases | PostgreSQL, Redis |
 | Backups | Scheduled backups to S3-compatible storage, and restore |
 | Distribution | Installer, in-place upgrades, user documentation, security policy |
 
-## After v1
+## After 1.0.0
 
 Planned, in no fixed order:
 
@@ -67,17 +69,92 @@ Access to the Docker socket is equivalent to root on the host, so a compromised 
 4. Listen on loopback by default. Exposing the panel is an explicit choice.
 5. Every endpoint requires authentication unless it is listed as public.
 
-## Milestones
+## App states
 
-| # | Outcome | Done when |
-|---|---|---|
-| 0 | Foundation | The server starts, stops cleanly, and is checked in CI |
-| 1 | Run an image | An authenticated user deploys an image and reads its logs |
-| 2 | Serve it | The app answers on a custom domain over HTTPS, and a deploy drops no requests |
-| 3 | Build from source | A push to GitHub builds and deploys, and rollback works |
-| 4 | See everything | Metrics with history, log search, and alerts work within the memory target |
-| 5 | Keep data safe | PostgreSQL and Redis run, back up to S3, and restore |
-| 6 | Release v1 | A clean server goes from installer to deployed app using only the docs |
+A state is always written as a word, never shown by color alone.
+
+| State | Entered when |
+|---|---|
+| Running | The container is up and its health check passes |
+| Deploying | A new version is being built or started |
+| Rolling back | A previous version is being restored |
+| High memory or CPU | A threshold is crossed while the app still runs |
+| Deploy failed | The new version did not start; the previous one still serves traffic |
+| Crashed | The app stopped without being asked to |
+| Stopped | A person stopped the app |
+
+## Road to 1.0.0
+
+Each milestone is a tagged release that works on its own. A milestone ships when its "done when" is demonstrated on a clean Linux server, not only on a development machine.
+
+### 0.1.0: Run an image
+
+- First-run setup protected by a one-time token, sign-in, and sessions
+- Deploy, stop, restart, and remove an app from a prebuilt image
+- Live logs, app states, and the overview screen
+
+**Done when** a signed-in administrator deploys an image, watches its logs, and sees it crash and recover on the overview.
+
+### 0.2.0: Serve it
+
+- Caddy managed by Plainship, custom domains, automatic HTTPS
+- Environment variables, encrypted at rest
+- Health checks, resource limits, and traffic switching between versions
+
+**Done when** an app answers on its own domain over HTTPS, and a deploy under constant load drops no requests.
+
+### 0.3.0: Build from source
+
+- GitHub App connection, push to deploy
+- Builds from a Dockerfile, or without one through Railpack
+- Build logs, deploy history, and rollback
+
+**Done when** a push to GitHub reaches the live domain, a broken push leaves the old version serving, and rollback restores any retained version.
+
+### 0.4.0: See everything
+
+- Metrics for the server and every container, downsampled as they age
+- Log storage, search, and retention
+- Rewind, thresholds, and alerts by email and webhook
+
+**Done when** an operator can find the cause of a crash from the previous day without a terminal, within the memory target.
+
+### 0.5.0: Keep data safe
+
+- PostgreSQL and Redis as managed services
+- Persistent volumes
+- Scheduled backups to S3-compatible storage, verification, and restore
+
+**Done when** a database is destroyed and restored from its latest backup using only the panel.
+
+### 0.9.0: Release candidate
+
+- One-command installer and in-place upgrades that can be reverted
+- User documentation and a security policy
+- Security review of authentication, the Docker boundary, and every input
+- Accessibility review of every screen
+
+**Done when** someone who has never used Plainship goes from a clean server to a deployed app using only the documentation.
+
+### 1.0.0
+
+1.0.0 is 0.9.0 with its problems fixed. It adds no features. All of these must hold:
+
+- [ ] The panel idles under 50 MB of memory while collecting metrics from 20 apps
+- [ ] Upgrading Plainship does not interrupt a running app
+- [ ] An upgrade from every 0.x release since 0.5.0 keeps all data
+- [ ] A backup restores on a different server
+- [ ] No known critical or high severity vulnerability is open
+- [ ] Every screen works with a keyboard and at 360 px wide
+
+## Risks
+
+| Risk | Response |
+|---|---|
+| Builds exhaust a small server and take apps down | Limit build memory and CPU, and run one build at a time by default |
+| Metrics and logs fill the disk | Hard size limits, enforced from the first version that stores them |
+| `bollard` falls behind the Docker API | Keep Docker calls behind one module |
+| Scope grows faster than the product | New ideas go to "After 1.0.0" unless something else leaves 1.0.0 |
 
 ## Dependencies
 
