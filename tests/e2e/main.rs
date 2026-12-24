@@ -257,9 +257,10 @@ fn containers(app: &str) -> Vec<String> {
         .collect()
 }
 
-/// The old version may still be shutting down when the new one is running.
+/// The old version may still be shutting down when the new one is running. It
+/// gets 10 seconds for its last visitors, and Docker gives it 10 more to end.
 async fn one_container(app: &str) -> Vec<String> {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let containers = containers(app);
         if containers.len() == 1 {
