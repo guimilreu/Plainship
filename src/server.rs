@@ -1,11 +1,26 @@
 //! The HTTP server behind the panel.
 
-use std::{future::Future, io, net::SocketAddr, time::Duration};
+use std::{fs, future::Future, io, net::SocketAddr, path::Path, time::Duration};
 
 use axum::Router;
-use tokio::{net::TcpListener, sync::oneshot, time::sleep};
+use tokio::{
+    net::{TcpListener, UnixListener},
+    sync::oneshot,
+    time::sleep,
+};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Opens the socket through which the proxy reaches the panel. Nobody else can,
+/// because it is inside the data directory.
+pub fn socket(dir: &Path, name: &str) -> io::Result<UnixListener> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(name);
+    match fs::remove_file(&path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => UnixListener::bind(path),
+    }
+}
 
 /// Handles requests until `shutdown` resolves, then waits for in-flight
 /// requests to finish.

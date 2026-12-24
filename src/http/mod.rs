@@ -4,15 +4,18 @@ mod account;
 mod apps;
 mod assets;
 
-use std::sync::Arc;
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 use axum::{
     Router,
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{HeaderMap, HeaderValue, Method, header},
     middleware::{self, Next},
     response::Response,
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -43,9 +46,18 @@ pub fn router(panel: Arc<Panel>) -> Router {
         .route("/api/apps", post(apps::create))
         .route("/api/apps/{name}", get(apps::show))
         .route("/api/apps/{name}", delete(apps::remove))
+        .route("/api/apps/{name}/settings", put(apps::configure))
+        .route("/api/apps/{name}/env", get(apps::env).put(apps::set_env))
+        .route("/api/apps/{name}/domains", post(apps::add_domain))
+        .route(
+            "/api/apps/{name}/domains/{domain}",
+            delete(apps::remove_domain),
+        )
+        .route("/api/panel", get(account::panel))
+        .route("/api/panel/domain", put(account::set_domain))
         .route("/api/apps/{name}/deploy", post(apps::deploy))
         .route("/api/apps/{name}/restart", post(apps::restart))
-        .route("/api/apps/{name}/start", post(apps::start))
+        .route("/api/apps/{name}/start", post(apps::restart))
         .route("/api/apps/{name}/stop", post(apps::stop))
         .route("/api/apps/{name}/logs", get(apps::logs))
         .route_layer(middleware::from_fn_with_state(
@@ -63,6 +75,28 @@ pub fn router(panel: Arc<Panel>) -> Router {
         .layer(middleware::from_fn(refuse_other_sites))
         .layer(middleware::from_fn(security_headers))
         .with_state(panel)
+}
+
+/// Marks requests that came through the proxy, over HTTPS.
+#[derive(Clone)]
+pub struct BehindProxy;
+
+/// The same panel, for requests from the proxy. Only there can the headers
+/// that describe the visitor be trusted, because the proxy sets them.
+pub fn behind_proxy(router: Router) -> Router {
+    router.layer(middleware::from_fn(describe_visitor))
+}
+
+async fn describe_visitor(mut request: Request, next: Next) -> Response {
+    let visitor = request
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+        .unwrap_or(IpAddr::from([0, 0, 0, 0]));
+    let extensions = request.extensions_mut();
+    extensions.insert(ConnectInfo(SocketAddr::new(visitor, 0)));
+    extensions.insert(BehindProxy);
+    next.run(request).await
 }
 
 async fn require_session(

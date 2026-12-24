@@ -1,31 +1,38 @@
 //! Every call to Docker goes through here, so a change in its API or in the
 //! client library stays in one file.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 
 use bollard::{
-    Docker,
+    Docker, body_full,
     container::LogOutput,
     errors::Error as DockerError,
+    exec::StartExecResults,
     models::{
-        ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, EventMessage,
-        HostConfig, HostConfigLogConfig, NetworkCreateRequest, RestartPolicy,
-        RestartPolicyNameEnum,
+        ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum,
+        ContainerSummaryStateEnum, EventMessage, ExecConfig, HostConfig, HostConfigLogConfig,
+        NetworkCreateRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum,
     },
     query_parameters::{
         CreateContainerOptionsBuilder, CreateImageOptionsBuilder, EventsOptionsBuilder,
         InspectImageOptions, ListContainersOptionsBuilder, LogsOptionsBuilder,
         RemoveContainerOptionsBuilder, StopContainerOptionsBuilder,
+        UploadToContainerOptionsBuilder,
     },
 };
 use futures_util::{Stream, StreamExt, TryStreamExt};
 
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    proxy::container_name,
+};
 
 const NETWORK: &str = "plainship";
 const LABEL_INSTANCE: &str = "plainship.instance";
 const LABEL_APP: &str = "plainship.app";
 const LABEL_DEPLOY: &str = "plainship.deploy";
+/// Marks the container that runs Caddy, with how it was created.
+const LABEL_PROXY: &str = "plainship.proxy";
 const STOP_SECONDS: i32 = 10;
 
 #[derive(Clone)]
@@ -43,6 +50,35 @@ pub struct Spec<'a> {
     pub deploy_id: i64,
     pub image: &'a str,
     pub memory_mb: i64,
+    pub cpu_millis: Option<i64>,
+    /// `NAME=value` pairs.
+    pub env: Vec<String>,
+}
+
+pub struct ProxySpec<'a> {
+    pub image: &'a str,
+    pub command: &'a [&'a str],
+    pub http_port: u16,
+    pub https_port: u16,
+    /// A directory on the server, and where it appears in the container.
+    pub sockets: (&'a Path, &'a str),
+}
+
+impl ProxySpec<'_> {
+    /// Changes when the container has to be created again.
+    pub fn version(&self) -> String {
+        let sockets = self.sockets.0.display();
+        format!(
+            "{} {} {} {sockets}",
+            self.image, self.http_port, self.https_port
+        )
+    }
+}
+
+pub struct ProxyContainer {
+    pub id: String,
+    pub running: bool,
+    pub version: String,
 }
 
 #[derive(Debug, Clone)]
@@ -76,15 +112,7 @@ impl Engine {
         match pulled {
             Ok(()) => Ok(()),
             // An image built on this server is in no registry.
-            Err(_)
-                if self
-                    .docker
-                    .inspect_image(image, None::<InspectImageOptions>)
-                    .await
-                    .is_ok() =>
-            {
-                Ok(())
-            }
+            Err(_) if self.has_image(image).await? => Ok(()),
             Err(err) => Err(err.into()),
         }
     }
@@ -92,10 +120,11 @@ impl Engine {
     /// Creates and starts a container, and returns its id.
     pub async fn run(&self, spec: &Spec<'_>) -> Result<String> {
         self.ensure_network().await?;
-        let name = format!("plainship-{}-{}", spec.app_name, spec.deploy_id);
+        let name = container_name(spec.app_name, spec.deploy_id);
         let memory = spec.memory_mb * 1024 * 1024;
         let body = ContainerCreateBody {
             image: Some(spec.image.to_owned()),
+            env: Some(spec.env.clone()),
             labels: Some(HashMap::from([
                 (LABEL_INSTANCE.to_owned(), self.instance.clone()),
                 (LABEL_APP.to_owned(), spec.app_id.to_string()),
@@ -106,23 +135,10 @@ impl Engine {
                 // Equal to the memory limit, which means no swap. An app that
                 // swaps slows down every other app on the server.
                 memory_swap: Some(memory),
+                nano_cpus: spec.cpu_millis.map(|millis| millis * 1_000_000),
                 pids_limit: Some(2048),
                 init: Some(true),
-                network_mode: Some(NETWORK.to_owned()),
-                restart_policy: Some(RestartPolicy {
-                    name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
-                    maximum_retry_count: None,
-                }),
-                security_opt: Some(vec!["no-new-privileges".to_owned()]),
-                // Docker keeps logs forever by default, which fills the disk.
-                log_config: Some(HostConfigLogConfig {
-                    typ: Some("json-file".to_owned()),
-                    config: Some(HashMap::from([
-                        ("max-size".to_owned(), "10m".to_owned()),
-                        ("max-file".to_owned(), "3".to_owned()),
-                    ])),
-                }),
-                ..Default::default()
+                ..common_config()
             }),
             ..Default::default()
         };
@@ -135,6 +151,132 @@ impl Engine {
             return Err(err.into());
         }
         Ok(id)
+    }
+
+    pub async fn has_image(&self, image: &str) -> Result<bool> {
+        match self
+            .docker
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(err) if is_missing(&err) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// The port that the image says it uses. The lowest one when there are
+    /// several, because that is where images put HTTP.
+    pub async fn exposed_port(&self, image: &str) -> Result<Option<i64>> {
+        let details = self
+            .docker
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await?;
+        let ports = details.config.and_then(|config| config.exposed_ports);
+        Ok(ports
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|port| port.strip_suffix("/tcp")?.parse().ok())
+            .min())
+    }
+
+    pub async fn proxy(&self) -> Result<Option<ProxyContainer>> {
+        let label = format!("{LABEL_INSTANCE}={}", self.instance);
+        let options = ListContainersOptionsBuilder::default()
+            .all(true)
+            .filters(&HashMap::from([(
+                "label",
+                vec![label.as_str(), LABEL_PROXY],
+            )]))
+            .build();
+        let found = self.docker.list_containers(Some(options)).await?;
+        Ok(found.into_iter().next().and_then(|summary| {
+            Some(ProxyContainer {
+                id: summary.id?,
+                running: summary.state == Some(ContainerSummaryStateEnum::RUNNING),
+                version: summary.labels?.remove(LABEL_PROXY)?,
+            })
+        }))
+    }
+
+    pub async fn create_proxy(&self, spec: &ProxySpec<'_>) -> Result<String> {
+        self.ensure_network().await?;
+        let bind = |port: u16| {
+            Some(vec![PortBinding {
+                host_ip: None,
+                host_port: Some(port.to_string()),
+            }])
+        };
+        let ports = ["80/tcp", "443/tcp", "443/udp"].map(str::to_owned);
+        let (sockets, inside) = spec.sockets;
+        let body = ContainerCreateBody {
+            image: Some(spec.image.to_owned()),
+            cmd: Some(spec.command.iter().map(|&arg| arg.to_owned()).collect()),
+            exposed_ports: Some(ports.to_vec()),
+            labels: Some(HashMap::from([
+                (LABEL_INSTANCE.to_owned(), self.instance.clone()),
+                (LABEL_PROXY.to_owned(), spec.version()),
+            ])),
+            host_config: Some(HostConfig {
+                port_bindings: Some(HashMap::from([
+                    (ports[0].clone(), bind(spec.http_port)),
+                    (ports[1].clone(), bind(spec.https_port)),
+                    (ports[2].clone(), bind(spec.https_port)),
+                ])),
+                binds: Some(vec![
+                    // Certificates outlive the container.
+                    format!("plainship-certificates-{}:/data", self.instance),
+                    format!("{}:{inside}", sockets.display()),
+                ]),
+                ..common_config()
+            }),
+            ..Default::default()
+        };
+        let name = format!("plainship-proxy-{}", self.instance);
+        let options = CreateContainerOptionsBuilder::default().name(&name).build();
+        Ok(self.docker.create_container(Some(options), body).await?.id)
+    }
+
+    /// Writes files into a container, which does not have to be running.
+    pub async fn put_files(&self, id: &str, dir: &str, files: &[(String, &str)]) -> Result<()> {
+        let mut archive = tar::Builder::new(Vec::new());
+        for (name, content) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o600);
+            archive
+                .append_data(&mut header, name, content.as_bytes())
+                .map_err(|err| Error::Internal(err.to_string()))?;
+        }
+        let archive = archive
+            .into_inner()
+            .map_err(|err| Error::Internal(err.to_string()))?;
+        let options = UploadToContainerOptionsBuilder::default().path(dir).build();
+        self.docker
+            .upload_to_container(id, Some(options), body_full(archive.into()))
+            .await?;
+        Ok(())
+    }
+
+    /// Runs a program inside a container, and returns its exit code and output.
+    pub async fn exec(&self, id: &str, command: &[&str]) -> Result<(i64, String)> {
+        let config = ExecConfig {
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            cmd: Some(command.iter().map(|&arg| arg.to_owned()).collect()),
+            ..Default::default()
+        };
+        let exec = self.docker.create_exec(id, config).await?.id;
+        let mut text = String::new();
+        if let StartExecResults::Attached { mut output, .. } =
+            self.docker.start_exec(&exec, None).await?
+        {
+            while let Some(chunk) = output.try_next().await? {
+                text.push_str(&String::from_utf8_lossy(&chunk.into_bytes()));
+            }
+        }
+        let code = self.docker.inspect_exec(&exec).await?.exit_code;
+        Ok((code.unwrap_or(-1), text))
     }
 
     pub async fn start(&self, id: &str) -> Result<()> {
@@ -227,6 +369,27 @@ impl Engine {
             }) => Ok(()),
             Err(err) => Err(err.into()),
         }
+    }
+}
+
+/// What every container gets, whatever it runs.
+fn common_config() -> HostConfig {
+    HostConfig {
+        network_mode: Some(NETWORK.to_owned()),
+        restart_policy: Some(RestartPolicy {
+            name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
+            maximum_retry_count: None,
+        }),
+        security_opt: Some(vec!["no-new-privileges".to_owned()]),
+        // Docker keeps logs forever by default, which fills the disk.
+        log_config: Some(HostConfigLogConfig {
+            typ: Some("json-file".to_owned()),
+            config: Some(HashMap::from([
+                ("max-size".to_owned(), "10m".to_owned()),
+                ("max-file".to_owned(), "3".to_owned()),
+            ])),
+        }),
+        ..Default::default()
     }
 }
 

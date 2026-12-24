@@ -1,7 +1,7 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{ConnectInfo, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -9,7 +9,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::Panel;
+use super::{BehindProxy, Panel, apps::Domain};
 use crate::{
     auth::SESSION_SECONDS,
     error::{Error, Result},
@@ -48,37 +48,70 @@ pub async fn session(State(panel): State<Arc<Panel>>, headers: HeaderMap) -> Res
 pub async fn set_up(
     State(panel): State<Arc<Panel>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    proxied: Option<Extension<BehindProxy>>,
     Json(setup): Json<Setup>,
 ) -> Result<Response> {
     let session = panel
         .auth
         .set_up(peer.ip(), &setup.token, &setup.email, &setup.password)
         .await?;
-    with_cookie(&session, SESSION_SECONDS)
+    with_cookie(&session, SESSION_SECONDS, proxied.is_some())
 }
 
 pub async fn sign_in(
     State(panel): State<Arc<Panel>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    proxied: Option<Extension<BehindProxy>>,
     Json(credentials): Json<Credentials>,
 ) -> Result<Response> {
     let session = panel
         .auth
         .sign_in(peer.ip(), &credentials.email, &credentials.password)
         .await?;
-    with_cookie(&session, SESSION_SECONDS)
+    with_cookie(&session, SESSION_SECONDS, proxied.is_some())
 }
 
-pub async fn sign_out(State(panel): State<Arc<Panel>>, headers: HeaderMap) -> Result<Response> {
+pub async fn sign_out(
+    State(panel): State<Arc<Panel>>,
+    proxied: Option<Extension<BehindProxy>>,
+    headers: HeaderMap,
+) -> Result<Response> {
     if let Some(token) = token(&headers) {
         panel.auth.sign_out(token).await?;
     }
-    with_cookie("", 0)
+    with_cookie("", 0, proxied.is_some())
 }
 
-fn with_cookie(session: &str, max_age: i64) -> Result<Response> {
+#[derive(Deserialize)]
+pub struct PanelDomain {
+    domain: Option<String>,
+}
+
+pub async fn panel(State(panel): State<Arc<Panel>>) -> Result<Json<Value>> {
+    let domain = match panel.apps.panel_domain().await? {
+        Some(name) => Some(Domain {
+            ready: panel.apps.proxy.secured().await?.contains(&name),
+            name,
+        }),
+        None => None,
+    };
+    Ok(Json(
+        json!({ "version": env!("CARGO_PKG_VERSION"), "domain": domain }),
+    ))
+}
+
+pub async fn set_domain(
+    State(panel): State<Arc<Panel>>,
+    Json(new): Json<PanelDomain>,
+) -> Result<StatusCode> {
+    panel.apps.set_panel_domain(new.domain.as_deref()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn with_cookie(session: &str, max_age: i64, https: bool) -> Result<Response> {
+    let secure = if https { "; Secure" } else { "" };
     let cookie =
-        format!("{COOKIE}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}");
+        format!("{COOKIE}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}");
     let cookie = HeaderValue::from_str(&cookie).map_err(|err| Error::Internal(err.to_string()))?;
     Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
 }

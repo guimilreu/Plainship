@@ -52,6 +52,7 @@ pub struct AppStatus {
     pub step: Option<Step>,
     pub last_crash: Option<Crash>,
     pub deploy: Option<Deploy>,
+    pub domains: Vec<String>,
     pub created_at: i64,
 }
 
@@ -59,6 +60,8 @@ pub struct AppStatus {
 pub struct Overview {
     /// Set when Docker does not answer. The apps are then the last known ones.
     pub docker_error: Option<String>,
+    /// Set when domains are not being served.
+    pub proxy_error: Option<String>,
     pub apps: Vec<AppStatus>,
 }
 
@@ -127,13 +130,17 @@ async fn record_crash(
     let Some(container) = engine.container(&id).await? else {
         return Ok(());
     };
+    // Containers also die when someone stops, replaces, or deletes the app.
+    let current = apps.current_deploys().await?.remove(&container.app_id);
+    if current.is_none_or(|deploy| deploy.id != container.deploy_id) {
+        return Ok(());
+    }
     let app = apps
         .list()
         .await?
         .into_iter()
         .find(|app| app.id == container.app_id);
-    // Containers also die when someone stops, replaces, or deletes the app.
-    let Some(app) = app.filter(|app| !app.stopped && !apps.is_busy(app.id)) else {
+    let Some(app) = app.filter(|app| !app.stopped) else {
         return Ok(());
     };
     let reason = crash_reason(container.exit_code, container.out_of_memory, app.memory_mb);
@@ -145,6 +152,7 @@ async fn describe(engine: &Engine, apps: &Apps, crashes: &HashMap<i64, Crash>) -
     let containers = engine.containers().await?;
     let mut latest = apps.latest_deploys().await?;
     let current = apps.current_deploys().await?;
+    let mut domains = apps.all_domains().await?;
     let list = apps
         .list()
         .await?
@@ -158,6 +166,7 @@ async fn describe(engine: &Engine, apps: &Apps, crashes: &HashMap<i64, Crash>) -
             let (state, reason) = state(&app, container, deploy.as_ref(), crash, now());
             AppStatus {
                 step: apps.step(app.id),
+                domains: domains.remove(&app.id).unwrap_or_default(),
                 name: app.name,
                 image: app.image,
                 memory_mb: app.memory_mb,
@@ -172,6 +181,7 @@ async fn describe(engine: &Engine, apps: &Apps, crashes: &HashMap<i64, Crash>) -
         .collect();
     Ok(Overview {
         docker_error: None,
+        proxy_error: apps.proxy.problem(),
         apps: list,
     })
 }
@@ -186,10 +196,13 @@ fn state(
     if deploy.is_some_and(|deploy| deploy.status == "active") {
         return (State::Deploying, None);
     }
-    if app.stopped {
-        return (State::Stopped, None);
-    }
     let failed = deploy.filter(|deploy| deploy.status == "failed");
+    if app.stopped {
+        return (
+            State::Stopped,
+            failed.and_then(|deploy| deploy.error.clone()),
+        );
+    }
     match container {
         Some(container) if container.running => match crash {
             Some(crash) if now - crash.at < RECOVERY_SECONDS => {
@@ -230,6 +243,9 @@ mod tests {
             name: "shop".into(),
             image: "shop:latest".into(),
             memory_mb: 512,
+            cpu_millis: None,
+            port: None,
+            health_path: None,
             stopped,
             created_at: 0,
         }
@@ -256,6 +272,7 @@ mod tests {
             error: (status == "failed").then(|| "It did not stay up.".into()),
             started_at: 0,
             finished_at: None,
+            port: None,
         }
     }
 

@@ -1,4 +1,4 @@
-use std::{convert::Infallible, sync::Arc};
+use std::{collections::HashSet, convert::Infallible, sync::Arc};
 
 use axum::{
     Json,
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Panel;
 use crate::{
-    apps::Deploy,
+    apps::{Deploy, Settings, Variable},
     error::{Error, Result},
 };
 
@@ -29,9 +29,25 @@ pub struct NewDeploy {
     image: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct NewDomain {
+    domain: String,
+}
+
 #[derive(Serialize)]
 pub struct Details {
+    settings: Settings,
+    /// The port in use, chosen or found.
+    port: Option<i64>,
+    domains: Vec<Domain>,
     deploys: Vec<Deploy>,
+}
+
+#[derive(Serialize)]
+pub struct Domain {
+    pub name: String,
+    /// Whether it has a certificate, which means that it works.
+    pub ready: bool,
 }
 
 /// Sends the whole overview now and again every time it changes.
@@ -65,8 +81,78 @@ pub async fn show(
     Path(name): Path<String>,
 ) -> Result<Json<Details>> {
     let app = panel.apps.get(&name).await?;
+    let domains = panel.apps.domains(&app).await?;
+    let secured = if domains.is_empty() {
+        HashSet::new()
+    } else {
+        panel.apps.proxy.secured().await?
+    };
     let deploys = panel.apps.deploys(app.id).await?;
-    Ok(Json(Details { deploys }))
+    let current = deploys.iter().find(|deploy| deploy.status == "succeeded");
+    Ok(Json(Details {
+        port: current.and_then(|deploy| deploy.port).or(app.port),
+        settings: Settings {
+            memory_mb: app.memory_mb,
+            cpu_millis: app.cpu_millis,
+            port: app.port,
+            health_path: app.health_path,
+        },
+        domains: domains
+            .into_iter()
+            .map(|name| Domain {
+                ready: secured.contains(&name),
+                name,
+            })
+            .collect(),
+        deploys,
+    }))
+}
+
+pub async fn configure(
+    State(panel): State<Arc<Panel>>,
+    Path(name): Path<String>,
+    Json(settings): Json<Settings>,
+) -> Result<StatusCode> {
+    let app = panel.apps.get(&name).await?;
+    panel.apps.configure(&app, &settings).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+pub async fn env(
+    State(panel): State<Arc<Panel>>,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<Variable>>> {
+    let app = panel.apps.get(&name).await?;
+    Ok(Json(panel.apps.env(&app).await?))
+}
+
+pub async fn set_env(
+    State(panel): State<Arc<Panel>>,
+    Path(name): Path<String>,
+    Json(variables): Json<Vec<Variable>>,
+) -> Result<StatusCode> {
+    let app = panel.apps.get(&name).await?;
+    panel.apps.set_env(&app, &variables).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+pub async fn add_domain(
+    State(panel): State<Arc<Panel>>,
+    Path(name): Path<String>,
+    Json(new): Json<NewDomain>,
+) -> Result<StatusCode> {
+    let app = panel.apps.get(&name).await?;
+    panel.apps.add_domain(&app, &new.domain).await?;
+    Ok(StatusCode::CREATED)
+}
+
+pub async fn remove_domain(
+    State(panel): State<Arc<Panel>>,
+    Path((name, domain)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    let app = panel.apps.get(&name).await?;
+    panel.apps.remove_domain(&app, &domain).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn deploy(
@@ -87,15 +173,6 @@ pub async fn restart(
     let app = panel.apps.get(&name).await?;
     panel.apps.restart(&app).await?;
     Ok(StatusCode::ACCEPTED)
-}
-
-pub async fn start(
-    State(panel): State<Arc<Panel>>,
-    Path(name): Path<String>,
-) -> Result<StatusCode> {
-    let app = panel.apps.get(&name).await?;
-    panel.apps.start(&app).await?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn stop(State(panel): State<Arc<Panel>>, Path(name): Path<String>) -> Result<StatusCode> {

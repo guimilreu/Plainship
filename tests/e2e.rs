@@ -3,8 +3,13 @@
 
 use std::{
     io::{BufRead, BufReader},
+    net::{SocketAddr, TcpListener},
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -20,6 +25,7 @@ struct Panel {
     data: PathBuf,
     url: String,
     token: Option<String>,
+    https_port: u16,
     http: Client,
 }
 
@@ -31,9 +37,12 @@ impl Panel {
     }
 
     fn start_with(data: PathBuf) -> Self {
+        let (http_port, https_port) = (free_port(), free_port());
         let mut process = Command::new(env!("CARGO_BIN_EXE_plainship"))
             .args(["serve", "--addr", "127.0.0.1:0", "--data"])
             .arg(&data)
+            .args(["--http-port", &http_port.to_string()])
+            .args(["--https-port", &https_port.to_string()])
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -52,6 +61,7 @@ impl Panel {
             data,
             url,
             token,
+            https_port,
             http: Client::builder().cookie_store(true).build().unwrap(),
         }
     }
@@ -127,6 +137,61 @@ impl Panel {
             .await;
         find(&overview, app).unwrap().clone()
     }
+
+    /// Waits for the deploy after `previous`, and returns its id. The state
+    /// alone could still be the one from before the deploy.
+    async fn wait_deploy(&self, app: &str, previous: i64, state: &str) -> i64 {
+        let overview = self
+            .wait(&format!("{app} to be {state} again"), |overview| {
+                find(overview, app).is_some_and(|app| {
+                    app["state"] == state && app["deploy"]["id"].as_i64() > Some(previous)
+                })
+            })
+            .await;
+        find(&overview, app).unwrap()["deploy"]["id"]
+            .as_i64()
+            .unwrap()
+    }
+}
+
+/// A visitor of `domain`, who reaches it through the proxy of this test.
+fn visitor(panel: &Panel, domain: &str) -> Client {
+    Client::builder()
+        .cookie_store(true)
+        .resolve(domain, SocketAddr::from(([127, 0, 0, 1], panel.https_port)))
+        // Domains under .localhost get a certificate that Caddy signs itself.
+        .tls_danger_accept_invalid_certs(true)
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap()
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// Removes the proxy of this test and its certificates.
+fn remove_proxy(panel: &Panel) {
+    let data = panel.data.file_name().unwrap().to_str().unwrap();
+    let format = "{{.Names}} {{.Label \"plainship.proxy\"}}";
+    let proxies = docker(&[
+        "ps",
+        "-a",
+        "--filter",
+        "label=plainship.proxy",
+        "--format",
+        format,
+    ]);
+    let proxy = proxies.lines().find(|line| line.contains(data)).unwrap();
+    let name = proxy.split(' ').next().unwrap();
+    docker(&["rm", "-f", name]);
+    let instance = name.strip_prefix("plainship-proxy-").unwrap();
+    docker(&[
+        "volume",
+        "rm",
+        &format!("plainship-certificates-{instance}"),
+    ]);
 }
 
 impl Drop for Panel {
@@ -239,7 +304,7 @@ async fn an_app_from_deploy_to_removal() {
     assert_eq!(stop, StatusCode::NO_CONTENT);
     panel.wait_state(&app, "stopped").await;
     let start = panel.post(&format!("{path}/start"), json!({})).await;
-    assert_eq!(start, StatusCode::NO_CONTENT);
+    assert_eq!(start, StatusCode::ACCEPTED);
     panel.wait_state(&app, "running").await;
 
     let (status, _) = panel.send(Method::DELETE, &path, json!({})).await;
@@ -251,6 +316,173 @@ async fn an_app_from_deploy_to_removal() {
         .await;
     assert!(containers(&app).is_empty());
     std::fs::remove_dir_all(&panel.data).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_domain_never_loses_a_request_during_deploys() {
+    let panel = Panel::start("serve");
+    let app = format!("e2e-serve-{}", std::process::id());
+    let domain = format!("{app}.localhost");
+    let url = format!("https://{domain}:{}/", panel.https_port);
+    let path = format!("/api/apps/{app}");
+    panel.set_up().await;
+    let new_app = json!({ "name": app, "image": IMAGE, "memory_mb": 128 });
+    assert_eq!(panel.post("/api/apps", new_app).await, StatusCode::CREATED);
+    let deploy = panel.wait_deploy(&app, 0, "running").await;
+
+    let add = json!({ "domain": domain });
+    let added = panel.post(&format!("{path}/domains"), add.clone()).await;
+    assert_eq!(added, StatusCode::CREATED);
+    let again = panel.post(&format!("{path}/domains"), add).await;
+    assert_eq!(again, StatusCode::CONFLICT);
+
+    let visitor = visitor(&panel, &domain);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !visitor
+        .get(&url)
+        .send()
+        .await
+        .is_ok_and(|r| r.status() == 200)
+    {
+        assert!(Instant::now() < deadline, "{url} never answered");
+        sleep(Duration::from_millis(200)).await;
+    }
+    let (_, details) = panel.send(Method::GET, &path, json!({})).await;
+    assert_eq!(details["domains"][0]["ready"], true, "{details}");
+    assert_eq!(details["port"], 80);
+
+    // Constant load from here until the last deploy is over.
+    let done = Arc::new(AtomicBool::new(false));
+    let served = Arc::new(AtomicUsize::new(0));
+    let workers: Vec<_> = (0..8)
+        .map(|_| {
+            let (visitor, url) = (visitor.clone(), url.clone());
+            let (done, served) = (done.clone(), served.clone());
+            tokio::spawn(async move {
+                let mut failures = Vec::new();
+                while !done.load(Ordering::Relaxed) {
+                    match visitor.get(&url).send().await {
+                        Ok(response) if response.status() == 200 => {
+                            served.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(response) => failures.push(response.status().to_string()),
+                        Err(err) => failures.push(format!("{err:?}")),
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+                failures
+            })
+        })
+        .collect();
+
+    let settings = json!({ "memory_mb": 160, "cpu_millis": 500, "port": 80, "health_path": "/" });
+    let (status, body) = panel
+        .send(Method::PUT, &format!("{path}/settings"), settings)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let deploy = panel.wait_deploy(&app, deploy, "running").await;
+
+    let env = json!([{ "key": "API_TOKEN", "value": "a-secret-to-look-for" }]);
+    let (status, body) = panel
+        .send(Method::PUT, &format!("{path}/env"), env.clone())
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let deploy = panel.wait_deploy(&app, deploy, "running").await;
+
+    // A version that breaks must not take the domain down.
+    let broken = json!({ "image": "alpine:3.22" });
+    panel.post(&format!("{path}/deploy"), broken).await;
+    let deploy = panel.wait_deploy(&app, deploy, "deploy_failed").await;
+    panel.post(&format!("{path}/restart"), json!({})).await;
+    panel.wait_deploy(&app, deploy, "running").await;
+    let current = one_container(&app).await;
+    done.store(true, Ordering::Relaxed);
+    let mut failures = Vec::new();
+    for worker in workers {
+        failures.extend(worker.await.unwrap());
+    }
+    let served = served.load(Ordering::Relaxed);
+    assert!(
+        failures.is_empty(),
+        "{} of {served}: {failures:?}",
+        failures.len()
+    );
+    assert!(served > 1000, "only {served} requests");
+
+    // The container has the settings, and the database hides the secret.
+    let inspect = docker(&["inspect", &current[0]]);
+    let inspect: Value = serde_json::from_str(&inspect).unwrap();
+    assert_eq!(inspect[0]["HostConfig"]["Memory"], 160 * 1024 * 1024);
+    assert_eq!(inspect[0]["HostConfig"]["NanoCpus"], 500_000_000);
+    let has = |wanted: &str| {
+        let env = inspect[0]["Config"]["Env"].as_array().unwrap();
+        env.iter().any(|variable| variable == wanted)
+    };
+    assert!(has("API_TOKEN=a-secret-to-look-for"));
+    assert!(has("PORT=80"));
+    let (_, stored) = panel
+        .send(Method::GET, &format!("{path}/env"), json!({}))
+        .await;
+    assert_eq!(stored, env);
+    for file in ["plainship.db", "plainship.db-wal"] {
+        let bytes = std::fs::read(panel.data.join(file)).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("a-secret-to-look-for"));
+    }
+
+    panel.post(&format!("{path}/stop"), json!({})).await;
+    let stopped = visitor.get(&url).send().await.unwrap();
+    assert_eq!(stopped.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // The proxy reaches the panel through a socket, which only works when
+    // Docker runs on this machine and not inside a virtual one.
+    if cfg!(target_os = "linux") {
+        the_panel_has_a_domain_too(&panel).await;
+    }
+
+    let (status, _) = panel.send(Method::DELETE, &path, json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    remove_proxy(&panel);
+    std::fs::remove_dir_all(&panel.data).unwrap();
+}
+
+async fn the_panel_has_a_domain_too(panel: &Panel) {
+    let domain = "panel.localhost";
+    let (status, _) = panel
+        .send(
+            Method::PUT,
+            "/api/panel/domain",
+            json!({ "domain": domain }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let visitor = visitor(panel, domain);
+    let url = format!("https://{domain}:{}", panel.https_port);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !visitor
+        .get(format!("{url}/healthz"))
+        .send()
+        .await
+        .is_ok_and(|r| r.status() == 200)
+    {
+        assert!(Instant::now() < deadline, "{url} never answered");
+        sleep(Duration::from_millis(200)).await;
+    }
+    let sign_in = visitor
+        .post(format!("{url}/api/sign-in"))
+        .json(&json!({ "email": "ana@example.com", "password": "a long enough password" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sign_in.status(), StatusCode::NO_CONTENT);
+    let cookie = sign_in.headers()["set-cookie"].to_str().unwrap();
+    assert!(cookie.ends_with("; Secure"), "{cookie}");
+    let overview = visitor
+        .get(format!("{url}/api/panel"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(overview.status(), StatusCode::OK);
 }
 
 #[tokio::test]

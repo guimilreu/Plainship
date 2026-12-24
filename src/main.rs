@@ -5,6 +5,8 @@ mod docker;
 mod error;
 mod http;
 mod monitor;
+mod proxy;
+mod secrets;
 mod server;
 
 use std::{env, io, path::PathBuf, process::ExitCode, sync::Arc};
@@ -16,7 +18,14 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{apps::Apps, auth::Auth, docker::Engine, http::Panel};
+use crate::{
+    apps::Apps,
+    auth::Auth,
+    docker::Engine,
+    http::Panel,
+    proxy::{Proxy, SOCKET_FILE},
+    secrets::Secrets,
+};
 
 // Loopback by default: exposing the panel must be an explicit choice.
 const DEFAULT_ADDR: &str = "127.0.0.1:4600";
@@ -32,11 +41,15 @@ Commands:
 Options for serve:
   --addr <host:port>   Where to listen (default: 127.0.0.1:4600)
   --data <directory>   Where to keep everything (default: ./data)
+  --http-port <port>   Where domains answer without HTTPS (default: 80)
+  --https-port <port>  Where domains answer (default: 443)
 ";
 
 struct Options {
     addr: String,
     data: PathBuf,
+    http_port: u16,
+    https_port: u16,
 }
 
 #[tokio::main]
@@ -74,12 +87,16 @@ fn parse(args: &[&str]) -> Option<Options> {
     let mut options = Options {
         addr: DEFAULT_ADDR.to_owned(),
         data: DEFAULT_DATA.into(),
+        http_port: 80,
+        https_port: 443,
     };
     let (pairs, rest) = args.as_chunks::<2>();
     for [name, value] in pairs {
         match *name {
             "--addr" => options.addr = (*value).to_owned(),
             "--data" => options.data = value.into(),
+            "--http-port" => options.http_port = value.parse().ok()?,
+            "--https-port" => options.https_port = value.parse().ok()?,
             _ => return None,
         }
     }
@@ -96,7 +113,16 @@ async fn serve(options: Options) -> io::Result<()> {
         .await
         .map_err(io::Error::other)?;
     let engine = Engine::connect(instance).map_err(io::Error::other)?;
-    let apps = Apps::new(db.clone(), engine.clone());
+    let secrets = Secrets::open(&options.data)?;
+    // Docker needs a full path to share the directory with the proxy.
+    let sockets = options.data.canonicalize()?.join("run");
+    let proxy = Proxy::new(
+        db.clone(),
+        engine.clone(),
+        (options.http_port, options.https_port),
+        sockets.clone(),
+    );
+    let apps = Apps::new(db.clone(), engine.clone(), secrets, proxy.clone());
     let auth = Auth::new(db).await.map_err(io::Error::other)?;
 
     let listener = TcpListener::bind(&options.addr).await?;
@@ -109,6 +135,7 @@ async fn serve(options: Options) -> io::Result<()> {
 
     let (overview_tx, overview) = watch::channel(monitor::Overview::default());
     tokio::spawn(monitor::watch(engine.clone(), apps.clone(), overview_tx));
+    tokio::spawn(proxy.watch());
 
     let closing = CancellationToken::new();
     let panel = Arc::new(Panel {
@@ -118,7 +145,16 @@ async fn serve(options: Options) -> io::Result<()> {
         overview,
         closing: closing.clone(),
     });
-    server::serve(listener, http::router(panel), async move {
+    let router = http::router(panel);
+    tokio::spawn(
+        axum::serve(
+            server::socket(&sockets, SOCKET_FILE)?,
+            http::behind_proxy(router.clone()),
+        )
+        .with_graceful_shutdown(closing.clone().cancelled_owned())
+        .into_future(),
+    );
+    server::serve(listener, router, async move {
         tokio::select! {
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
@@ -141,6 +177,7 @@ mod tests {
         for args in [
             &["--addr"][..],
             &["--port", "80"],
+            &["--http-port", "http"],
             &["--addr", "a", "--data"],
         ] {
             assert!(parse(args).is_none(), "{args:?}");
