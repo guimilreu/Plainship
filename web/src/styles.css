@@ -68,7 +68,8 @@ a {
 
 button,
 input,
-select {
+select,
+textarea {
   font: inherit;
   color: inherit;
 }
@@ -277,6 +278,11 @@ svg {
 
 /* Page */
 
+/* It only gets the focus when what had it is gone. */
+main:focus {
+  outline: none;
+}
+
 .page {
   padding: 18px var(--side) 64px;
 }
@@ -330,8 +336,10 @@ svg {
   position: relative;
   isolation: isolate;
   width: min(100%, 1160px);
-  height: 460px;
+  min-height: 460px;
   margin: 30px auto 0;
+  /* Room for the ship and the chart, when there is a lot to say. */
+  padding-bottom: 120px;
   border-radius: 58px;
   background: var(--panel);
   color: #fff;
@@ -397,9 +405,7 @@ svg {
 }
 
 .centered.panel {
-  height: auto;
   min-height: 520px;
-  /* Room for the ship. */
   padding-bottom: 136px;
 }
 
@@ -597,7 +603,7 @@ svg {
 }
 
 .panel:has(.stats) {
-  height: 500px;
+  min-height: 500px;
 
   & .message {
     position: relative;
@@ -605,7 +611,7 @@ svg {
     pointer-events: none;
   }
 
-  & .message > * > * {
+  & .message :is(h1, p, a, button) {
     pointer-events: auto;
   }
 }
@@ -754,7 +760,7 @@ svg {
     font-weight: 600;
   }
 
-  & .facts > :last-child {
+  & .facts > [title] {
     color: var(--soft);
   }
 
@@ -878,10 +884,6 @@ svg {
     font-family: 'Mona Sans Variable', system-ui, sans-serif;
   }
 
-  & .stderr {
-    background: color-mix(in srgb, var(--bad) 9%, transparent);
-  }
-
   & mark {
     border-radius: 4px;
     background: color-mix(in srgb, var(--accent) 45%, transparent);
@@ -911,6 +913,14 @@ svg {
     background: var(--mist);
   }
 
+  & > li:has(> .confirm) {
+    flex-wrap: wrap;
+  }
+
+  & > li > .confirm {
+    flex: 1 0 100%;
+  }
+
   & > li:has(> .mark) {
     padding-left: 14px;
   }
@@ -931,9 +941,22 @@ svg {
   }
 
   & small {
+    display: block;
     color: var(--soft);
     font-size: 0.9rem;
     overflow-wrap: anywhere;
+  }
+}
+
+.confirm {
+  display: grid;
+  gap: 12px;
+  flex: 1 0 100%;
+  max-width: 100%;
+
+  & p:not(.error) {
+    color: var(--ink);
+    font-weight: 650;
   }
 }
 
@@ -1019,7 +1042,7 @@ svg {
     color: var(--soft);
   }
 
-  & :is(input, select),
+  & :is(input, select, textarea),
   & .pill:not(.dark, .danger) {
     background: var(--bg);
   }
@@ -1094,6 +1117,7 @@ details {
   & li {
     display: grid;
     grid-template-columns: 1fr 1.5fr auto;
+    align-items: start;
     gap: 8px;
   }
 
@@ -1103,10 +1127,41 @@ details {
     border: 0;
     border-radius: 99px;
   }
+
+  & textarea {
+    padding: 12px 18px;
+    border: 0;
+    border-radius: 24px;
+    resize: vertical;
+  }
 }
 
 .folders li {
   grid-template-columns: 1fr auto;
+}
+
+.copies,
+.hint {
+  display: grid;
+  gap: 12px;
+  width: 100%;
+}
+
+.hint {
+  justify-items: start;
+}
+
+.copies li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+
+  & > div {
+    display: grid;
+    gap: 2px;
+  }
 }
 
 .secret {
@@ -1167,7 +1222,9 @@ details {
   & .panel {
     width: 100%;
     height: min(720px, calc(100svh - 2 * var(--side)));
+    min-height: 0;
     margin: 0;
+    padding: 0;
   }
 }
 
@@ -1227,7 +1284,7 @@ details {
   }
 
   .panel {
-    height: 480px;
+    min-height: 480px;
     margin-top: 20px;
     border-radius: 40px;
   }
@@ -1236,12 +1293,16 @@ details {
     padding: 64px 18px 0;
   }
 
-  .centered.panel {
-    height: 560px;
-  }
-
   .segments label {
     padding: 0 13px;
+  }
+
+  .list > .event {
+    flex-wrap: wrap;
+
+    & > div {
+      flex-basis: 100%;
+    }
   }
 
   .deploy > .row {
@@ -1274,6 +1335,17 @@ details {
     & .panel {
       height: 220px;
     }
+  }
+}
+
+/* These colors are the only sign of what is chosen. */
+@media (forced-colors: active) {
+  [aria-current],
+  [aria-pressed='true'] i,
+  .segments label:has(:checked) {
+    forced-color-adjust: none;
+    background: Highlight !important;
+    color: HighlightText !important;
   }
 }
 

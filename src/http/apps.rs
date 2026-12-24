@@ -12,7 +12,7 @@ use tokio::time::sleep;
 
 use super::{Panel, account::Session, over};
 use crate::{
-    apps::{Deploy, Settings, Source, Variable, data::Kind},
+    apps::{Deploy, Settings, Source, Variable, data::Kind, refuse_database},
     docker::LogLine,
     error::{Error, Result},
 };
@@ -40,7 +40,7 @@ pub struct Earlier {
     deploy_id: i64,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 pub struct NewDeploy {
     image: Option<String>,
 }
@@ -58,6 +58,12 @@ pub struct Details {
     port: Option<i64>,
     domains: Vec<Domain>,
     folders: Vec<String>,
+    /// Where its image says that it keeps data, and nothing keeps it.
+    lost_folders: Vec<String>,
+    /// Whether deleting it loses data, also from folders it does not use
+    /// anymore.
+    has_data: bool,
+    has_backups: bool,
     /// What other apps use to connect, when it is a database.
     connection: Option<String>,
     deploys: Vec<Deploy>,
@@ -78,9 +84,15 @@ pub async fn live(
     let mut overview = panel.overview.clone();
     overview.mark_changed();
     let events = stream::unfold(overview, |mut overview| async move {
-        overview.changed().await.ok()?;
-        let event = to_event(&*overview.borrow_and_update());
-        Some((Ok(event), overview))
+        loop {
+            overview.changed().await.ok()?;
+            // Nothing is known yet when the panel just started. An empty answer
+            // would look like a server without apps.
+            let event = overview.borrow_and_update().as_ref().map(to_event);
+            if let Some(event) = event {
+                return Some((Ok(event), overview));
+            }
+        }
     });
     let over = Box::pin(over(panel, session));
     Sse::new(events.take_until(over)).keep_alive(KeepAlive::default())
@@ -112,7 +124,7 @@ pub async fn show(
     let secured = if domains.is_empty() {
         HashSet::new()
     } else {
-        panel.apps.proxy.secured().await?
+        panel.apps.proxy.secured().await
     };
     let deploys = panel.apps.deploys(app.id).await?;
     let connection = panel.apps.connection(&app).await?;
@@ -120,6 +132,9 @@ pub async fn show(
     let current = deploys.iter().find(|deploy| deploy.status == "succeeded");
     Ok(Json(Details {
         connection,
+        lost_folders: panel.apps.lost_folders(&app).await?,
+        has_data: panel.apps.has_data(app.id).await?,
+        has_backups: panel.apps.has_backups(app.id).await?,
         folders: folders.into_iter().map(|folder| folder.path).collect(),
         port: current.and_then(|deploy| deploy.port).or(app.port),
         settings: Settings {
@@ -162,6 +177,7 @@ pub async fn env(
     Path(name): Path<String>,
 ) -> Result<Json<Vec<Variable>>> {
     let app = panel.apps.get(&name).await?;
+    refuse_database(&app)?;
     Ok(Json(panel.apps.env(&app).await?))
 }
 
@@ -231,6 +247,15 @@ pub async fn roll_back(
 ) -> Result<StatusCode> {
     let app = panel.apps.get(&name).await?;
     panel.apps.roll_back(&app, earlier.deploy_id).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+pub async fn retry(
+    State(panel): State<Arc<Panel>>,
+    Path(name): Path<String>,
+) -> Result<StatusCode> {
+    let app = panel.apps.get(&name).await?;
+    panel.apps.retry(&app).await?;
     Ok(StatusCode::ACCEPTED)
 }
 

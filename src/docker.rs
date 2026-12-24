@@ -20,12 +20,13 @@ use bollard::{
     query_parameters::{
         CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
         DownloadFromContainerOptionsBuilder, EventsOptionsBuilder, ImportImageOptionsBuilder,
-        InspectImageOptions, ListContainersOptionsBuilder, ListVolumesOptionsBuilder,
-        LogsOptionsBuilder, RemoveContainerOptionsBuilder, RemoveImageOptions, RemoveVolumeOptions,
-        StatsOptionsBuilder, StopContainerOptions, UploadToContainerOptionsBuilder,
+        InspectImageOptions, ListContainersOptionsBuilder, ListImagesOptionsBuilder,
+        ListVolumesOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
+        RemoveImageOptions, RemoveVolumeOptions, StatsOptionsBuilder, StopContainerOptions,
+        UploadToContainerOptionsBuilder,
     },
 };
-use futures_util::{Stream, StreamExt, TryStreamExt};
+use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use tokio::{io::AsyncWriteExt, time::sleep};
 
 use crate::{
@@ -55,10 +56,20 @@ const GB: i64 = 1024 * 1024 * 1024;
 /// PostgreSQL shares memory between its processes, and Docker's 64 MB are not
 /// enough for large queries. What is used counts for the limit of the app.
 const SHARED_MEMORY: i64 = 256 * 1024 * 1024;
+/// Docker only answers a request that carries files after it has all of them,
+/// and a build sends its image while it is still building.
+const SEND_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+/// How many programs a container can run at once. The server has a limit too,
+/// and nothing works once that is reached.
+const MAX_PROCESSES: i64 = 2048;
+/// More than any program that is run for its answer prints.
+const MAX_ANSWER: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Engine {
     docker: Docker,
+    /// The same connection, for requests that carry files.
+    sending: Docker,
     /// Marks the containers of this installation. Plainship must never touch
     /// a container it did not create, nor one from another installation.
     instance: String,
@@ -160,13 +171,18 @@ pub struct Container {
 
 impl Engine {
     pub fn connect(instance: String) -> Result<Self> {
+        let docker = Docker::connect_with_defaults()?;
         Ok(Self {
-            docker: Docker::connect_with_defaults()?,
+            sending: docker.clone().with_timeout(SEND_TIMEOUT),
+            docker,
             instance,
         })
     }
 
-    pub async fn pull(&self, image: &str) -> Result<()> {
+    /// Downloads an image. When that fails and the image is already here,
+    /// returns why it failed, because an image built on this server is in no
+    /// registry.
+    pub async fn pull(&self, image: &str) -> Result<Option<Error>> {
         let options = CreateImageOptionsBuilder::default()
             .from_image(image)
             .build();
@@ -176,9 +192,8 @@ impl Engine {
             .try_for_each(|_| async { Ok(()) })
             .await;
         match pulled {
-            Ok(()) => Ok(()),
-            // An image built on this server is in no registry.
-            Err(_) if self.image_id(image).await?.is_some() => Ok(()),
+            Ok(()) => Ok(None),
+            Err(err) if self.image_id(image).await?.is_some() => Ok(Some(err.into())),
             Err(err) => Err(err.into()),
         }
     }
@@ -196,18 +211,23 @@ impl Engine {
             image: Some(spec.image.to_owned()),
             cmd: spec.command.clone(),
             env: Some(spec.env.clone()),
-            labels: Some(HashMap::from([
-                (LABEL_INSTANCE.to_owned(), self.instance.clone()),
-                (LABEL_APP.to_owned(), spec.app_id.to_string()),
-                (LABEL_DEPLOY.to_owned(), spec.deploy_id.to_string()),
-            ])),
+            labels: Some(
+                self.labels(
+                    spec.image,
+                    &[
+                        (LABEL_APP, spec.app_id.to_string()),
+                        (LABEL_DEPLOY, spec.deploy_id.to_string()),
+                    ],
+                )
+                .await?,
+            ),
             host_config: Some(HostConfig {
                 memory: Some(memory),
                 // Equal to the memory limit, which means no swap. An app that
                 // swaps slows down every other app on the server.
                 memory_swap: Some(memory),
                 nano_cpus: spec.cpu_millis.map(|millis| millis * 1_000_000),
-                pids_limit: Some(2048),
+                pids_limit: Some(MAX_PROCESSES),
                 init: Some(true),
                 mounts: Some(mounts(spec.folders)),
                 shm_size: Some(SHARED_MEMORY),
@@ -256,7 +276,9 @@ impl Engine {
         }
     }
 
-    /// Returns whether the image is gone. It stays while a container needs it.
+    /// Removes a name of an image, or an image by its id. Returns whether it is
+    /// gone. It stays while a container needs it, and an id also stays while
+    /// the image has several names.
     pub async fn remove_image(&self, id: &str) -> Result<bool> {
         match self
             .docker
@@ -272,13 +294,26 @@ impl Engine {
         }
     }
 
+    /// The names of the images that were built here for an app.
+    pub async fn built_images(&self, app_name: &str) -> Result<Vec<String>> {
+        let name = format!("plainship-{}/{app_name}", self.instance);
+        let options = ListImagesOptionsBuilder::default()
+            .filters(&HashMap::from([("reference", vec![name.as_str()])]))
+            .build();
+        let found = self.docker.list_images(Some(options)).await?;
+        let names = found.into_iter().flat_map(|image| image.repo_tags);
+        // An image can have names that are not from here.
+        let ours = format!("{name}:");
+        Ok(names.filter(|name| name.starts_with(&ours)).collect())
+    }
+
     /// Adds an image from the tar that a build made.
     pub async fn load_image(
         &self,
         image: impl Stream<Item = io::Result<Bytes>> + Send + 'static,
     ) -> Result<()> {
         let options = ImportImageOptionsBuilder::default().quiet(true).build();
-        self.docker
+        self.sending
             .import_image(options, body_try_stream(image), None)
             .try_for_each(|_| async { Ok(()) })
             .await?;
@@ -286,7 +321,7 @@ impl Engine {
     }
 
     /// The port that the image says it uses. The lowest one when there are
-    /// several, because that is where images put HTTP.
+    /// several, because that is where images put HTTP, except for SSH.
     pub async fn exposed_port(&self, image: &str) -> Result<Option<i64>> {
         let details = self
             .docker
@@ -297,33 +332,83 @@ impl Engine {
             .unwrap_or_default()
             .iter()
             .filter_map(|port| port.strip_suffix("/tcp")?.parse().ok())
+            .filter(|port| *port != 22 && (1..=65_535).contains(port))
             .min())
     }
 
-    pub async fn proxy(&self) -> Result<Option<Service>> {
-        self.service(LABEL_PROXY).await
+    /// The labels of a new container. An image can bring labels of its own, and
+    /// one that means something here loses its value. Otherwise an app could
+    /// pretend to be the builder, and get the code and the secrets of the
+    /// others.
+    async fn labels(&self, image: &str, own: &[(&str, String)]) -> Result<HashMap<String, String>> {
+        let details = self
+            .docker
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await?;
+        let brought = details.config.and_then(|config| config.labels);
+        let mut labels: HashMap<_, _> = brought
+            .unwrap_or_default()
+            .into_keys()
+            .filter(|name| name.starts_with("plainship."))
+            .map(|name| (name, String::new()))
+            .collect();
+        labels.insert(LABEL_INSTANCE.to_owned(), self.instance.clone());
+        labels.extend(
+            own.iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone())),
+        );
+        Ok(labels)
     }
 
-    async fn service(&self, kind: &str) -> Result<Option<Service>> {
-        let label = format!("{LABEL_INSTANCE}={}", self.instance);
-        let options = ListContainersOptionsBuilder::default()
-            .all(true)
-            .filters(&HashMap::from([("label", vec![label.as_str(), kind])]))
-            .build();
-        let found = self.docker.list_containers(Some(options)).await?;
-        Ok(found.into_iter().next().and_then(|summary| {
-            Some(Service {
-                id: summary.id?,
-                running: summary.state == Some(ContainerSummaryStateEnum::RUNNING),
-                version: summary.labels?.remove(kind)?,
-            })
+    /// The folders that an image says it keeps data in.
+    pub async fn image_folders(&self, image: &str) -> Result<Vec<String>> {
+        let details = self
+            .docker
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await?;
+        let mut folders = details
+            .config
+            .and_then(|config| config.volumes)
+            .unwrap_or_default();
+        folders.sort();
+        Ok(folders)
+    }
+
+    fn proxy_name(&self) -> String {
+        format!("plainship-proxy-{}", self.instance)
+    }
+
+    fn builder_name(&self) -> String {
+        format!("plainship-builder-{}", self.instance)
+    }
+
+    pub async fn proxy(&self) -> Result<Option<Service>> {
+        self.service(&self.proxy_name(), LABEL_PROXY).await
+    }
+
+    /// A container that Plainship needs, by its name. No app can have that
+    /// name, whatever its image says.
+    async fn service(&self, name: &str, kind: &str) -> Result<Option<Service>> {
+        let details = match self.docker.inspect_container(name, None).await {
+            Ok(details) => details,
+            Err(err) if is_missing(&err) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let labels = details.config.and_then(|config| config.labels);
+        let version = labels.and_then(|mut labels| labels.remove(kind));
+        let state = details.state.and_then(|state| state.status);
+        Ok(details.id.map(|id| Service {
+            id,
+            running: state == Some(ContainerStateStatusEnum::RUNNING),
+            version: version.unwrap_or_default(),
         }))
     }
 
     /// Starts BuildKit if it is not running, and returns its container.
     pub async fn builder(&self, image: &str) -> Result<String> {
-        let version = format!("{image} {BUILD_CACHE_MB}");
-        match self.service(LABEL_BUILDER).await? {
+        let version = format!("{image} {BUILD_CACHE_MB} {MAX_PROCESSES}");
+        let name = self.builder_name();
+        match self.service(&name, LABEL_BUILDER).await? {
             Some(builder) if builder.version == version => {
                 if !builder.running {
                     self.start(&builder.id).await?;
@@ -343,10 +428,7 @@ impl Engine {
                 "--oci-worker-gc-keepstorage".into(),
                 BUILD_CACHE_MB.into(),
             ]),
-            labels: Some(HashMap::from([
-                (LABEL_INSTANCE.to_owned(), self.instance.clone()),
-                (LABEL_BUILDER.to_owned(), version),
-            ])),
+            labels: Some(self.labels(image, &[(LABEL_BUILDER, version)]).await?),
             host_config: Some(HostConfig {
                 // BuildKit creates containers of its own, and only they run
                 // the code of the app.
@@ -359,6 +441,7 @@ impl Engine {
                 // The apps go first when there is not enough for everyone.
                 cpu_shares: Some(256),
                 oom_score_adj: Some(500),
+                pids_limit: Some(MAX_PROCESSES),
                 restart_policy: None,
                 binds: Some(vec![format!(
                     "plainship-builds-{}:/var/lib/buildkit",
@@ -368,7 +451,6 @@ impl Engine {
             }),
             ..Default::default()
         };
-        let name = format!("plainship-builder-{}", self.instance);
         let options = CreateContainerOptionsBuilder::default().name(&name).build();
         let id = self.docker.create_container(Some(options), body).await?.id;
         let ready = async {
@@ -387,12 +469,12 @@ impl Engine {
     pub async fn pull_if_missing(&self, image: &str) -> Result<()> {
         match self.image_id(image).await? {
             Some(_) => Ok(()),
-            None => self.pull(image).await,
+            None => self.pull(image).await.map(|_| ()),
         }
     }
 
     pub async fn stop_builder(&self) -> Result<()> {
-        match self.service(LABEL_BUILDER).await? {
+        match self.service(&self.builder_name(), LABEL_BUILDER).await? {
             Some(builder) if builder.running => self.stop(&builder.id).await,
             _ => Ok(()),
         }
@@ -422,10 +504,10 @@ impl Engine {
             image: Some(spec.image.to_owned()),
             cmd: Some(spec.command.iter().map(|&arg| arg.to_owned()).collect()),
             exposed_ports: Some(ports.to_vec()),
-            labels: Some(HashMap::from([
-                (LABEL_INSTANCE.to_owned(), self.instance.clone()),
-                (LABEL_PROXY.to_owned(), spec.version()),
-            ])),
+            labels: Some(
+                self.labels(spec.image, &[(LABEL_PROXY, spec.version())])
+                    .await?,
+            ),
             host_config: Some(HostConfig {
                 port_bindings: Some(HashMap::from([
                     (ports[0].clone(), bind(spec.http_port)),
@@ -475,7 +557,7 @@ impl Engine {
         archive: impl Stream<Item = io::Result<Bytes>> + Send + 'static,
     ) -> Result<()> {
         let options = UploadToContainerOptionsBuilder::default().path(dir).build();
-        self.docker
+        self.sending
             .upload_to_container(id, Some(options), body_try_stream(archive))
             .await?;
         Ok(())
@@ -487,7 +569,9 @@ impl Engine {
         let (exec, mut output) = self.stream(id, &command, &[]).await?;
         let mut text = String::new();
         while let Some(chunk) = output.try_next().await? {
-            text.push_str(&String::from_utf8_lossy(&chunk.into_bytes()));
+            if text.len() < MAX_ANSWER {
+                text.push_str(&String::from_utf8_lossy(&chunk.into_bytes()));
+            }
         }
         Ok((self.exit_code(&exec).await?, text))
     }
@@ -565,6 +649,14 @@ impl Engine {
         Ok(())
     }
 
+    pub async fn has_volume(&self, name: &str) -> Result<bool> {
+        match self.docker.inspect_volume(name).await {
+            Ok(_) => Ok(true),
+            Err(err) if is_missing(&err) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     pub async fn remove_volume(&self, name: &str) -> Result<()> {
         let removed = self
             .docker
@@ -587,10 +679,10 @@ impl Engine {
             cmd: helper.command.clone().filter(|_| !helper.sandbox),
             user: helper.sandbox.then(|| "65534:65534".to_owned()),
             env: Some(helper.env.clone()),
-            labels: Some(HashMap::from([
-                (LABEL_INSTANCE.to_owned(), self.instance.clone()),
-                (LABEL_TASK.to_owned(), helper.task.to_owned()),
-            ])),
+            labels: Some(
+                self.labels(helper.image, &[(LABEL_TASK, helper.task.to_owned())])
+                    .await?,
+            ),
             host_config: Some(HostConfig {
                 memory: Some(memory),
                 memory_swap: Some(memory),
@@ -599,6 +691,7 @@ impl Engine {
                 cpu_shares: Some(256),
                 oom_score_adj: Some(500),
                 init: Some(true),
+                pids_limit: Some(MAX_PROCESSES),
                 mounts: Some(mounts(helper.folders)),
                 network_mode: Some(if helper.sandbox { "bridge" } else { "none" }.to_owned()),
                 cap_drop: if helper.sandbox {
@@ -625,7 +718,11 @@ impl Engine {
             .filters(&filters)
             .build();
         for container in self.docker.list_containers(Some(options)).await? {
-            if let Some(id) = container.id {
+            let labels = container.labels.unwrap_or_default();
+            let value = |name| labels.get(name).filter(|value| !value.is_empty());
+            // An app from before each label had a value may bring one like it.
+            let is_task = value(LABEL_TASK).is_some() && value(LABEL_APP).is_none();
+            if let Some(id) = container.id.filter(|_| is_task) {
                 self.remove(&id).await?;
             }
         }
@@ -653,6 +750,21 @@ impl Engine {
         Box::pin(archive.map_err(Error::from))
     }
 
+    /// The same, or nothing when the container does not have that path.
+    pub async fn archive_if_there(
+        &self,
+        id: &str,
+        path: &str,
+    ) -> Result<Option<impl Stream<Item = Result<Bytes>> + Send + Unpin + use<>>> {
+        let mut archive = self.archive(id, path);
+        match archive.try_next().await {
+            Ok(Some(first)) => Ok(Some(stream::iter([Ok(first)]).chain(archive))),
+            Ok(None) => Ok(None),
+            Err(Error::Docker(err)) if is_missing(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     /// What was added to a container outside of its folders.
     pub async fn added_files(&self, id: &str) -> Result<Vec<String>> {
         let changes = self.docker.container_changes(id).await?;
@@ -670,29 +782,26 @@ impl Engine {
         let command: Vec<_> = command.iter().map(|&arg| arg.to_owned()).collect();
         let (exec, output) = self.stream(id, &command, &[]).await?;
         let state = Some((self.clone(), exec, output, String::new()));
-        Ok(Box::pin(futures_util::stream::try_unfold(
-            state,
-            |state| async move {
-                let Some((engine, exec, mut output, mut errors)) = state else {
-                    return Ok(None);
-                };
-                while let Some(chunk) = output.try_next().await? {
-                    match chunk {
-                        LogOutput::StdErr { message } => {
-                            keep_end(&mut errors, &String::from_utf8_lossy(&message));
-                        }
-                        chunk => {
-                            let bytes = chunk.into_bytes();
-                            return Ok(Some((bytes, Some((engine, exec, output, errors)))));
-                        }
+        Ok(Box::pin(stream::try_unfold(state, |state| async move {
+            let Some((engine, exec, mut output, mut errors)) = state else {
+                return Ok(None);
+            };
+            while let Some(chunk) = output.try_next().await? {
+                match chunk {
+                    LogOutput::StdErr { message } => {
+                        keep_end(&mut errors, &String::from_utf8_lossy(&message));
+                    }
+                    chunk => {
+                        let bytes = chunk.into_bytes();
+                        return Ok(Some((bytes, Some((engine, exec, output, errors)))));
                     }
                 }
-                match engine.exit_code(&exec).await? {
-                    0 => Ok(None),
-                    code => Err(failure(code, &errors)),
-                }
-            },
-        )))
+            }
+            match engine.exit_code(&exec).await? {
+                0 => Ok(None),
+                code => Err(failure(code, &errors)),
+            }
+        })))
     }
 
     /// Runs a program inside a container with `input`, and fails if it does.

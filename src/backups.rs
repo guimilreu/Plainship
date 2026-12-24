@@ -7,18 +7,14 @@ use std::{
     time::Duration,
 };
 
-use axum::body::Bytes;
-use futures_util::{Stream, TryStreamExt};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::{
     sync::Semaphore,
     time::{MissedTickBehavior, interval, sleep, timeout},
 };
-use tokio_util::{
-    io::{StreamReader, SyncIoBridge},
-    sync::CancellationToken,
-};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     apps::{
@@ -31,12 +27,14 @@ use crate::{
     error::{Error, Result},
     metrics::{Metrics, SERVER},
     settings::Sealed,
-    storage::{Destination, Storage, compress, decompress},
+    storage::{Destination, Storage, compress, decompress, read_tar},
 };
 
 const SETTINGS: &str = "backups";
 const REFRESH: Duration = Duration::from_secs(30);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(20);
+const RECORD_AGAIN: Duration = Duration::from_secs(5);
+const RESUME_AGAIN: Duration = Duration::from_secs(1);
 /// How long to wait before trying a scheduled backup that failed again.
 const RETRY_SECONDS: i64 = 60 * 60;
 /// Testing means restoring everything, which is a lot of work to do more than
@@ -106,6 +104,12 @@ struct Inner {
     /// One at a time, so that a server with many databases stays usable.
     turn: Semaphore,
     active: Mutex<HashMap<i64, CancellationToken>>,
+    /// Set when the panel is about to stop.
+    closing: CancellationToken,
+}
+
+async fn check(to: &Destination) -> Result<()> {
+    Storage::new(to)?.check().await
 }
 
 impl Backups {
@@ -124,6 +128,7 @@ impl Backups {
             sealed,
             turn: Semaphore::new(1),
             active: Mutex::default(),
+            closing: CancellationToken::new(),
         }))
     }
 
@@ -141,10 +146,16 @@ impl Backups {
             let saved = self.destination().await?.filter(|s| s.same_account(&to));
             to.secret_key = saved.and_then(|saved| saved.secret_key);
         }
-        Storage::new(&to)?
-            .check()
-            .await
-            .map_err(|err| Error::Invalid(err.to_string()))?;
+        if let Err(err) = check(&to).await {
+            // Some services only know a bucket by the name of its own server.
+            to.bucket_in_host = true;
+            check(&to)
+                .await
+                .map_err(|_| Error::Invalid(err.to_string()))?;
+        }
+        let saved = self.destination().await?;
+        let same = saved.filter(|saved| saved.same_place(&to));
+        to.since = same.map_or_else(now, |saved| saved.since);
         self.0.sealed.set(SETTINGS, &to).await
     }
 
@@ -199,7 +210,7 @@ impl Backups {
     /// ones from another server.
     pub async fn others(&self, app: &App) -> Result<Vec<Other>> {
         let storage = self.storage().await?;
-        let start = storage.key("").len();
+        let folder = storage.key("");
         let own = self.records(app).await?;
         let mut others: Vec<Other> = storage
             .list()
@@ -207,7 +218,7 @@ impl Backups {
             .into_iter()
             .filter(|file| !own.iter().any(|own| own.key.as_ref() == Some(&file.key)))
             .filter_map(|file| {
-                let (app, at) = parse_name(&file.key[start..], app.kind)?;
+                let (app, at) = parse_name(file.key.strip_prefix(&folder)?, app.kind)?;
                 Some(Other {
                     app,
                     at,
@@ -237,6 +248,7 @@ impl Backups {
 
     /// Ends every backup in progress, before the panel stops.
     pub async fn close(&self) {
+        self.0.closing.cancel();
         let ended = async {
             loop {
                 let active: Vec<_> = self.0.active.lock().unwrap().values().cloned().collect();
@@ -259,6 +271,9 @@ impl Backups {
                 app.name
             )));
         }
+        // Nothing else happens to the app until the backup is written down, and
+        // nothing starts after that.
+        let guard = self.0.apps.lock(app).await?;
         let id: Option<i64> = sqlx::query_scalar(
             "INSERT INTO backups (app_id, scheduled, status, started_at) VALUES (?, ?, 'active', ?)
              ON CONFLICT DO NOTHING RETURNING id",
@@ -275,6 +290,7 @@ impl Backups {
         let mut active = self.0.active.lock().unwrap();
         active.insert(app.id, cancel.clone());
         drop(active);
+        drop(guard);
         let (backups, app) = (self.clone(), app.clone());
         tokio::spawn(async move {
             let job = Job {
@@ -289,6 +305,7 @@ impl Backups {
             }
             backups.0.active.lock().unwrap().remove(&app.id);
             backups.0.apps.changed.notify_one();
+            backups.0.apps.deploy_pushed(&app.name).await;
         });
         Ok(())
     }
@@ -298,8 +315,11 @@ impl Backups {
             turn = self.0.turn.acquire() => {
                 let _turn = turn.map_err(|err| Error::Internal(err.to_string()))?;
                 let copied = self.copy(app, job).await;
-                if copied.is_ok() {
-                    self.test_if_needed(app, job).await?;
+                if copied.is_ok()
+                    && let Err(err) = self.test_if_needed(app, job).await
+                {
+                    // The backup is there, whatever happened to its test.
+                    eprintln!("error: could not test a backup of {}: {err}", app.name);
                 }
                 copied
             }
@@ -308,16 +328,28 @@ impl Backups {
         let cleaned = self.0.engine.clean_up(Some(&job.task)).await;
         let (status, error) = match copied {
             Ok(()) => ("succeeded", None),
+            // Nobody wanted that, so it is made again soon.
+            Err(_) if self.0.closing.is_cancelled() => {
+                let error = "Plainship stopped during this backup.";
+                ("failed", Some(error.to_owned()))
+            }
             Err(_) if job.cancel.is_cancelled() => ("canceled", None),
             Err(err) => ("failed", Some(err.to_string())),
         };
-        sqlx::query("UPDATE backups SET status = ?, error = ?, finished_at = ? WHERE id = ?")
-            .bind(status)
-            .bind(error)
-            .bind(now())
-            .bind(job.id)
-            .execute(&self.0.db)
-            .await?;
+        // While this is not written down, there can be no other backup.
+        let finished_at = now();
+        while let Err(err) =
+            sqlx::query("UPDATE backups SET status = ?, error = ?, finished_at = ? WHERE id = ?")
+                .bind(status)
+                .bind(&error)
+                .bind(finished_at)
+                .bind(job.id)
+                .execute(&self.0.db)
+                .await
+        {
+            eprintln!("error: could not record a backup of {}: {err}", app.name);
+            sleep(RECORD_AGAIN).await;
+        }
         cleaned?;
         self.forget_old(app, &job.storage).await
     }
@@ -331,19 +363,32 @@ impl Backups {
             .id;
         let image = self.image(app).await?;
         let pause = app.kind == Kind::App && self.schedule(app).await?.pause;
-        if pause {
-            self.0.engine.pause(&container).await?;
-        }
         let key = job.storage.key(&name(app, now())?);
+        let read = CancellationToken::new();
+        let reading = read.clone().drop_guard();
         let sent = async {
             let data = apps.dump(app, &container, &image, &job.task).await?;
+            let data = data.inspect_ok(move |_| _ = &reading);
+            // Only when the storage is ready to receive it.
+            let pausing = async {
+                if pause {
+                    self.0.engine.pause(&container).await?;
+                }
+                Ok::<_, Error>(data)
+            };
+            let data = Box::pin(stream::once(pausing).try_flatten());
             job.storage.upload(&key, compress(data), &job.cancel).await
-        }
-        .await;
-        if pause {
-            // Whatever happened, the app must not stay like that.
-            self.0.engine.resume(&container).await?;
-        }
+        };
+        // Whatever happens, the app must not stay like that. It also must not
+        // wait for a slow storage to forget a backup that was canceled.
+        let resumed = async {
+            read.cancelled().await;
+            while pause && let Err(err) = self.0.engine.resume(&container).await {
+                eprintln!("error: could not resume {}: {err}", app.name);
+                sleep(RESUME_AGAIN).await;
+            }
+        };
+        let (sent, ()) = tokio::join!(sent, resumed);
         sqlx::query("UPDATE backups SET key = ?, size = ? WHERE id = ?")
             .bind(&key)
             .bind(sent?)
@@ -362,10 +407,13 @@ impl Backups {
 
     async fn test_if_needed(&self, app: &App, job: &Job) -> Result<()> {
         let tested: Option<i64> =
-            sqlx::query_scalar("SELECT max(tested_at) FROM backups WHERE app_id = ?")
-                .bind(app.id)
-                .fetch_one(&self.0.db)
-                .await?;
+            // One that did not work proves nothing about the next.
+            sqlx::query_scalar(
+                "SELECT max(tested_at) FROM backups WHERE app_id = ? AND test_error IS NULL",
+            )
+            .bind(app.id)
+            .fetch_one(&self.0.db)
+            .await?;
         if job.scheduled && tested.is_some_and(|at| now() - at < TEST_SECONDS) {
             return Ok(());
         }
@@ -400,9 +448,25 @@ impl Backups {
         if app.kind == Kind::App {
             // Reading all of it proves as much, and needs no room.
             let content = job.storage.download(&key).await?;
-            return Ok(Some(count_files(decompress(content)).await?));
+            // The thread that reads it only stops when there is nothing left.
+            let content = content.take_until(Box::pin(job.cancel.clone().cancelled_owned()));
+            let files = read_tar(decompress(content), 0, |files, kind, _| {
+                *files += i64::from(kind.is_file());
+            })
+            .await?;
+            let plural = if files == 1 { "" } else { "s" };
+            return Ok(Some(format!("{files} file{plural}")));
         }
         let container = apps.container(app.id).await?;
+        if app.kind == Kind::Redis
+            && let Some(container) = &container
+            && let Some(own) = self.0.metrics.latest(app.id)
+            && let Some(server) = self.0.metrics.latest(SERVER)
+            && container.running
+            && server.memory_limit - server.memory < own.memory
+        {
+            return Ok(None);
+        }
         if let Some(container) = container
             && let Some(size) = apps.database_size(app, &container.id).await?
             && let Some(usage) = self.0.metrics.latest(SERVER)
@@ -426,7 +490,7 @@ impl Backups {
             password: "only-for-this-test",
         };
         let content = job.storage.download(&key).await?;
-        apps.load(&target, content).await
+        Ok(apps.load(&target, content).await?.contents)
     }
 
     /// Removes the backups beyond the number to keep, except while the last
@@ -439,8 +503,7 @@ impl Backups {
             && last.test_error.is_none()
         {
             let keep = self.schedule(app).await?.keep as usize;
-            let good = records.iter().filter(|r| r.status == "succeeded");
-            for old in good.skip(keep) {
+            for old in beyond(&records, keep) {
                 if let Some(key) = &old.key {
                     storage.delete(key).await?;
                 }
@@ -477,9 +540,9 @@ impl Backups {
     }
 
     async fn start_due(&self) -> Result<()> {
-        if self.destination().await?.is_none() {
+        let Some(to) = self.destination().await?.filter(|_| self.0.apps.is_ready()) else {
             return Ok(());
-        }
+        };
         let folders = self.0.apps.all_folders().await?;
         for app in self.0.apps.list().await? {
             // Nothing changes in an app that is stopped. During a deploy it
@@ -493,7 +556,10 @@ impl Backups {
             }
             let last = self.records(&app).await?.into_iter().next();
             let schedule = self.schedule(&app).await?;
-            if is_due(&schedule, last.as_ref(), app.created_at, now())
+            // What is in another storage is not a backup here.
+            let moved = schedule.every_hours > 0
+                && last.as_ref().is_some_and(|last| last.started_at < to.since);
+            if (moved || is_due(&schedule, last.as_ref(), app.created_at, now()))
                 && self
                     .0
                     .apps
@@ -507,6 +573,18 @@ impl Backups {
         }
         Ok(())
     }
+}
+
+/// The backups that have enough good ones after them. One that failed its test
+/// takes the place of no other.
+fn beyond(records: &[Record], keep: usize) -> impl Iterator<Item = &Record> {
+    let mut good = 0;
+    let sent = records.iter().filter(|r| r.status == "succeeded");
+    sent.filter(move |record| {
+        let is_beyond = good >= keep;
+        good += usize::from(record.test_error.is_none());
+        is_beyond
+    })
 }
 
 struct Job {
@@ -527,7 +605,8 @@ fn is_due(schedule: &Schedule, last: Option<&Record>, created_at: i64, now: i64)
     let period = schedule.every_hours * 3600;
     let turn = |at: i64| (at - schedule.at_minute * 60).div_euclid(period);
     let since = last.map_or(created_at, |last| last.started_at);
-    if turn(now) > turn(since) {
+    // Not only later, because the clock may have been ahead for a while.
+    if turn(now) != turn(since) {
         return true;
     }
     last.is_some_and(|last| {
@@ -574,29 +653,6 @@ fn utc(at: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-/// Reads a whole tar, and says how many files it has.
-async fn count_files(
-    content: impl Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
-) -> Result<String> {
-    let reader = SyncIoBridge::new(StreamReader::new(content.map_err(std::io::Error::other)));
-    let count = tokio::task::spawn_blocking(move || {
-        let mut archive = tar::Archive::new(reader);
-        let mut files = 0;
-        for entry in archive.entries()? {
-            files += i64::from(entry?.header().entry_type().is_file());
-        }
-        // What comes after the last file can still be damaged.
-        std::io::copy(&mut archive.into_inner(), &mut std::io::sink())?;
-        Ok::<_, std::io::Error>(files)
-    });
-    let files = count
-        .await
-        .map_err(|err| Error::Internal(err.to_string()))?
-        .map_err(|err| Error::Internal(err.to_string()))?;
-    let plural = if files == 1 { "" } else { "s" };
-    Ok(format!("{files} file{plural}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,6 +677,27 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_that_failed_its_test_replaces_no_good_one() {
+        let numbered = |id, status: &str, test_error: Option<&str>| Record {
+            id,
+            test_error: test_error.map(str::to_owned),
+            ..record(status, 0)
+        };
+        let records = [
+            numbered(6, "succeeded", None),
+            numbered(5, "succeeded", Some("The backup is damaged.")),
+            numbered(4, "failed", None),
+            numbered(3, "succeeded", None),
+            numbered(2, "succeeded", Some("The backup is damaged.")),
+            numbered(1, "succeeded", None),
+        ];
+        let beyond = |keep| beyond(&records, keep).map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(beyond(1), [5, 3, 2, 1]);
+        assert_eq!(beyond(2), [2, 1]);
+        assert_eq!(beyond(3), [0; 0]);
+    }
+
+    #[test]
     fn backups_are_due_once_each_time() {
         let daily = Schedule::default();
         let three = 100 * DAY + 3 * HOUR;
@@ -638,6 +715,8 @@ mod tests {
             (false, Some(record("failed", three)), three + HOUR - 1),
             (true, Some(record("failed", three)), three + HOUR),
             (false, Some(record("canceled", three)), three + 5 * HOUR),
+            // The clock was a year ahead.
+            (true, good(three + 365 * DAY), three + 5),
         ] {
             let actual = is_due(&daily, last.as_ref(), 100 * DAY, now);
             assert_eq!(actual, due, "{last:?} {now}");

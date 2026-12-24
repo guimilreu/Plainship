@@ -135,11 +135,11 @@ async fn a_crash_can_be_understood_later() {
     assert_eq!(hook["status"], "problem");
 
     // What it wrote before the crash is still there, and can be searched.
-    let found = panel.get(&format!("{path}/logs?query=HOMEWORK")).await;
+    let found = &panel.get(&format!("{path}/logs?query=HOMEWORK")).await["lines"];
     assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
     assert_eq!(found[0]["error"], true);
     let id = found[0]["id"].as_i64().unwrap();
-    let earlier = panel.get(&format!("{path}/logs?before={id}")).await;
+    let earlier = &panel.get(&format!("{path}/logs?before={id}")).await["lines"];
     assert!(earlier.as_array().unwrap().iter().all(|l| l["id"] != id));
     assert!(!earlier.as_array().unwrap().is_empty());
 
@@ -191,7 +191,7 @@ async fn a_crash_can_be_understood_later() {
     );
     panel.wait_deploy(&app, 1, "running").await;
     assert_ne!(one_container(&app).await[0], container);
-    let found = panel.get(&format!("{path}/logs?query=homework")).await;
+    let found = &panel.get(&format!("{path}/logs?query=homework")).await["lines"];
     assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
 
     let (status, _) = panel.send(Method::DELETE, &path, json!({})).await;

@@ -1,5 +1,6 @@
-import { createContext, useCallback, useContext, useEffect, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { ApiError, api, type LogLine, type Overview } from './api'
+import { prefersCalm } from './field'
 
 interface Live {
   overview: Overview | null
@@ -10,34 +11,71 @@ interface Live {
 export const LiveContext = createContext<Live>({ overview: null, connected: true })
 export const useLive = () => useContext(LiveContext)
 
+interface Listener {
+  message: (event: MessageEvent<string>) => void
+  open?: () => void
+  /** The connection was lost, and it is trying again. */
+  lost?: () => void
+}
+
+/**
+ * Listens to a stream until the function it returns is called. Without HTTPS a
+ * browser only opens six connections to a server, for all of its tabs, so the
+ * ones that nobody sees let go of theirs.
+ */
+function listen(url: () => string, { message, open: opened, lost }: Listener): () => void {
+  let source: EventSource | undefined
+  let retry: ReturnType<typeof setTimeout>
+  let ended = false
+  const close = () => {
+    clearTimeout(retry)
+    source?.close()
+    source = undefined
+  }
+  const open = () => {
+    close()
+    if (ended || document.hidden) return
+    const current = new EventSource(url())
+    source = current
+    current.onopen = () => opened?.()
+    current.onmessage = message
+    // Without this the browser would ask for what is finished again and again.
+    current.addEventListener('end', () => {
+      ended = true
+      close()
+    })
+    current.onerror = () => {
+      lost?.()
+      // The browser retries lost connections, but gives up on a refusal, which
+      // is what an expired session looks like, or a panel that is starting.
+      if (current.readyState !== EventSource.CLOSED) return
+      api.session().then(
+        (session) => session.status !== 'signed_in' && dispatchEvent(new Event('signed-out')),
+        () => {},
+      )
+      retry = setTimeout(open, 2000)
+    }
+  }
+  const update = () => (document.hidden ? close() : source || open())
+  document.addEventListener('visibilitychange', update)
+  open()
+  return () => {
+    document.removeEventListener('visibilitychange', update)
+    ended = true
+    close()
+  }
+}
+
 export function useLiveSource(): Live {
   const [live, setLive] = useState<Live>({ overview: null, connected: true })
-  useEffect(() => {
-    let source: EventSource
-    let retry: ReturnType<typeof setTimeout>
-    const open = () => {
-      source = new EventSource('/api/live')
-      source.onmessage = (event) =>
-        setLive({ overview: JSON.parse(event.data), connected: true })
-      source.onerror = () => {
-        setLive((live) => ({ ...live, connected: false }))
-        // The browser retries lost connections, but gives up on a refusal,
-        // which is what an expired session looks like.
-        if (source.readyState === EventSource.CLOSED) {
-          api.session().then(
-            (session) => session.status !== 'signed_in' && dispatchEvent(new Event('signed-out')),
-            () => {},
-          )
-          retry = setTimeout(open, 2000)
-        }
-      }
-    }
-    open()
-    return () => {
-      clearTimeout(retry)
-      source.close()
-    }
-  }, [])
+  useEffect(
+    () =>
+      listen(() => '/api/live', {
+        message: (event) => setLive({ overview: JSON.parse(event.data), connected: true }),
+        lost: () => setLive((live) => ({ ...live, connected: false })),
+      }),
+    [],
+  )
   return live
 }
 
@@ -49,73 +87,83 @@ const PAGE = 500
 export function useLogs(name: string, query: string, until: number | null) {
   const [lines, setLines] = useState<LogLine[] | null>(null)
   const [hasEarlier, setHasEarlier] = useState(false)
+  const loading = useRef(false)
   const { error, run } = useAction()
   const search = { query, until: until ?? undefined }
 
   useEffect(() => {
     let closed = false
-    let source: EventSource | undefined
+    let stop: (() => void) | undefined
     const wanted = query.toLowerCase()
     run(async () => {
-      const page = await api.logs(name, { query, until: until ?? undefined })
+      const { lines, newest } = await api.logs(name, { query, until: until ?? undefined })
       if (closed) return
-      setLines(page)
-      setHasEarlier(page.length === PAGE)
+      setLines(lines)
+      setHasEarlier(lines.length === PAGE)
       if (until !== null) return
-      const newest = Math.max(0, ...page.map(({ id }) => id))
-      source = new EventSource(api.liveLogsUrl(name, newest))
-      source.onmessage = (event) => {
-        const added: LogLine[] = JSON.parse(event.data)
-        const matching = added.filter(({ text }) => text.toLowerCase().includes(wanted))
-        if (matching.length === 0) return
-        setLines((lines) => [...(lines ?? []), ...matching].slice(-KEPT_LINES))
-      }
+      let last = Math.max(newest, ...lines.map(({ id }) => id))
+      stop = listen(() => api.liveLogsUrl(name, last), {
+        message: (event) => {
+          const added: Required<LogLine>[] = JSON.parse(event.data)
+          last = Math.max(last, ...added.map(({ id }) => id))
+          const matching = added.filter(({ text }) => text.toLowerCase().includes(wanted))
+          if (matching.length === 0) return
+          setLines((lines) => [...(lines ?? []), ...matching].slice(-KEPT_LINES))
+        },
+      })
     })
     return () => {
       closed = true
-      source?.close()
+      stop?.()
     }
   }, [name, query, until, run])
 
-  const showEarlier = () =>
-    run(async () => {
+  const showEarlier = async () => {
+    if (loading.current) return
+    loading.current = true
+    await run(async () => {
       const page = await api.logs(name, { ...search, before: lines?.[0]?.id })
-      setLines((lines) => [...page, ...(lines ?? [])])
-      setHasEarlier(page.length === PAGE)
+      setLines((lines) => [...page.lines, ...(lines ?? [])])
+      setHasEarlier(page.lines.length === PAGE)
     })
+    loading.current = false
+  }
   return { lines, error, showEarlier: hasEarlier ? showEarlier : null }
 }
 
-/** What happened during a deploy, followed while it is in progress. */
+/**
+ * What happened during a deploy, followed while it is in progress. Null until
+ * the server answers.
+ */
 export function useDeployLog(name: string, id: number | undefined) {
-  const [lines, setLines] = useState<LogLine[]>([])
+  const [lines, setLines] = useState<LogLine[] | null>(null)
   useEffect(() => {
-    setLines([])
+    setLines(null)
     if (id === undefined) return
     // A build can write thousands of lines a second. Painting them together
     // keeps the page responsive.
     let pending: LogLine[] = []
     let frame = 0
-    const source = new EventSource(api.deployLogUrl(name, id))
-    source.onopen = () => {
-      pending = []
-      setLines([])
-    }
-    // Without this the browser would ask for the finished log again and again.
-    source.addEventListener('end', () => source.close())
-    source.onmessage = (event) => {
-      const { at, text, error } = JSON.parse(event.data)
-      pending.push({ at: Number(at) * 1000, text, error })
-      frame ||= requestAnimationFrame(() => {
-        const added = pending
+    const stop = listen(() => api.deployLogUrl(name, id), {
+      // It always starts from the first line.
+      open: () => {
         pending = []
-        frame = 0
-        setLines((lines) => [...lines, ...added].slice(-KEPT_LINES))
-      })
-    }
+        setLines([])
+      },
+      message: (event) => {
+        const { at, text, error } = JSON.parse(event.data)
+        pending.push({ at: Number(at) * 1000, text, error })
+        frame ||= requestAnimationFrame(() => {
+          const added = pending
+          pending = []
+          frame = 0
+          setLines((lines) => [...(lines ?? []), ...added].slice(-KEPT_LINES))
+        })
+      },
+    })
     return () => {
       cancelAnimationFrame(frame)
-      source.close()
+      stop()
     }
   }, [name, id])
   return lines
@@ -136,6 +184,7 @@ export function useAction() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const run = useCallback(async (action: () => Promise<unknown>) => {
+    const focused = document.activeElement
     setBusy(true)
     setError(null)
     try {
@@ -146,10 +195,19 @@ export function useAction() {
       return false
     } finally {
       setBusy(false)
+      // A button that is off while it works loses the focus.
+      requestAnimationFrame(() => {
+        if (document.activeElement !== document.body || focused === document.body) return
+        const next = focused?.isConnected ? focused : document.querySelector('main')
+        if (next instanceof HTMLElement) next.focus({ preventScroll: true })
+      })
     }
   }, [])
-  return { busy, error, run }
+  const forget = useCallback(() => setError(null), [])
+  return { busy, error, run, forget }
 }
+
+export const scrollToTop = () => scrollTo({ top: 0, behavior: prefersCalm() ? 'auto' : 'smooth' })
 
 export function useTitle(title: string) {
   useEffect(() => {

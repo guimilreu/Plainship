@@ -1,11 +1,15 @@
 //! Lists the files of the web interface so they can be compiled into the
 //! binary. Building without them is allowed, because the server and its tests
-//! do not need the interface.
+//! do not need the interface. Text is compressed, for people far away from
+//! their server.
 
 use std::{
-    env, fs, io,
+    env, fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
+
+use flate2::{Compression, write::GzEncoder};
 
 fn main() -> io::Result<()> {
     println!("cargo:rerun-if-changed=migrations");
@@ -30,14 +34,24 @@ fn main() -> io::Result<()> {
         .collect();
     entries.sort();
 
-    let entries: String = entries
-        .iter()
-        .map(|(name, file)| format!("    ({name:?}, include_bytes!({file:?})),\n"))
-        .collect();
-    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("assets.rs");
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let mut list = String::new();
+    for (number, (name, file)) in entries.iter().enumerate() {
+        let compressed = [".js", ".css", ".svg"]
+            .iter()
+            .any(|end| name.ends_with(end));
+        let mut file = file.clone();
+        if compressed {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+            encoder.write_all(&fs::read(&file)?)?;
+            file = out.join(format!("{number}.gz"));
+            fs::write(&file, encoder.finish()?)?;
+        }
+        list += &format!("    ({name:?}, {compressed}, include_bytes!({file:?})),\n");
+    }
     fs::write(
-        out,
-        format!("static ASSETS: &[(&str, &[u8])] = &[\n{entries}];\n"),
+        out.join("assets.rs"),
+        format!("static ASSETS: &[(&str, bool, &[u8])] = &[\n{list}];\n"),
     )
 }
 

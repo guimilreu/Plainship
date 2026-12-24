@@ -27,13 +27,18 @@ impl Secrets {
             Ok(key) => key,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 let key = random::<32>()?;
+                // Half a key would look like a damaged one from then on.
+                let next = dir.join("secret.key.next");
                 let mut file = OpenOptions::new()
                     .write(true)
-                    .create_new(true)
+                    .create(true)
+                    .truncate(true)
                     .mode(0o600)
-                    .open(&path)?;
+                    .open(&next)?;
                 file.write_all(&key)?;
                 file.sync_all()?;
+                fs::rename(next, &path)?;
+                fs::File::open(dir)?.sync_all()?;
                 key.to_vec()
             }
             Err(err) => return Err(err),

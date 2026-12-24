@@ -31,6 +31,7 @@ use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
     sync::watch,
+    time::timeout,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -46,7 +47,7 @@ use crate::{
     journal::Journals,
     logs::Logs,
     metrics::Metrics,
-    monitor::{Monitor, Overview},
+    monitor::Monitor,
     proxy::{Proxy, SOCKET_FILE},
     secrets::Secrets,
     settings::Sealed,
@@ -221,7 +222,7 @@ async fn serve(options: Options) -> io::Result<()> {
         history: History::open(store).await.map_err(io::Error::other)?,
         alerts,
     };
-    let (overview_tx, overview) = watch::channel(Overview::default());
+    let (overview_tx, overview) = watch::channel(None);
     tokio::spawn(monitor.clone().watch(overview_tx));
     tokio::spawn(proxy.watch());
     tokio::spawn(backups.clone().watch());
@@ -237,7 +238,7 @@ async fn serve(options: Options) -> io::Result<()> {
         closing: closing.clone(),
     });
     let router = http::router(panel);
-    tokio::spawn(
+    let proxied = tokio::spawn(
         axum::serve(
             server::socket(&sockets, SOCKET_FILE)?,
             http::behind_proxy(router.clone()),
@@ -246,17 +247,19 @@ async fn serve(options: Options) -> io::Result<()> {
         .into_future(),
     );
     server::notify_ready()?;
-    server::serve(listener, router, async move {
+    let served = server::serve(listener, router, async move {
         tokio::select! {
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
         }
         closing.cancel();
     })
-    .await?;
-    // An app can be waiting for its files to be copied.
+    .await;
+    let _ = timeout(server::SHUTDOWN_TIMEOUT, proxied).await;
+    // Even when a request was stuck, because an app can be waiting for its files
+    // to be copied.
     backups.close().await;
-    Ok(())
+    served
 }
 
 #[cfg(test)]

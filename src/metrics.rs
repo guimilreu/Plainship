@@ -210,7 +210,11 @@ impl Metrics {
             found.insert(SERVER, usage);
         }
 
-        let listed = engine.list_apps().await?;
+        // What the server uses matters even more when Docker does not answer.
+        let (listed, answer) = match engine.list_apps().await {
+            Ok(listed) => (listed, Ok(())),
+            Err(err) => (Vec::new(), Err(err)),
+        };
         let read = stream::iter(listed.into_iter().filter(|container| container.running))
             .map(|container| async move { (engine.usage(&container.id).await, container) })
             .buffer_unordered(8)
@@ -236,7 +240,8 @@ impl Metrics {
             total.sent += usage.sent;
             total.read += usage.read;
             total.written += usage.written;
-            total.memory_limit += memory_limit;
+            // Each one can use all of it, and only one stays.
+            total.memory_limit = total.memory_limit.max(memory_limit);
             total.cpu_limit = cpu_limits
                 .get(&container.app_id)
                 .copied()
@@ -271,7 +276,7 @@ impl Metrics {
         tx.commit().await?;
         self.measure_pressure(&found, now);
         *self.0.latest.lock().unwrap() = found;
-        Ok(())
+        answer
     }
 
     fn measure_pressure(&self, found: &HashMap<i64, Usage>, now: i64) {

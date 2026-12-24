@@ -1,4 +1,4 @@
-import { type FormEvent, useState } from 'react'
+import { type FormEvent, useEffect, useState } from 'react'
 import { api } from '../api'
 import { ErrorText, Field } from '../form'
 import { useAction, useTitle } from '../hooks'
@@ -9,7 +9,13 @@ const setupToken = () => new URLSearchParams(location.hash.slice(1)).get('setup'
 
 export function Account({ setup, onDone }: { setup: boolean; onDone: () => void }) {
   const { busy, error, run } = useAction()
-  const [token] = useState(setupToken)
+  const [token, setToken] = useState(setupToken)
+  // Pasting the link in a tab that is already here does not load it again.
+  useEffect(() => {
+    const update = () => setToken(setupToken())
+    addEventListener('hashchange', update)
+    return () => removeEventListener('hashchange', update)
+  }, [])
   useTitle(setup ? 'Set up' : 'Sign in')
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {

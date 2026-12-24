@@ -24,7 +24,7 @@ use tokio::time::sleep;
 
 const IMAGE: &str = "nginx:1.29-alpine";
 /// Long enough to download everything that a build needs.
-const TIMEOUT: Duration = Duration::from_secs(240);
+const TIMEOUT: Duration = Duration::from_secs(400);
 
 struct Panel {
     process: Child,
@@ -112,6 +112,15 @@ impl Panel {
         });
         assert_eq!(
             self.post("/api/setup", account).await,
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    async fn sign_in(&self) {
+        let credentials =
+            json!({ "email": "ana@example.com", "password": "a long enough password" });
+        assert_eq!(
+            self.post("/api/sign-in", credentials).await,
             StatusCode::NO_CONTENT
         );
     }
@@ -291,6 +300,14 @@ async fn an_app_from_deploy_to_removal() {
     let recovered = panel.wait_state(&app, "running").await;
     assert!(recovered["last_crash"]["at"].is_i64());
 
+    // Docker starts it again at once, and the reason is not lost with that.
+    let eat = "tail /dev/zero; kill 1";
+    docker(&["exec", &first[0], "sh", "-c", eat]);
+    let crashed = panel.wait_state(&app, "crashed").await;
+    let reason = crashed["reason"].as_str().unwrap();
+    assert!(reason.contains("memory"), "{reason}");
+    panel.wait_state(&app, "running").await;
+
     // A version that does not start leaves the old one running.
     let broken = json!({ "image": "alpine:3.22" });
     let path = format!("/api/apps/{app}/deploy");
@@ -316,10 +333,34 @@ async fn an_app_from_deploy_to_removal() {
     panel.wait_state(&app, "stopped").await;
     let start = panel.post(&format!("{path}/start"), json!({})).await;
     assert_eq!(start, StatusCode::ACCEPTED);
-    panel.wait_state(&app, "running").await;
+    let last = panel.wait_state(&app, "running").await;
+
+    // An image that is only on this server, and then another with its name.
+    let local = format!("plainship-test-{app}:latest");
+    let base = one_container(&app).await.remove(0);
+    let create = |container: &str, number: i32| {
+        let label = format!("LABEL number={number}");
+        docker(&["commit", "--change", &label, container, &local])
+    };
+    let old = create(&base, 1);
+    let image = json!({ "image": local });
+    let deploy = format!("{path}/deploy");
+    let status = panel.post(&deploy, image.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let last = last["deploy"]["id"].as_i64().unwrap();
+    let first = panel.wait_deploy(&app, last, "running").await;
+    let new = create(&one_container(&app).await[0], 2);
+    assert_eq!(panel.post(&deploy, image).await, StatusCode::ACCEPTED);
+    panel.wait_deploy(&app, first, "running").await;
+    one_container(&app).await;
+    docker(&["rmi", &old]);
+    let back = json!({ "deploy_id": first });
+    let gone = panel.post(&format!("{path}/rollback"), back).await;
+    assert_eq!(gone, StatusCode::NOT_FOUND);
 
     let (status, _) = panel.send(Method::DELETE, &path, json!({})).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    docker(&["rmi", &new]);
     panel
         .wait("the app to be gone", |overview| {
             find(overview, &app).is_none()
@@ -521,13 +562,9 @@ async fn apps_survive_a_panel_that_dies_mid_deploy() {
     panel.process.wait().unwrap();
     assert_eq!(containers(&app).len(), 2);
 
-    let panel = Panel::start_with(panel.data.clone(), None);
+    let mut panel = Panel::start_with(panel.data.clone(), None);
     assert!(panel.token.is_none(), "it must not offer setup again");
-    let credentials = json!({ "email": "ana@example.com", "password": "a long enough password" });
-    assert_eq!(
-        panel.post("/api/sign-in", credentials).await,
-        StatusCode::NO_CONTENT
-    );
+    panel.sign_in().await;
     let status = panel.wait_state(&app, "deploy_failed").await;
     assert!(
         status["reason"]
@@ -537,9 +574,80 @@ async fn apps_survive_a_panel_that_dies_mid_deploy() {
     );
     assert_eq!(containers(&app), before);
 
+    // Going back to an older copy of the database, which knows a version that
+    // was already replaced.
+    let end = |panel: &mut Panel| {
+        panel.process.kill().unwrap();
+        panel.process.wait().unwrap();
+    };
+    let data = panel.data.clone();
+    let copy = |from: &str, to: &str| {
+        for end in ["", "-wal"] {
+            let path = |name: &str| data.join(format!("{name}{end}"));
+            std::fs::copy(path(from), path(to)).unwrap();
+        }
+    };
+    end(&mut panel);
+    copy("plainship.db", "older.db");
+    let mut panel = Panel::start_with(panel.data.clone(), None);
+    panel.sign_in().await;
+    panel.wait_state(&app, "deploy_failed").await;
+    assert_eq!(panel.post(&restart, json!({})).await, StatusCode::ACCEPTED);
+    let newer = panel.wait_deploy(&app, 2, "running").await;
+    let replaced = one_container(&app).await;
+    assert_ne!(replaced, before);
+    end(&mut panel);
+    copy("older.db", "plainship.db");
+    std::fs::remove_file(panel.data.join("plainship.db-shm")).unwrap();
+    let panel = Panel::start_with(panel.data.clone(), None);
+    panel.sign_in().await;
+    panel.wait_deploy(&app, newer, "running").await;
+    assert_ne!(one_container(&app).await, replaced);
+
     let (status, _) = panel
         .send(Method::DELETE, &format!("/api/apps/{app}"), json!({}))
         .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    std::fs::remove_dir_all(&panel.data).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn an_app_that_keeps_crashing_ends_before_another_uses_its_data() {
+    let panel = Panel::start("crashing");
+    let app = format!("e2e-crash-{}", std::process::id());
+    let path = format!("/api/apps/{app}");
+    panel.set_up().await;
+    let new_app = json!({ "name": app, "image": IMAGE, "memory_mb": 128 });
+    assert_eq!(panel.post("/api/apps", new_app).await, StatusCode::CREATED);
+    let first = panel.wait_deploy(&app, 0, "running").await;
+    let folders = json!(["/etc/nginx/conf.d"]);
+    let (status, _) = panel
+        .send(Method::PUT, &format!("{path}/folders"), folders)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let second = panel.wait_deploy(&app, first, "running").await;
+
+    let container = one_container(&app).await.remove(0);
+    let damage = "echo broken > /etc/nginx/conf.d/broken.conf; kill 1";
+    docker(&["exec", &container, "sh", "-c", damage]);
+    let state = || docker(&["inspect", "--format", "{{.State.Status}}", &container]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while state() != "restarting" {
+        assert!(Instant::now() < deadline, "it is {}", state());
+        sleep(Duration::from_millis(50)).await;
+    }
+    let settings = json!({ "memory_mb": 160 });
+    let (status, _) = panel
+        .send(Method::PUT, &format!("{path}/settings"), settings)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let failed = panel.wait_deploy(&app, second, "deploy_failed").await;
+    let log = github::deploy_log(&panel, &app, failed).await;
+    assert!(log.contains("Stopping the current version"), "{log}");
+    assert_eq!(containers(&app), [container]);
+
+    let (status, _) = panel.send(Method::DELETE, &path, json!({})).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     std::fs::remove_dir_all(&panel.data).unwrap();
 }

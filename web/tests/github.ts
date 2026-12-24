@@ -33,6 +33,7 @@ export async function startGitHub(panel: string): Promise<FakeGitHub> {
     if (path === '/app/installations/5/access_tokens') return { token: 'token' }
     if (path === '/installation/repositories') return { repositories: [repository] }
     if (path === '/repos/acme/shop') return repository
+    if (path === '/repos/acme/shop/installation') return { id: 5 }
     if (path === '/repos/acme/shop/commits/heads%2Fmain') {
       const last = commits.length - 1
       const sha = `${String(last).padStart(7, '0')}${'0'.repeat(33)}`

@@ -2,14 +2,10 @@ import {
   ArrowCounterClockwiseIcon,
   CheckIcon,
   CopyIcon,
-  HourglassIcon,
   PlusIcon,
-  ProhibitIcon,
   TrashIcon,
-  WarningIcon,
-  XIcon,
 } from '@phosphor-icons/react'
-import { type FormEvent, type ReactNode, useCallback, useEffect, useState } from 'react'
+import { type FormEvent, useCallback, useEffect, useState } from 'react'
 import { Link } from 'wouter'
 import {
   type AppBackups,
@@ -21,8 +17,8 @@ import {
   api,
 } from '../api'
 import { ErrorText, Field, verbatim } from '../form'
-import { useAction, useLive } from '../hooks'
-import { ago } from '../status'
+import { scrollToTop, useAction, useLive } from '../hooks'
+import { MARKS, ago } from '../status'
 import { moment } from '../time'
 import { bytes } from '../usage'
 
@@ -164,7 +160,7 @@ export function Backups({ app }: { app: AppStatus }) {
   }, [run, load, active, app.deploy?.id, app.deploy?.status])
 
   if (!backups) return error ? <p className="empty">{error}</p> : <div aria-busy="true" />
-  const { ready, records, schedule, undo_until } = backups
+  const { ready, records, schedule, replaced } = backups
   const act = (action: () => Promise<void>) =>
     run(async () => {
       await action()
@@ -172,27 +168,41 @@ export function Backups({ app }: { app: AppStatus }) {
     })
   const restore = (key: string) => {
     act(() => api.restore(name, key))
-    scrollTo({ top: 0, behavior: 'smooth' })
+    scrollToTop()
   }
   const cannotRestore = busy || active || app.state === 'deploying'
 
   return (
     <div className="settings">
-      {undo_until && (
+      {replaced.length > 0 && (
         <section className="card">
-          <h2>The replaced data is still here</h2>
+          <h2>Data from before</h2>
           <p>
-            A restore keeps what was there before it, until {moment(undo_until)}. You can switch
-            between the two.
+            Something else took its place, and it stays here for 3 days. Switching keeps what {name}{' '}
+            has now in the same way.
           </p>
-          <button
-            className="pill"
-            disabled={cannotRestore}
-            onClick={() => act(() => api.undoRestore(name))}
-          >
-            <ArrowCounterClockwiseIcon weight="bold" />
-            Switch to the replaced data
-          </button>
+          <ul className="copies">
+            {replaced.map(({ at, until }) => (
+              <li key={at}>
+                <div>
+                  <strong>In use until {moment(at)}</strong>
+                  <small>Stays here until {moment(until)}</small>
+                </div>
+                <button
+                  className="pill"
+                  disabled={cannotRestore}
+                  aria-label={`Switch to it, in use until ${moment(at)}`}
+                  onClick={() => {
+                    act(() => api.undoRestore(name, at))
+                    scrollToTop()
+                  }}
+                >
+                  <ArrowCounterClockwiseIcon weight="bold" />
+                  Switch to it
+                </button>
+              </li>
+            ))}
+          </ul>
         </section>
       )}
       {!ready ? (
@@ -228,7 +238,11 @@ export function Backups({ app }: { app: AppStatus }) {
               </button>
             )}
           </div>
-          <p>Plainship restores backups into an empty copy, to prove that they work.</p>
+          <p>
+            {app.kind === 'app'
+              ? 'Plainship reads backups from the storage again, to prove that they are whole.'
+              : 'Plainship restores backups into an empty copy, to prove that they work.'}
+          </p>
         </section>
       )}
       <ErrorText text={error} />
@@ -240,7 +254,7 @@ export function Backups({ app }: { app: AppStatus }) {
               app={app}
               mark={record.test_error ? 'untrusted' : record.status}
               title={capitalize(moment(record.started_at))}
-              about={aboutRecord(record)}
+              about={aboutRecord(record, app.kind)}
               onRestore={record.key && ready ? () => restore(record.key!) : null}
               disabled={cannotRestore}
             />
@@ -268,27 +282,21 @@ function summary([newest, ...older]: Backup[]): string {
   return good ? `Backed up ${ago(good.started_at)}` : 'No good backup yet'
 }
 
-function aboutRecord(record: Backup): string {
+function aboutRecord(record: Backup, kind: AppStatus['kind']): string {
   if (record.status === 'active') return record.key ? 'Testing it' : 'Copying the data'
   if (record.status === 'canceled') return 'Canceled'
   if (record.status === 'failed') return `Failed. ${record.error}`
   const size = record.size === null ? null : bytes(record.size)
   if (record.test_error) return `${size}. It did not work in a test. ${record.test_error}`
-  const tested = record.tested_at ? 'restored in a test' : 'not tested'
+  const proof = kind === 'app' ? 'read again in a test' : 'restored in a test'
+  const tested = record.tested_at ? proof : 'not tested'
   return [record.contents, size, tested].filter(Boolean).join(', ')
-}
-
-const MARKS: Record<Backup['status'] | 'untrusted', ReactNode> = {
-  active: <HourglassIcon weight="bold" />,
-  succeeded: <CheckIcon weight="bold" />,
-  untrusted: <WarningIcon weight="bold" />,
-  failed: <XIcon weight="bold" />,
-  canceled: <ProhibitIcon weight="bold" />,
 }
 
 interface ItemProps {
   app: AppStatus
-  mark: keyof typeof MARKS
+  /** Null for one that nobody checked here. */
+  mark: keyof typeof MARKS | null
   title: string
   about: string
   onRestore: (() => void) | null
@@ -299,12 +307,15 @@ function Item({ app, mark, title, about, onRestore, disabled }: ItemProps) {
   const [confirming, setConfirming] = useState(false)
   return (
     <li className="deploy">
-      <span className={`mark ${mark}`} aria-hidden="true">
-        {MARKS[mark]}
-      </span>
+      {mark && (
+        <span className={`mark ${mark}`} aria-hidden="true">
+          {MARKS[mark]}
+        </span>
+      )}
       <div>
         <strong>{title}</strong>
-        <small>{confirming ? `Replace what ${app.name} has now with this backup?` : about}</small>
+        <small>{about}</small>
+        {confirming && <p>Replace what {app.name} has now with this backup?</p>}
       </div>
       {onRestore &&
         (confirming ? (
@@ -355,6 +366,9 @@ const toLocalTime = (minute: number) => {
   const local = inMinutes(minute - offset())
   return [Math.floor(local / 60), local % 60].map((n) => String(n).padStart(2, '0')).join(':')
 }
+/** Weeks begin on a Thursday, like the time of computers, but in UTC. */
+const weekday = (minute: number) =>
+  ['Wednesday', 'Thursday', 'Friday'][1 + Math.floor((minute - offset()) / DAY)]
 const toUtcMinute = (time: string) => {
   const [hours, minutes] = time.split(':').map(Number) as [number, number]
   return inMinutes(hours * 60 + minutes + offset())
@@ -369,16 +383,16 @@ interface PlanProps {
 function Plan({ app, schedule, onSaved }: PlanProps) {
   const { busy, error, run } = useAction()
   const [every, setEvery] = useState(schedule.every_hours)
+  const [time, setTime] = useState(() => toLocalTime(schedule.at_minute))
   const [saved, setSaved] = useState(false)
   const save = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
-    const time = form.get('time')
     setSaved(false)
     run(async () => {
       await api.setSchedule(app.name, {
         every_hours: every,
-        at_minute: time ? toUtcMinute(String(time)) : schedule.at_minute,
+        at_minute: toUtcMinute(time),
         keep: Number(form.get('keep') ?? schedule.keep),
         pause: app.kind === 'app' ? form.has('pause') : schedule.pause,
       })
@@ -403,13 +417,15 @@ function Plan({ app, schedule, onSaved }: PlanProps) {
               </option>
             ))}
           </select>
+          {every === 168 && <small>On a {weekday(toUtcMinute(time))}.</small>}
         </div>
         {every >= 24 && (
           <Field
             label="At"
             name="time"
             type="time"
-            defaultValue={toLocalTime(schedule.at_minute)}
+            value={time}
+            onChange={(event) => setTime(event.target.value)}
             required
           />
         )}
@@ -478,9 +494,9 @@ function Others({ app, onRestore, disabled }: OthersProps) {
             <Item
               key={key}
               app={app}
-              mark="succeeded"
+              mark={null}
               title={`${from}, ${moment(Date.parse(at) / 1000)}`}
-              about={bytes(size)}
+              about={`${bytes(size)}, not tested here`}
               onRestore={() => onRestore(key)}
               disabled={disabled}
             />
@@ -500,13 +516,19 @@ interface FoldersProps {
 export function Folders({ app, details, refresh }: FoldersProps) {
   const { busy, error, run } = useAction()
   const [paths, setPaths] = useState(details.folders)
-  const wanted = paths.map((path) => path.trim()).filter(Boolean)
+  // In the form that the server keeps them.
+  const wanted = [...new Set(paths.map((path) => path.trim().replace(/(?!^)\/+$/, '')))]
+    .filter(Boolean)
+    .sort()
   const changed = JSON.stringify(wanted) !== JSON.stringify(details.folders)
   const removed = details.folders.filter((path) => !wanted.includes(path))
+  const lost = details.lost_folders.filter((path) => !wanted.includes(path))
 
   const save = async (event: FormEvent) => {
     event.preventDefault()
-    if (await run(() => api.setFolders(app.name, wanted))) refresh()
+    if (!(await run(() => api.setFolders(app.name, wanted)))) return
+    setPaths(wanted)
+    refresh()
   }
   return (
     <form className="card" onSubmit={save}>
@@ -515,6 +537,18 @@ export function Folders({ app, details, refresh }: FoldersProps) {
         A new version starts from its image, and loses what the app wrote. What is in these folders
         stays, and can be backed up.
       </p>
+      {lost.length > 0 && (
+        <div className="hint">
+          <p>
+            The image of {app.name} keeps data in {lost.join(', ')}, and the next version would lose
+            it.
+          </p>
+          <button type="button" className="pill" onClick={() => setPaths([...paths, ...lost])}>
+            <PlusIcon weight="bold" />
+            Keep {lost.length === 1 ? 'it' : 'them'}
+          </button>
+        </div>
+      )}
       {paths.length > 0 && (
         <ul className="variables folders">
           {paths.map((path, index) => (
@@ -554,7 +588,7 @@ export function Folders({ app, details, refresh }: FoldersProps) {
         <small>
           {removed.length > 0
             ? `The files in ${removed.join(', ')} are deleted after 3 days, unless you add it again.`
-            : 'With folders, the app stops for a moment on every deploy, because two versions must not write to them at once.'}
+            : 'With folders, the app stops for a moment on every deploy, because two versions must not write to them at once. Backups pause it too, unless you choose otherwise.'}
         </small>
       </div>
     </form>

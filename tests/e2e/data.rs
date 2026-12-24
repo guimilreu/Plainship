@@ -204,9 +204,18 @@ async fn a_destroyed_database_comes_back() {
     let crash = &panel.wait_state(name, "running").await["last_crash"];
     assert_eq!(*crash, Value::Null, "being replaced is not a crash");
 
-    // The data from before the restore comes back too.
+    // The data from before the restore comes back too, also after another
+    // restore.
+    let first = panel.get(&backups).await["replaced"][0]["at"].clone();
     panel
-        .change(name, "restore/undo", Value::Null, "running")
+        .change(name, "restore", json!({ "key": key }), "running")
+        .await;
+    assert_eq!(sql(url, count), "5000");
+    let replaced = panel.get(&backups).await["replaced"].clone();
+    assert_eq!(replaced.as_array().unwrap().len(), 2, "{replaced:#}");
+    assert_eq!(replaced[1]["at"], first);
+    panel
+        .change(name, "restore/undo", json!({ "at": first }), "running")
         .await;
     assert_eq!(sql(url, "SELECT to_regclass('orders') IS NULL"), "t");
 
@@ -273,6 +282,23 @@ async fn keys_and_files_come_back() {
         panel.put(&path, json!(["data"])).await,
         StatusCode::UNPROCESSABLE_ENTITY
     );
+    let shell = |script: &str| docker(&["exec", &containers(site)[0], "sh", "-c", script]);
+    // Also when the image does not have it.
+    let uploads = "/srv/uploads";
+    shell("mkdir /srv/uploads && echo dog > /srv/uploads/2.txt && chown -R nginx /srv/uploads");
+    assert_eq!(
+        panel.put(&path, json!([folder, uploads])).await,
+        StatusCode::ACCEPTED
+    );
+    panel
+        .wait_deploy(site, last.as_i64().unwrap(), "running")
+        .await;
+    assert_eq!(shell("cat /srv/uploads/2.txt"), "dog");
+    assert_eq!(
+        shell("stat -c %U /srv/uploads /srv/uploads/2.txt"),
+        "nginx\nnginx"
+    );
+    let last = panel.wait_state(site, "running").await["deploy"]["id"].clone();
     assert_eq!(
         panel.put(&path, json!([folder])).await,
         StatusCode::ACCEPTED
@@ -280,7 +306,7 @@ async fn keys_and_files_come_back() {
     panel
         .wait_deploy(site, last.as_i64().unwrap(), "running")
         .await;
-    let shell = |script: &str| docker(&["exec", &containers(site)[0], "sh", "-c", script]);
+    assert_eq!(shell("ls /srv"), "");
     shell("mkdir /usr/share/nginx/html/photos && echo cat > /usr/share/nginx/html/photos/1.txt");
     shell("chown -R nginx /usr/share/nginx/html/photos");
     panel.change(site, "deploy", json!({}), "running").await;
@@ -294,6 +320,76 @@ async fn keys_and_files_come_back() {
     assert_eq!(shell("cat /usr/share/nginx/html/photos/1.txt"), "cat");
     let owner = shell("stat -c %U /usr/share/nginx/html/photos/1.txt");
     assert_eq!(owner, "nginx");
+
+    // A folder that the backup does not know keeps what it has.
+    let last = panel.wait_state(site, "running").await["deploy"]["id"].clone();
+    assert_eq!(
+        panel.put(&path, json!([folder, uploads])).await,
+        StatusCode::ACCEPTED
+    );
+    panel
+        .wait_deploy(site, last.as_i64().unwrap(), "running")
+        .await;
+    assert_eq!(shell("cat /srv/uploads/2.txt"), "dog", "it was kept");
+    let key = json!({ "key": backup["key"] });
+    panel.change(site, "restore", key, "running").await;
+    assert_eq!(shell("cat /srv/uploads/2.txt"), "dog");
+
+    // Without its volume, an app does not start as if it was new.
+    let container = &containers(site)[0];
+    let format = r#"{{range .Mounts}}{{if eq .Destination "/srv/uploads"}}{{.Name}}{{end}}{{end}}"#;
+    let volume = &docker(&["inspect", "--format", format, container]);
+    docker(&["rm", "-f", container]);
+    docker(&["volume", "rm", volume]);
+    let last = panel.get(&format!("/api/apps/{site}")).await["deploys"][0]["id"].clone();
+    let restart = format!("/api/apps/{site}/restart");
+    panel.post(&restart, Value::Null).await;
+    panel
+        .wait_deploy(site, last.as_i64().unwrap(), "deploy_failed")
+        .await;
+    let failed = panel.get(&format!("/api/apps/{site}")).await["deploys"][0].clone();
+    let error = failed["error"].as_str().unwrap();
+    assert!(
+        error.contains("The data in /srv/uploads is missing"),
+        "{error}"
+    );
+    let last = failed["id"].as_i64().unwrap();
+    assert_eq!(
+        panel.put(&path, json!([folder])).await,
+        StatusCode::ACCEPTED
+    );
+    panel.wait_deploy(site, last, "running").await;
+    assert_eq!(shell("cat /usr/share/nginx/html/photos/1.txt"), "cat");
+
+    // Days later, what the restore replaced goes away, and what is in use
+    // stays. The next backup starts on its own.
+    assert_eq!(volumes(cache), 2);
+    assert!(volumes(site) > 1);
+    let path = format!("/api/apps/{site}/backups");
+    let before = panel.get(&path).await["records"].as_array().unwrap().len();
+    let later = "UPDATE volumes SET retired_at = 1 WHERE retired_at IS NOT NULL;
+                 UPDATE backups SET started_at = started_at - 90000;";
+    let changed = std::process::Command::new("sqlite3")
+        .args(["-cmd", ".timeout 5000"])
+        .arg(panel.data.join("plainship.db"))
+        .arg(later)
+        .status();
+    assert!(changed.unwrap().success());
+    for _ in 0..180 {
+        let records = panel.get(&path).await["records"].clone();
+        if records.as_array().unwrap().len() > before
+            && records[0]["status"] == "succeeded"
+            && (volumes(site), volumes(cache)) == (1, 1)
+        {
+            break;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!((volumes(site), volumes(cache)), (1, 1));
+    let records = panel.get(&path).await["records"].clone();
+    assert!(records.as_array().unwrap().len() > before, "{records:#}");
+    assert_eq!(records[0]["status"], "succeeded", "{records:#}");
+    assert_eq!(shell("cat /usr/share/nginx/html/photos/1.txt"), "cat");
 
     panel.delete(site).await;
     panel.delete(cache).await;

@@ -48,7 +48,10 @@ export interface AppStatus {
   step: Step | null
   usage: Usage | null
   last_crash: { at: number; reason: string } | null
+  /** The last one, however it ended. */
   deploy: Deploy | null
+  /** The one of the version that runs. */
+  current: Deploy | null
   domains: string[]
   /** The folders that outlive its versions. */
   folders: string[]
@@ -108,6 +111,11 @@ export interface AppDetails {
   domains: Domain[]
   deploys: Deploy[]
   folders: string[]
+  /** Where its image says that it keeps data, and nothing keeps it. */
+  lost_folders: string[]
+  /** Whether deleting it loses data, also from folders it does not use anymore. */
+  has_data: boolean
+  has_backups: boolean
   /** The address of a database, with its password. */
   connection: string | null
 }
@@ -149,8 +157,8 @@ export interface AppBackups {
   ready: boolean
   schedule: Schedule
   records: Backup[]
-  /** Until when the data that a restore replaced can come back. */
-  undo_until: number | null
+  /** What it used before each restore, for a few days. `at` is when that ended. */
+  replaced: { at: number; until: number }[]
 }
 
 export interface Destination {
@@ -289,7 +297,8 @@ export const api = {
     request<void>('PUT', app(name, '/backups'), schedule),
   otherBackups: (name: string) => request<OtherBackup[]>('GET', app(name, '/backups/others')),
   restore: (name: string, key: string) => request<void>('POST', app(name, '/restore'), { key }),
-  undoRestore: (name: string) => request<void>('POST', app(name, '/restore/undo')),
+  undoRestore: (name: string, at: number) =>
+    request<void>('POST', app(name, '/restore/undo'), { at }),
   destination: () => request<Destination | undefined>('GET', '/backups'),
   setDestination: (destination: Destination) => request<void>('PUT', '/backups', destination),
   forgetDestination: () => request<void>('DELETE', '/backups'),
@@ -310,12 +319,14 @@ export const api = {
     request<{ url: string }>('POST', '/github/connect', { code, state }),
   disconnectGitHub: () => request<void>('DELETE', '/github'),
   repositories: () => request<Repository[]>('GET', '/github/repositories'),
+  /** Does again what the last deploy could not do. */
+  retry: (name: string) => request<void>('POST', app(name, '/retry')),
   restart: (name: string) => request<void>('POST', app(name, '/restart')),
   start: (name: string) => request<void>('POST', app(name, '/start')),
   stop: (name: string) => request<void>('POST', app(name, '/stop')),
   remove: (name: string) => request<void>('DELETE', app(name)),
   logs: (name: string, search: { query?: string; before?: number; until?: number }) =>
-    request<Required<LogLine>[]>('GET', app(name, `/logs?${params(search)}`)),
+    request<{ lines: Required<LogLine>[]; newest: number }>('GET', app(name, `/logs?${params(search)}`)),
   liveLogsUrl: (name: string, after: number) => `/api${app(name, `/logs/live?after=${after}`)}`,
   usage: (name: string | null, from: number, to: number, points: number) => {
     const path = `/usage?${params({ from, to, points })}`

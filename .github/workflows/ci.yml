@@ -106,6 +106,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: plainship-*
@@ -115,6 +117,9 @@ jobs:
           tar -xzf plainship-x86_64-unknown-linux-musl.tar.gz plainship
           [ "v$(./plainship version)" = "$GITHUB_REF_NAME" ]
       - run: sha256sum plainship-*.tar.gz > SHA256SUMS
-      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes plainship-*.tar.gz SHA256SUMS install.sh
+      # A tag like v2.0.0-beta.1 must not become the version that people install.
+      - run: |
+          case "$GITHUB_REF_NAME" in *-*) prerelease=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes ${prerelease:-} plainship-*.tar.gz SHA256SUMS install.sh
         env:
           GH_TOKEN: ${{ github.token }}

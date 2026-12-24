@@ -18,6 +18,18 @@ const suggestName = (from: string) =>
     .replace(/^[^a-z]+|-+$/g, '')
     .slice(0, 32)
 
+/** `https://github.com/Acme/Shop.git` and `acme/shop` are the same. */
+const sameRepository = (a: string, b: string) => {
+  const [first, second] = [a, b].map((text) =>
+    text
+      .trim()
+      .toLowerCase()
+      .replace(/^(https?:\/\/(www\.)?github\.com\/|git@github\.com:|github\.com\/)/, '')
+      .replace(/(\.git)?\/*$/, ''),
+  )
+  return first === second
+}
+
 type Stage = 'what' | 'name' | 'launching' | 'launched'
 type Kind = 'repository' | 'image' | 'database'
 
@@ -29,7 +41,7 @@ type Database = keyof typeof DATABASES
 
 export function NewApp() {
   const { overview } = useLive()
-  const { busy, error, run } = useAction()
+  const { busy, error, run, forget } = useAction()
   const [stage, setStage] = useState<Stage>('what')
   const [kind, setKind] = useState<Kind>('repository')
   const [from, setFrom] = useState('')
@@ -37,7 +49,7 @@ export function NewApp() {
   const [directory, setDirectory] = useState('')
   const [database, setDatabase] = useState<Database>('postgres')
   const [version, setVersion] = useState('')
-  const repositories = useRepositories()
+  const { isConnected, repositories, problem } = useRepositories()
   const [name, setName] = useState('')
   const [memoryMb, setMemoryMb] = useState(512)
   useTitle('New app')
@@ -53,7 +65,7 @@ export function NewApp() {
   }
   const launch = async (event: FormEvent) => {
     event.preventDefault()
-    const known = repositories?.find(({ name }) => name === from)
+    const known = repositories?.find(({ name }) => sameRepository(name, from))
     const source = {
       repository: {
         repo: from,
@@ -151,6 +163,8 @@ export function NewApp() {
                 'It gets its own password, and backups that are tested.'
               ) : kind === 'image' ? (
                 'Enter the name of a public Docker image.'
+              ) : isConnected ? (
+                (problem ?? 'Looking for your repositories. You can enter one too.')
               ) : (
                 <>
                   Enter a public repository, or{' '}
@@ -244,7 +258,10 @@ export function NewApp() {
             </div>
           )}
           <div className="row">
-            <button type="button" className="pill ghost" onClick={() => setStage('what')}>
+            <button type="button" className="pill ghost" onClick={() => {
+                forget()
+                setStage('what')
+              }}>
               Back
             </button>
             <button className="pill hot" disabled={busy || taken}>
@@ -278,20 +295,35 @@ export function NewApp() {
                 {app.repo ? 'Settings' : 'Change the image'}
               </Link>
             )}
-            <button className="pill hot" disabled={busy} onClick={() => run(() => api.deploy(name))}>
+            <button className="pill hot" disabled={busy} onClick={() => run(() => api.retry(name))}>
               Try again
             </button>
           </div>
+          {error && (
+            <p data-clear className="problem">
+              {error}
+            </p>
+          )}
         </div>
       )}
       {stage === 'launched' && (
         <div role="status" className="lower">
           <h1 data-clear>{name} is running</h1>
-          <p data-clear>Plainship starts it again if it ever stops on its own.</p>
+          <p data-clear>
+            {kind === 'database'
+              ? 'Plainship starts it again if it ever stops on its own.'
+              : 'Give it a domain, and everyone can visit it.'}
+          </p>
           <div className="row">
-            <Link href="/" className="pill ghost">
-              All apps
-            </Link>
+            {kind === 'database' ? (
+              <Link href="/" className="pill ghost">
+                All apps
+              </Link>
+            ) : (
+              <Link href={`/apps/${name}/domains`} className="pill ghost">
+                Add a domain
+              </Link>
+            )}
             <Link href={`/apps/${name}`} className="pill hot">
               Open {name}
             </Link>
@@ -302,17 +334,23 @@ export function NewApp() {
   )
 }
 
-/** Null until GitHub is connected. */
+/** The repositories that GitHub lets this panel read. */
 function useRepositories() {
+  const [isConnected, setConnected] = useState(false)
   const [repositories, setRepositories] = useState<Repository[] | null>(null)
+  const [problem, setProblem] = useState<string | null>(null)
   useEffect(() => {
+    const load = async () => {
+      if (!(await api.github())) return
+      setConnected(true)
+      setRepositories(await api.repositories())
+    }
     // Without the list there is still the field, so a problem is no obstacle.
-    api
-      .github()
-      .then((connected) => connected && api.repositories().then(setRepositories))
-      .catch(() => {})
+    load().catch((err: Error) =>
+      setProblem(`${err.message} You can still enter the name of a repository.`),
+    )
   }, [])
-  return repositories
+  return { isConnected, repositories, problem }
 }
 
 interface ChoicesProps {
@@ -347,7 +385,7 @@ function Choices({ repositories, query, onChoose }: ChoicesProps) {
 
 /** The last line of the build, so that a long one does not look stuck. */
 function Ticker({ name, id }: { name: string; id: number | undefined }) {
-  const line = useDeployLog(name, id).at(-1)
+  const line = useDeployLog(name, id)?.at(-1)
   return (
     <p data-clear className="ticker" aria-hidden="true">
       {line?.text.replace(/^#\d+ (?:[\d.]+ )?/, '').slice(0, 120)}

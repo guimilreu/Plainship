@@ -81,8 +81,9 @@ pub struct Commit {
 #[derive(Debug, Clone)]
 pub struct Repo {
     pub name: String,
-    /// Not needed for a public repository.
-    pub installation_id: Option<i64>,
+    /// Whether the app of this server on GitHub gives access to it. A public
+    /// repository does not need that.
+    pub connected: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -150,7 +151,7 @@ impl GitHub {
             "name": name,
             "url": format!("https://{domain}"),
             "hook_attributes": {
-                "url": format!("https://{domain}/api/github/webhook"),
+                "url": webhook(domain),
                 "active": true,
             },
             "redirect_url": page,
@@ -167,20 +168,23 @@ impl GitHub {
 
     /// Finishes the registration, and returns where to choose repositories.
     pub async fn connect(&self, code: &str, state: &str) -> Result<String> {
-        let expected = self.0.state.lock().unwrap().take();
-        if expected.is_none_or(|expected| !auth::same(&expected, state)) {
-            return Err(Error::Invalid(
-                "This link from GitHub has expired. Start again in Settings.".into(),
-            ));
+        // A wrong one must not end a registration that is still going on.
+        let started = |expected: &mut String| auth::same(expected, state);
+        if self.0.state.lock().unwrap().take_if(started).is_none() {
+            return Err(expired());
         }
         let url = self.url(&["app-manifests", code, "conversions"])?;
-        let app: Registration = self.send(self.0.http.post(url)).await?;
+        let app: Registration = match self.send(self.0.http.post(url)).await {
+            Err(Error::NotFound(_)) => return Err(expired()),
+            answer => answer?,
+        };
         self.0.settings.set(REGISTRATION, &app).await?;
         self.0.tokens.lock().unwrap().clear();
         Ok(format!("{}/installations/new", app.html_url))
     }
 
     pub async fn disconnect(&self) -> Result<()> {
+        *self.0.state.lock().unwrap() = None;
         self.0.tokens.lock().unwrap().clear();
         self.0.settings.remove(REGISTRATION).await
     }
@@ -242,11 +246,42 @@ impl GitHub {
         Ok(details.default_branch)
     }
 
+    /// What a repository is called now. GitHub also finds it by an old name.
+    pub async fn current_name(&self, repo: &Repo) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Details {
+            full_name: String,
+        }
+        let details: Details = self.send(self.request(repo, &[]).await?).await?;
+        Ok(details.full_name)
+    }
+
+    /// Tells GitHub that the panel has another domain, so that it hears about
+    /// pushes there.
+    pub async fn move_to(&self, domain: &str) -> Result<()> {
+        let Some(app) = self.registration().await? else {
+            return Ok(());
+        };
+        let request = self.0.http.patch(self.url(&["app", "hook", "config"])?);
+        let request = request
+            .bearer_auth(app.token()?)
+            .json(&json!({ "url": webhook(domain) }));
+        self.send::<Value>(request).await.map(|_| ())
+    }
+
     /// The last commit of a branch.
     pub async fn head(&self, repo: &Repo, branch: &str) -> Result<Commit> {
         let reference = format!("heads/{branch}");
         let request = self.request(repo, &["commits", &reference]).await?;
-        let found: Value = self.send(request).await?;
+        let response = request.send().await.map_err(unreachable)?;
+        // What GitHub says when the repository exists and the branch does not.
+        if response.status() == StatusCode::UNPROCESSABLE_ENTITY {
+            return Err(Error::NotFound(format!(
+                "{} has no branch called {branch}.",
+                repo.name
+            )));
+        }
+        let found: Value = self.read(response).await?;
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         let sha = text(&found["sha"]);
         if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -294,10 +329,20 @@ impl GitHub {
         let (owner, name) = repo.name.split_once('/').unwrap_or_default();
         let path = [&["repos", owner, name], path].concat();
         let request = self.0.http.request(Method::GET, self.url(&path)?);
-        Ok(match repo.installation_id {
-            Some(id) => request.bearer_auth(self.access(id).await?),
-            None => request,
-        })
+        if !repo.connected {
+            return Ok(request);
+        }
+        #[derive(Deserialize)]
+        struct Installation {
+            id: i64,
+        }
+        // Asked every time, because it changes when someone connects GitHub or
+        // installs the app again.
+        let app = self.registration().await?.ok_or_else(not_connected)?;
+        let url = self.url(&["repos", owner, name, "installation"])?;
+        let found = self.0.http.get(url).bearer_auth(app.token()?);
+        let Installation { id } = self.send(found).await?;
+        Ok(request.bearer_auth(self.access(id).await?))
     }
 
     /// A token for the repositories of one installation. They last an hour.
@@ -323,10 +368,12 @@ impl GitHub {
     }
 
     async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
-        let response = self
-            .check(request.send().await.map_err(unreachable)?)
-            .await?;
-        response
+        self.read(request.send().await.map_err(unreachable)?).await
+    }
+
+    async fn read<T: DeserializeOwned>(&self, response: reqwest::Response) -> Result<T> {
+        self.check(response)
+            .await?
             .json()
             .await
             .map_err(|_| Error::Internal("GitHub sent an unexpected answer.".into()))
@@ -373,6 +420,11 @@ impl Registration {
     }
 }
 
+/// Where GitHub tells about pushes.
+fn webhook(domain: &str) -> String {
+    format!("https://{domain}/api/github/webhook")
+}
+
 fn is_signed(secret: &str, signature: &str, body: &[u8]) -> bool {
     let Some(signature) = signature.strip_prefix("sha256=").and_then(decode_hex) else {
         return false;
@@ -396,6 +448,10 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
 
 fn unreachable(_: reqwest::Error) -> Error {
     Error::Internal("GitHub cannot be reached from this server.".into())
+}
+
+fn expired() -> Error {
+    Error::Invalid("This link from GitHub has expired. Start again in Settings.".into())
 }
 
 fn not_connected() -> Error {

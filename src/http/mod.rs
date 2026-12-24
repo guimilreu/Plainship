@@ -16,12 +16,12 @@ use std::{
 use axum::{
     Router,
     extract::{ConnectInfo, DefaultBodyLimit, Request, State},
-    http::{HeaderMap, HeaderValue, Method, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, header},
     middleware::{self, Next},
     response::Response,
     routing::{delete, get, post, put},
 };
-use tokio::{sync::watch, time::sleep};
+use tokio::{sync::watch, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -39,7 +39,8 @@ pub struct Panel {
     pub monitor: Monitor,
     pub logs: Logs,
     pub backups: Backups,
-    pub overview: watch::Receiver<Overview>,
+    /// Nothing until Docker answers for the first time.
+    pub overview: watch::Receiver<Option<Overview>>,
     /// Ends the open streams, which would otherwise hold up a restart.
     pub closing: CancellationToken,
 }
@@ -85,6 +86,7 @@ pub fn router(panel: Arc<Panel>) -> Router {
         )
         .route("/api/apps/{name}/source", put(apps::set_source))
         .route("/api/apps/{name}/cancel", post(apps::cancel))
+        .route("/api/apps/{name}/retry", post(apps::retry))
         .route("/api/apps/{name}/rollback", post(apps::roll_back))
         .route("/api/apps/{name}/deploys/{id}/log", get(apps::deploy_log))
         .route("/api/apps/{name}/folders", put(data::set_folders))
@@ -125,6 +127,7 @@ pub fn router(panel: Arc<Panel>) -> Router {
         .fallback(assets::serve);
     private
         .merge(public)
+        .layer(middleware::from_fn(finish_what_started))
         .layer(middleware::from_fn(refuse_other_sites))
         .layer(middleware::from_fn(security_headers))
         .with_state(panel)
@@ -141,7 +144,8 @@ async fn over(panel: Arc<Panel>, session: Option<String>) {
     let signed_out = async {
         let session = session.unwrap_or_default();
         loop {
-            sleep(Duration::from_secs(30)).await;
+            // A session can also expire, or end through another program.
+            let _ = timeout(Duration::from_secs(30), panel.auth.session_ended()).await;
             if !matches!(panel.auth.session(&session).await, Ok(Some(_))) {
                 break;
             }
@@ -196,18 +200,40 @@ async fn require_session(
     }
 }
 
+/// Whoever asked for a change may leave before the answer. That must not stop it
+/// halfway, so changes happen in a task of their own.
+async fn finish_what_started(request: Request, next: Next) -> Result<Response> {
+    if matches!(*request.method(), Method::GET | Method::HEAD) {
+        return Ok(next.run(request).await);
+    }
+    tokio::spawn(next.run(request))
+        .await
+        .map_err(|err| Error::Internal(err.to_string()))
+}
+
 /// Deployed apps can share a parent domain with the panel, so a `SameSite`
-/// cookie is still sent with requests they make. This check stops those.
+/// cookie is still sent with requests they make. This check stops those. They
+/// could not read an answer, but asking already makes the server work.
 async fn refuse_other_sites(request: Request, next: Next) -> Result<Response> {
     let reads = matches!(*request.method(), Method::GET | Method::HEAD);
-    if reads || is_same_origin(request.headers()) {
+    let scheme = match request.extensions().get::<BehindProxy>() {
+        Some(_) => "https",
+        None => "http",
+    };
+    let page = reads && !request.uri().path().starts_with("/api/");
+    let typed = reads
+        && request
+            .headers()
+            .get("sec-fetch-site")
+            .is_some_and(|site| site == "none");
+    if page || typed || is_same_origin(request.headers(), scheme) {
         Ok(next.run(request).await)
     } else {
         Err(Error::Forbidden("This request came from another site."))
     }
 }
 
-fn is_same_origin(headers: &HeaderMap) -> bool {
+fn is_same_origin(headers: &HeaderMap, scheme: &str) -> bool {
     let text = |name| headers.get(name).map(HeaderValue::as_bytes);
     if let Some(site) = text("sec-fetch-site") {
         return site == b"same-origin";
@@ -219,22 +245,33 @@ fn is_same_origin(headers: &HeaderMap) -> bool {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
     let origin = std::str::from_utf8(origin).ok();
     match (origin.and_then(|o| o.split_once("://")), host) {
-        (Some((_, origin_host)), Some(host)) => origin_host.eq_ignore_ascii_case(host),
+        (Some((origin_scheme, origin_host)), Some(host)) => {
+            origin_scheme == scheme && origin_host.eq_ignore_ascii_case(host)
+        }
         _ => false,
     }
 }
 
 async fn security_headers(request: Request, next: Next) -> Response {
+    let private = request.uri().path().starts_with("/api/");
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
+    if private {
+        // Streams come with a weaker one.
+        headers.remove(header::CACHE_CONTROL);
+    }
     for (name, value) in [
         (
             header::CONTENT_SECURITY_POLICY,
-            "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; \
+            "default-src 'self'; object-src 'none'; base-uri 'none'; \
              form-action 'self' https://github.com; frame-ancestors 'none'",
         ),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::REFERRER_POLICY, "no-referrer"),
+        (
+            HeaderName::from_static("cross-origin-resource-policy"),
+            "same-origin",
+        ),
     ] {
         headers.insert(name, HeaderValue::from_static(value));
     }
@@ -275,10 +312,10 @@ mod tests {
                 ],
             ),
             (
-                true,
+                false,
                 &[
-                    ("origin", "http://127.0.0.1:4600"),
-                    ("host", "127.0.0.1:4600"),
+                    ("origin", "http://panel.acme.com"),
+                    ("host", "panel.acme.com"),
                 ],
             ),
             (
@@ -290,7 +327,13 @@ mod tests {
             ),
             (false, &[("origin", "null"), ("host", "panel.acme.com")]),
         ] {
-            assert_eq!(is_same_origin(&headers(pairs)), allowed, "{pairs:?}");
+            let result = is_same_origin(&headers(pairs), "https");
+            assert_eq!(result, allowed, "{pairs:?}");
         }
+        let local = [
+            ("origin", "http://127.0.0.1:4600"),
+            ("host", "127.0.0.1:4600"),
+        ];
+        assert!(is_same_origin(&headers(&local), "http"));
     }
 }

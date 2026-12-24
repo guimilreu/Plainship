@@ -50,10 +50,8 @@ function read(usage: Usage, metric: Metric): Reading {
 }
 
 /** What the full height of the chart means. */
-function scaleOf(readings: (Reading | null)[], metric: Metric): number {
-  const values = readings.map((reading) => reading?.value ?? 0)
-  const highest = Math.max(0, ...values)
-  const limit = Math.max(0, ...readings.map((reading) => reading?.limit ?? 0))
+function scaleOf(readings: (Reading | null)[], limit: number, metric: Metric): number {
+  const highest = Math.max(0, ...readings.map((reading) => reading?.value ?? 0))
   if (limit === 0) return Math.max(highest * 1.1, 100 * 1024)
   // Most apps use little CPU, and would look the same as one that is off.
   return metric === 'cpu' ? Math.min(limit, Math.max(highest * 1.1, limit / 5)) : limit
@@ -82,8 +80,8 @@ export function UsagePanel({ app, usage, pose, children }: Props) {
     })
     const isNow = at === null
     if (isNow && usage) readings[columns - 1] = read(usage, metric)
-    const scale = scaleOf(readings, metric)
     const limit = Math.max(0, ...readings.map((reading) => reading?.limit ?? 0))
+    const scale = scaleOf(readings, limit, metric)
     const columnOf = (at: number) =>
       Math.min(columns - 1, Math.max(0, Math.floor((at - from) / part)))
     // The first one of each column, which is where to look for the cause.

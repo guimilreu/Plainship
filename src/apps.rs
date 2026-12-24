@@ -9,12 +9,14 @@ use std::{
     time::Duration,
 };
 
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::{
     sync::{Notify, OwnedMutexGuard},
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 
 use self::data::Kind;
 use crate::{
@@ -156,6 +158,9 @@ pub struct Apps {
     /// Containers that Plainship is stopping, so that it does not look like a
     /// crash.
     ending: Arc<Mutex<HashSet<String>>>,
+    /// Canceled once the panel cleaned up after its last run. Nothing else may
+    /// touch the containers before that.
+    ready: CancellationToken,
     /// Wakes the monitor when something changed that Docker does not report.
     pub changed: Arc<Notify>,
 }
@@ -182,6 +187,7 @@ impl Apps {
             active: Arc::default(),
             pushes: Arc::default(),
             ending: Arc::default(),
+            ready: CancellationToken::new(),
             changed: Arc::default(),
         })
     }
@@ -231,11 +237,15 @@ impl Apps {
 
     /// The deploy whose container is the app, for every app that has one.
     pub async fn current_deploys(&self) -> Result<HashMap<i64, Deploy>> {
+        self.current_deploys_at(i64::MAX).await
+    }
+
+    pub async fn current_deploys_at(&self, at: i64) -> Result<HashMap<i64, Deploy>> {
         self.deploys_by_app(
             "SELECT * FROM deploys WHERE id IN
-             (SELECT max(id) FROM deploys WHERE status = 'succeeded' AND started_at <= ?
+             (SELECT max(id) FROM deploys WHERE status = 'succeeded' AND finished_at <= ?
               GROUP BY app_id)",
-            i64::MAX,
+            at,
         )
         .await
     }
@@ -341,7 +351,7 @@ impl Apps {
             .filter(|path| !path.is_empty());
         let repo = Repo {
             name: source.repo.clone(),
-            installation_id: source.installation_id,
+            connected: source.installation_id.is_some(),
         };
         source.branch = source.branch.trim().to_owned();
         if source.branch.is_empty() {
@@ -357,7 +367,8 @@ impl Apps {
         // container exit and report a crash.
         self.set_stopped(app, true).await?;
         let stopped = async {
-            self.proxy.sync().await?;
+            // Without the proxy there are no visitors to send elsewhere.
+            let _ = self.proxy.sync().await;
             if let Some(container) = self.container(app.id).await? {
                 self.end(&container).await?;
             }
@@ -366,7 +377,8 @@ impl Apps {
         .await;
         if stopped.is_err() {
             self.set_stopped(app, false).await?;
-            self.proxy.sync().await?;
+            let _ = self.bring_back(app).await;
+            let _ = self.proxy.sync().await;
         }
         self.changed.notify_one();
         stopped
@@ -374,7 +386,6 @@ impl Apps {
 
     pub async fn delete(&self, app: &App) -> Result<()> {
         let _guard = self.lock(app).await?;
-        self.refuse_during_backup(app).await?;
         // Otherwise its end would look like a crash.
         self.set_stopped(app, true).await?;
         self.remove_containers(|c| c.app_id == app.id).await?;
@@ -387,7 +398,14 @@ impl Apps {
             .bind(app.id)
             .fetch_all(&self.db)
             .await?;
-        self.remove_images(&deploys, &HashSet::new()).await?;
+        let forgotten = async {
+            self.remove_images(&deploys, &HashSet::new()).await?;
+            self.remove_unknown_images(app).await
+        };
+        if let Err(err) = forgotten.await {
+            // Its data is already gone, so there is no way back from here.
+            eprintln!("error: could not remove the images of {}: {err}", app.name);
+        }
         for deploy in &deploys {
             self.journals.remove(deploy.id);
         }
@@ -395,6 +413,7 @@ impl Apps {
             .bind(app.id)
             .execute(&self.db)
             .await?;
+        self.locks.lock().unwrap().remove(&app.id);
         self.changed.notify_one();
         // The app is gone either way, and the proxy keeps trying.
         let _ = self.proxy.sync().await;
@@ -525,17 +544,25 @@ impl Apps {
 
     pub async fn set_panel_domain(&self, domain: Option<&str>) -> Result<()> {
         let domain = domain.map(normalize_domain).transpose()?;
-        if self.panel_domain().await? == domain {
-            return Ok(());
+        if self.panel_domain().await? != domain {
+            if let Some(domain) = &domain {
+                self.insert_domain(None, domain).await?;
+            }
+            sqlx::query("DELETE FROM domains WHERE app_id IS NULL AND name IS NOT ?")
+                .bind(&domain)
+                .execute(&self.db)
+                .await?;
         }
+        let synced = self.proxy.sync().await;
         if let Some(domain) = &domain {
-            self.insert_domain(None, domain).await?;
+            self.github.move_to(domain).await.map_err(|err| {
+                Error::Internal(format!(
+                    "The domain was saved, but GitHub still sends pushes to the old one. Save it \
+                     again to tell GitHub. {err}"
+                ))
+            })?;
         }
-        sqlx::query("DELETE FROM domains WHERE app_id IS NULL AND name IS NOT ?")
-            .bind(domain)
-            .execute(&self.db)
-            .await?;
-        self.proxy.sync().await
+        synced
     }
 
     async fn insert_domain(&self, app_id: Option<i64>, domain: &str) -> Result<()> {
@@ -552,11 +579,25 @@ impl Apps {
         Ok(())
     }
 
-    /// Cleans up after a panel that stopped in the middle of something.
+    /// Cleans up after a panel that stopped in the middle of something. Only
+    /// what can work a moment later is an error. What someone has to repair
+    /// must not keep the other apps waiting.
     pub async fn recover(&self) -> Result<()> {
         // Reading the containers first means that nothing changes when Docker
         // is not available, and the next attempt still finds the work to do.
         let containers = self.engine.containers().await?;
+        // An older copy of the database, after `revert`, does not know the last
+        // containers, and new ones cannot have the same numbers.
+        for (table, last) in [
+            ("deploys", containers.iter().map(|c| c.deploy_id).max()),
+            ("apps", containers.iter().map(|c| c.app_id).max()),
+        ] {
+            sqlx::query("UPDATE sqlite_sequence SET seq = ?1 WHERE name = ?2 AND seq < ?1")
+                .bind(last.unwrap_or(0))
+                .bind(table)
+                .execute(&self.db)
+                .await?;
+        }
         sqlx::query(
             "UPDATE deploys SET status = 'failed', finished_at = ?,
              error = 'Plainship stopped during this deploy.' WHERE status = 'active'",
@@ -573,20 +614,42 @@ impl Apps {
         .bind(now())
         .execute(&self.db)
         .await?;
-        self.engine.clean_up(None).await?;
+        go_on("clean up", self.engine.clean_up(None).await)?;
         // A build nobody waits for anymore.
-        self.engine.stop_builder().await?;
+        go_on("stop the builder", self.engine.stop_builder().await)?;
         // Visitors must not be on a container that is about to go. If this
         // fails the panel shows why, and nobody is being served anyway.
         let _ = self.proxy.sync().await;
+        let apps = self.list().await?;
         let current = self.current_deploys().await?;
-        for container in containers {
-            let wanted = current.get(&container.app_id).map(|deploy| deploy.id);
-            if wanted != Some(container.deploy_id) {
-                self.engine.remove(&container.id).await?;
-            } else if container.paused {
-                self.engine.resume(&container.id).await?;
+        let is_current =
+            |c: &Container| current.get(&c.app_id).is_some_and(|d| d.id == c.deploy_id);
+        // Apps whose version is gone, while another one is still there. It
+        // stays until the right one runs again.
+        let lost: Vec<App> = apps
+            .iter()
+            .filter(|app| {
+                let mut own = containers.iter().filter(|c| c.app_id == app.id).peekable();
+                !app.stopped
+                    && current.contains_key(&app.id)
+                    && own.peek().is_some()
+                    && !own.any(is_current)
+            })
+            .cloned()
+            .collect();
+        let (kept, leftover): (Vec<_>, Vec<_>) = containers
+            .into_iter()
+            .partition(|c| is_current(c) || lost.iter().any(|app| app.id == c.app_id));
+        for container in kept.iter().filter(|c| c.paused) {
+            go_on("resume an app", self.engine.resume(&container.id).await)?;
+        }
+        let removed = join_all(leftover.iter().map(|c| self.retire(c))).await;
+        let mut stuck = HashSet::new();
+        for (container, result) in leftover.iter().zip(removed) {
+            if result.is_err() {
+                stuck.insert(container.app_id);
             }
+            go_on("remove an old container", result)?;
         }
         let unfinished: Vec<i64> = sqlx::query_scalar(
             "SELECT DISTINCT deploy_id FROM volumes WHERE deploy_id IS NOT NULL",
@@ -594,25 +657,56 @@ impl Apps {
         .fetch_all(&self.db)
         .await?;
         for deploy_id in unfinished {
-            self.give_back_folders(deploy_id).await?;
+            go_on("remove data", self.give_back_folders(deploy_id).await)?;
         }
-        // One that was stopped for a new version that never came.
-        for app in self.list().await? {
-            if let Err(err) = self.bring_back(&app).await {
+        // One that was stopped for a new version that never came. Unless that
+        // version may still be using the same data.
+        for app in apps.iter().filter(|app| !stuck.contains(&app.id)) {
+            let started = self.bring_back(app).await;
+            go_on(&format!("start {} again", app.name), started)?;
+        }
+        self.ready.cancel();
+        for app in lost {
+            if let Err(err) = self.restart(&app).await {
                 eprintln!("error: could not start {} again: {err}", app.name);
             }
         }
+        let pushed: Vec<i64> = self.pushes.lock().unwrap().iter().copied().collect();
+        for app in apps.iter().filter(|app| pushed.contains(&app.id)) {
+            self.deploy_pushed(&app.name).await;
+        }
         Ok(())
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.is_cancelled()
+    }
+
+    /// Waits until the panel cleaned up after its last run.
+    pub async fn wait_until_ready(&self) -> Result<()> {
+        let ready = timeout(LOCK_TIMEOUT, self.ready.cancelled()).await;
+        ready.map_err(|_| {
+            Error::Conflict(
+                "Plainship just started, and is still looking at the apps. Try again in a moment."
+                    .into(),
+            )
+        })
     }
 
     async fn remove_containers(&self, matches: impl Fn(&Container) -> bool) -> Result<()> {
         for container in self.engine.containers().await? {
             if matches(&container) {
-                self.end(&container).await?;
-                self.engine.remove(&container.id).await?;
-                self.ending.lock().unwrap().remove(&container.id);
+                self.retire(&container).await?;
             }
         }
+        Ok(())
+    }
+
+    /// Lets a container finish what it is doing, and removes it.
+    async fn retire(&self, container: &Container) -> Result<()> {
+        self.end(container).await?;
+        self.engine.remove(&container.id).await?;
+        self.ending.lock().unwrap().remove(&container.id);
         Ok(())
     }
 
@@ -657,13 +751,14 @@ impl Apps {
 
     /// Refuses at once during a deploy, which can take minutes. Anything else
     /// is short, like the old version shutting down, so it waits its turn.
-    async fn lock(&self, app: &App) -> Result<OwnedMutexGuard<()>> {
+    pub async fn lock(&self, app: &App) -> Result<OwnedMutexGuard<()>> {
         let busy = || {
             Error::Conflict(format!(
                 "{} is busy with another operation. Try again when it finishes.",
                 app.name
             ))
         };
+        self.wait_until_ready().await?;
         let deploying: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM deploys WHERE app_id = ? AND status = 'active')",
         )
@@ -680,9 +775,12 @@ impl Apps {
             .entry(app.id)
             .or_default()
             .clone();
-        timeout(LOCK_TIMEOUT, lock.lock_owned())
+        let guard = timeout(LOCK_TIMEOUT, lock.lock_owned())
             .await
-            .map_err(|_| busy())
+            .map_err(|_| busy())?;
+        // Any of them can stop or change what is being copied.
+        self.refuse_during_backup(app).await?;
+        Ok(guard)
     }
 
     fn set_step(&self, app: &App, step: Step) {
@@ -703,7 +801,7 @@ impl Settings {
             .is_some_and(|cpu| !(100..=256_000).contains(&cpu))
         {
             return Err(Error::Invalid(
-                "Give the app at least a tenth of a CPU core.".into(),
+                "Give the app from a tenth of a CPU core to 256 cores.".into(),
             ));
         }
         if self.port.is_some_and(|port| !(1..=65_535).contains(&port)) {
@@ -728,7 +826,7 @@ fn valid_memory(memory_mb: i64) -> Result<()> {
         Ok(())
     } else {
         Err(Error::Invalid(format!(
-            "Give the app at least {MIN_MEMORY_MB} MB of memory."
+            "Give the app from {MIN_MEMORY_MB} to {MAX_MEMORY_MB} MB of memory."
         )))
     }
 }
@@ -752,8 +850,13 @@ fn validate_env(variables: &[Variable]) -> Result<()> {
         if !seen.insert(key) {
             return Err(Error::Invalid(format!("{key} is there twice.")));
         }
-        if value.len() > MAX_ENV_VALUE || value.contains('\0') {
+        if value.len() > MAX_ENV_VALUE {
             return Err(Error::Invalid(format!("The value of {key} is too long.")));
+        }
+        if value.contains('\0') {
+            return Err(Error::Invalid(format!(
+                "The value of {key} has a character that no program can receive."
+            )));
         }
     }
     Ok(())
@@ -777,6 +880,17 @@ fn normalize_path(path: &str) -> Result<String> {
     }
 }
 
+/// Reports what did not work, unless trying everything again can help.
+fn go_on(what: &str, result: Result<()>) -> Result<()> {
+    match result {
+        Err(err) if !err.is_temporary() => {
+            eprintln!("error: could not {what}: {err}");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 fn taken(name: &str) -> Error {
     Error::Conflict(format!("You already have an app called {name}."))
 }
@@ -785,7 +899,7 @@ fn env_context(app: &App, key: &str) -> String {
     format!("env/{}/{key}", app.id)
 }
 
-fn refuse_database(app: &App) -> Result<()> {
+pub fn refuse_database(app: &App) -> Result<()> {
     if app.kind == Kind::App {
         Ok(())
     } else {

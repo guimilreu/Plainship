@@ -1,11 +1,17 @@
 import {
+  CheckIcon,
   CubeIcon,
   DatabaseIcon,
   GithubLogoIcon,
   GlobeSimpleIcon,
+  HourglassIcon,
   LightningIcon,
+  ProhibitIcon,
   StackIcon,
+  WarningIcon,
+  XIcon,
 } from '@phosphor-icons/react'
+import type { ReactNode } from 'react'
 import type { AppStatus, Deploy, State, Step } from './api'
 import type { Pose } from './panel'
 
@@ -65,6 +71,15 @@ export function StateLabel({ state }: { state: State }) {
   )
 }
 
+/** How a deploy or a backup ended. */
+export const MARKS: Record<Deploy['status'] | 'untrusted', ReactNode> = {
+  active: <HourglassIcon weight="bold" />,
+  succeeded: <CheckIcon weight="bold" />,
+  untrusted: <WarningIcon weight="bold" />,
+  failed: <XIcon weight="bold" />,
+  canceled: <ProhibitIcon weight="bold" />,
+}
+
 const ICONS = [
   { match: /postgres|mysql|maria|mongo/, icon: DatabaseIcon },
   { match: /redis|valkey|memcached/, icon: StackIcon },
@@ -97,6 +112,10 @@ export function about({ kind, image }: AppStatus): string {
   const version = /:(\d+)/.exec(image)?.[1] ?? ''
   return `${{ postgres: 'PostgreSQL', redis: 'Redis' }[kind]} ${version}`
 }
+
+/** What runs now, or would run if it was started. */
+export const running = (app: AppStatus) =>
+  app.repo && app.current ? versionOf(app.current) : about(app)
 
 /** What a version is, for a person: its commit, or its image. */
 export const versionOf = (deploy: Deploy) =>

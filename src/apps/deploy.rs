@@ -15,12 +15,13 @@ use super::{
     no_port, normalize_image, refuse_database,
 };
 use crate::{
-    builder,
+    builder::{self, without_colors},
     db::now,
     docker::{Folder, Spec},
     error::{Error, Result},
     github::Repo,
     journal::Journal,
+    logs::parse_time,
     proxy::container_name,
 };
 
@@ -35,6 +36,8 @@ const DEFAULT_PORT: i64 = 3000;
 /// Versions that can come back at once, because their image is still here.
 const KEPT_IMAGES: usize = 5;
 const KEPT_DEPLOYS: i64 = 50;
+/// How long to wait before trying again what has to work in the end.
+const RETRY: Duration = Duration::from_secs(5);
 
 enum Work {
     /// Download this image, even if there is one with the same name here.
@@ -50,8 +53,10 @@ enum Data {
     Current,
     /// What a backup has.
     Backup(Box<Backup>),
-    /// What was there before the last restore.
-    Before,
+    /// What another data replaced at this moment.
+    Before(i64),
+    /// What it has, in other folders.
+    Folders(Vec<String>),
 }
 
 /// A deploy in progress, and the way to end it.
@@ -98,6 +103,39 @@ impl Apps {
         self.begin(guard, app, work).await
     }
 
+    /// Does what the last deploy wanted to do and could not.
+    pub async fn retry(&self, app: &App) -> Result<()> {
+        let last = self.latest_deploys(i64::MAX).await?.remove(&app.id);
+        let last = last
+            .filter(|last| matches!(last.status.as_str(), "failed" | "canceled"))
+            .ok_or_else(|| Error::Conflict("The last deploy did not fail.".into()))?;
+        match last.kind.as_str() {
+            // What was pushed since then may be the correction.
+            "deploy" if app.repo.is_some() => self.deploy(app, None).await,
+            "deploy" => {
+                let guard = self.lock(app).await?;
+                self.begin(guard, app, Work::Pull(last.image)).await
+            }
+            "rollback" => {
+                let wanted: Option<i64> = sqlx::query_scalar(
+                    "SELECT max(id) FROM deploys WHERE app_id = ? AND status = 'succeeded'
+                     AND image = ? AND commit_sha IS ?",
+                )
+                .bind(app.id)
+                .bind(&last.image)
+                .bind(&last.commit_sha)
+                .fetch_one(&self.db)
+                .await?;
+                // There is no deploy with this number, and it says so.
+                self.roll_back(app, wanted.unwrap_or(0)).await
+            }
+            "restart" => self.restart(app).await,
+            _ => Err(Error::Conflict(
+                "Choose the data again in the backups of this app.".into(),
+            )),
+        }
+    }
+
     /// Goes back to the version of an earlier deploy, with the variables and
     /// limits of today.
     pub async fn roll_back(&self, app: &App, deploy_id: i64) -> Result<()> {
@@ -109,16 +147,22 @@ impl Apps {
         .bind(app.id)
         .fetch_optional(&self.db)
         .await?;
-        let deploy = found.ok_or_else(|| {
-            Error::NotFound("That version is not on the server anymore.".to_owned())
-        })?;
+        let gone = || Error::NotFound("That version is not on the server anymore.".to_owned());
+        let deploy = found.ok_or_else(gone)?;
+        // Its name may point to another version by now. Code can be built again.
+        if let Some(id) = &deploy.image_id
+            && app.repo.is_none()
+            && self.engine.image_id(id).await?.is_none()
+        {
+            return Err(gone());
+        }
         let guard = self.lock(app).await?;
         self.begin(guard, app, Work::Repeat(Box::new(deploy), Data::Current))
             .await
     }
 
     /// Replaces the data of an app with what a backup has. The current data
-    /// stays for a few days, and `undo_restore` brings it back.
+    /// stays for a few days, and `undo_restore` can bring it back.
     pub async fn restore(&self, app: &App, backup: Backup) -> Result<()> {
         if !backup.key.ends_with(app.kind.extension()) {
             return Err(Error::Invalid(
@@ -134,13 +178,24 @@ impl Apps {
         self.change_data(app, Data::Backup(Box::new(backup))).await
     }
 
-    pub async fn undo_restore(&self, app: &App) -> Result<()> {
-        self.change_data(app, Data::Before).await
+    /// Switches to the data that was replaced at a moment.
+    pub async fn undo_restore(&self, app: &App, replaced_at: i64) -> Result<()> {
+        self.change_data(app, Data::Before(replaced_at)).await
+    }
+
+    pub(super) async fn deploy_folders(
+        &self,
+        guard: OwnedMutexGuard<()>,
+        app: &App,
+        current: Deploy,
+        paths: Vec<String>,
+    ) -> Result<()> {
+        let work = Work::Repeat(Box::new(current), Data::Folders(paths));
+        self.begin(guard, app, work).await
     }
 
     async fn change_data(&self, app: &App, data: Data) -> Result<()> {
         let guard = self.lock(app).await?;
-        self.refuse_during_backup(app).await?;
         let current = self.current_deploys().await?.remove(&app.id);
         let current = current
             .ok_or_else(|| Error::Conflict(format!("{} has to run once before that.", app.name)))?;
@@ -161,6 +216,7 @@ impl Apps {
 
     /// Deploys the apps that follow a branch that just changed.
     pub async fn pushed(&self, repo: &str, branch: &str) -> Result<()> {
+        self.follow_new_name(repo).await?;
         // GitHub ignores case in names of repositories, but not of branches.
         let apps: Vec<App> = sqlx::query_as(
             "SELECT * FROM apps WHERE repo = ? COLLATE NOCASE AND branch = ?
@@ -188,10 +244,38 @@ impl Apps {
         Ok(())
     }
 
+    /// Finds the apps of a repository that has another name on GitHub now.
+    async fn follow_new_name(&self, new: &str) -> Result<()> {
+        let known: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT repo FROM apps WHERE repo IS NOT NULL AND installation_id IS NOT NULL",
+        )
+        .fetch_all(&self.db)
+        .await?;
+        if known.iter().any(|name| name.eq_ignore_ascii_case(new)) {
+            return Ok(());
+        }
+        for name in known {
+            let repo = Repo {
+                name,
+                connected: true,
+            };
+            // It may be gone, or not be for the app of this server anymore.
+            let current = self.github.current_name(&repo).await;
+            if current.is_ok_and(|current| current.eq_ignore_ascii_case(new)) {
+                sqlx::query("UPDATE apps SET repo = ? WHERE repo = ?")
+                    .bind(new)
+                    .bind(&repo.name)
+                    .execute(&self.db)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Deploys what was pushed while the app was busy, if anything was.
     ///
     /// Boxed because it starts a deploy, and a deploy ends by calling it.
-    fn deploy_pushed<'a>(&'a self, name: &'a str) -> BoxFuture<'a, ()> {
+    pub fn deploy_pushed<'a>(&'a self, name: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             // The app may have been deleted or changed in the meantime.
             let Ok(app) = self.get(name).await else {
@@ -219,10 +303,10 @@ impl Apps {
                 let current = self.current_deploys().await?.remove(&app.id);
                 let same = current.is_none_or(|current| current.id == from.id);
                 let kind = match data {
-                    Data::Current if same => "restart",
-                    Data::Current => "rollback",
+                    Data::Current if !same => "rollback",
+                    Data::Current | Data::Folders(_) => "restart",
                     Data::Backup(_) => "restore",
-                    Data::Before => "undo",
+                    Data::Before(_) => "undo",
                 };
                 (kind, from.image.as_str(), Some(from))
             }
@@ -254,10 +338,8 @@ impl Apps {
                 result = apps.replace(&app, &deploy, work) => Some(result),
                 () = cancel.cancelled() => None,
             };
-            let succeeded = matches!(outcome, Some(Ok(())));
-            if let Err(err) = apps.finish(&app, &deploy, outcome).await {
-                eprintln!("error: could not record deploy {}: {err}", deploy.id);
-            }
+            let succeeded = matches!(outcome, Some(Ok(_)));
+            apps.finish(&app, &deploy, outcome).await;
             apps.active.lock().unwrap().remove(&app.id);
             apps.steps.lock().unwrap().remove(&app.id);
             drop(guard);
@@ -274,8 +356,8 @@ impl Apps {
     }
 
     /// Starts the new version. The old one goes away only after the new one
-    /// proved that it works.
-    async fn replace(&self, app: &App, deploy: &Deploy, work: Work) -> Result<()> {
+    /// proved that it works. Returns the folders that it uses.
+    async fn replace(&self, app: &App, deploy: &Deploy, work: Work) -> Result<Vec<Folder>> {
         let env = self.env(app).await?;
         let secrets = env.iter().map(|variable| variable.value.clone()).collect();
         let journal = self
@@ -284,7 +366,7 @@ impl Apps {
             .map_err(|err| Error::Internal(format!("Could not write the deploy log: {err}")))?;
         let result = self.try_replace(app, deploy, work, env, &journal).await;
         match &result {
-            Ok(()) => journal.write("This version is running"),
+            Ok(_) => journal.write("This version is running"),
             Err(err) => journal.write(&err.to_string()),
         }
         result
@@ -297,12 +379,13 @@ impl Apps {
         work: Work,
         mut env: Vec<Variable>,
         journal: &Journal,
-    ) -> Result<()> {
+    ) -> Result<Vec<Folder>> {
         let (work, data) = match work {
             Work::Repeat(from, data) => (Work::Repeat(from, Data::Current), data),
             work => (work, Data::Current),
         };
         let image = self.image(app, deploy, work, &env, journal).await?;
+        let mut new = Vec::new();
         let folders = match data {
             Data::Current => self.folders(app.id).await?,
             Data::Backup(backup) => {
@@ -310,16 +393,26 @@ impl Apps {
                 self.restore_into_new(app, deploy, &image, &backup, journal)
                     .await?
             }
-            Data::Before => self.take_retired(app, deploy).await?,
+            Data::Before(at) => self.take_retired(app, deploy, at).await?,
+            Data::Folders(paths) => {
+                let (folders, empty) = self.change_folders(app, deploy, paths).await?;
+                new = empty;
+                folders
+            }
         };
         self.set_step(app, Step::Starting);
-        let mut port = app.port;
-        if port.is_none() {
-            port = self.engine.exposed_port(&image).await?;
-        }
-        if app.repo.is_some() {
-            port = port.or(Some(DEFAULT_PORT));
-        }
+        let port = match (app.port, &app.repo) {
+            (Some(port), _) => Some(port),
+            (None, None) => self.engine.exposed_port(&image).await?,
+            // An app built from code listens where PORT says.
+            (None, Some(_)) => match chosen_port(&env) {
+                Some(port) => Some(port),
+                None => {
+                    let exposed = self.engine.exposed_port(&image).await?;
+                    exposed.or(Some(DEFAULT_PORT))
+                }
+            },
+        };
         sqlx::query("UPDATE deploys SET port = ? WHERE id = ?")
             .bind(port)
             .bind(deploy.id)
@@ -336,7 +429,9 @@ impl Apps {
                 value: port.to_string(),
             });
         }
+        self.refuse_without_data(app, &folders).await?;
         self.make_room(app, &folders, journal).await?;
+        self.copy_files(app, deploy, &image, &new, journal).await?;
         journal.write("Starting the new version");
         let id = self
             .engine
@@ -360,11 +455,11 @@ impl Apps {
         if checked.is_err() {
             // The reason is usually in what it printed before it ended.
             for line in self.engine.last_logs(&id).await.unwrap_or_default() {
-                journal.write(&format!("> {}", line.text));
+                let at = parse_time(&line.at).map_or_else(now, |at| at / 1_000_000_000);
+                journal.write_at(at, &format!("> {}", without_colors(&line.text)));
             }
-            self.engine.remove(&id).await?;
         }
-        checked
+        checked.map(|()| folders)
     }
 
     /// Two versions that write to the same files would damage them, so the old
@@ -373,9 +468,15 @@ impl Apps {
         if folders.is_empty() {
             return Ok(());
         }
-        if let Some(container) = self.container(app.id).await?.filter(|c| c.running) {
+        // One that keeps crashing is not running right now, and Docker would
+        // start it again at any moment.
+        let mut containers = self.engine.containers().await?;
+        containers.retain(|container| container.app_id == app.id);
+        if !containers.is_empty() {
             journal.write("Stopping the current version, because it uses the same data");
-            self.end(&container).await?;
+        }
+        for container in &containers {
+            self.end(container).await?;
         }
         Ok(())
     }
@@ -442,7 +543,13 @@ impl Apps {
     async fn pull(&self, app: &App, image: &str, journal: &Journal) -> Result<()> {
         self.set_step(app, Step::Downloading);
         journal.write(&format!("Downloading {image}"));
-        self.engine.pull(image).await
+        if let Some(problem) = self.engine.pull(image).await? {
+            journal.write(&format!(
+                "Using the image that is already on this server, because the download failed: \
+                 {problem}"
+            ));
+        }
+        Ok(())
     }
 
     /// Builds a commit, or the last one, and returns the name of the image.
@@ -456,7 +563,7 @@ impl Apps {
     ) -> Result<String> {
         let repo = Repo {
             name: app.repo.clone().unwrap_or_default(),
-            installation_id: app.installation_id,
+            connected: app.installation_id.is_some(),
         };
         self.set_step(app, Step::Queued);
         let turn = self.builder.turn().await?;
@@ -561,19 +668,43 @@ impl Apps {
         }
     }
 
-    /// `outcome` is `None` when the deploy was canceled.
-    async fn finish(&self, app: &App, deploy: &Deploy, outcome: Option<Result<()>>) -> Result<()> {
+    /// `outcome` is `None` when the deploy was canceled. This has to work in
+    /// the end, or the app would look like it is deploying forever.
+    async fn finish(&self, app: &App, deploy: &Deploy, outcome: Option<Result<Vec<Folder>>>) {
         let (status, error) = match &outcome {
-            Some(Ok(())) => ("succeeded", None),
+            Some(Ok(_)) => ("succeeded", None),
             Some(Err(err)) => ("failed", Some(err.to_string())),
             None => ("canceled", Some("The deploy was canceled.".to_owned())),
         };
         // Before the status says that it ended, or what was running before would
         // look like it crashed.
-        let cleaned = match status {
-            "succeeded" => Ok(()),
-            _ => self.go_back(app, deploy).await,
-        };
+        while status != "succeeded"
+            && let Err(err) = self.go_back(app, deploy).await
+        {
+            eprintln!("error: could not undo deploy {}: {err}", deploy.id);
+            if !err.is_temporary() {
+                break;
+            }
+            sleep(RETRY).await;
+        }
+        let folders = outcome.and_then(Result::ok).unwrap_or_default();
+        while let Err(err) = self
+            .record(app, deploy, status, error.as_deref(), &folders)
+            .await
+        {
+            eprintln!("error: could not record deploy {}: {err}", deploy.id);
+            sleep(RETRY).await;
+        }
+    }
+
+    async fn record(
+        &self,
+        app: &App,
+        deploy: &Deploy,
+        status: &str,
+        error: Option<&str>,
+        folders: &[Folder],
+    ) -> Result<()> {
         let mut tx = self.db.begin().await?;
         sqlx::query("UPDATE deploys SET status = ?, error = ?, finished_at = ? WHERE id = ?")
             .bind(status)
@@ -591,15 +722,17 @@ impl Apps {
             .bind(app.id)
             .execute(&mut *tx)
             .await?;
-            // The folders that it brought are now the ones in use.
+            // The folders that it uses are now the ones of the app.
+            let names: Vec<_> = folders.iter().map(|folder| &folder.name).collect();
+            let names =
+                serde_json::to_string(&names).map_err(|err| Error::Internal(err.to_string()))?;
             sqlx::query(
-                "UPDATE volumes SET retired_at = ?1 WHERE app_id = ?2 AND deploy_id IS NULL
-                 AND retired_at IS NULL
-                 AND path IN (SELECT path FROM volumes WHERE deploy_id = ?3)",
+                "UPDATE volumes SET retired_at = ? WHERE app_id = ? AND deploy_id IS NULL
+                 AND retired_at IS NULL AND name NOT IN (SELECT value FROM json_each(?))",
             )
             .bind(now())
             .bind(app.id)
-            .bind(deploy.id)
+            .bind(names)
             .execute(&mut *tx)
             .await?;
             sqlx::query(
@@ -610,7 +743,7 @@ impl Apps {
             .await?;
         }
         tx.commit().await?;
-        cleaned
+        Ok(())
     }
 
     /// Leaves everything as it was before a deploy that did not work.
@@ -625,12 +758,14 @@ impl Apps {
     /// Removes the versions that `deploy_id` replaced, once visitors are
     /// going to the new one.
     async fn retire_before(&self, app: &App, deploy_id: i64) {
-        while let Err(err) = self.proxy.sync().await {
+        while self.has_visitors(app).await
+            && let Err(err) = self.proxy.sync().await
+        {
             eprintln!("error: visitors still go to the old {}: {err}", app.name);
-            sleep(Duration::from_secs(5)).await;
+            sleep(RETRY).await;
         }
         let result = async {
-            if !self.domains(app).await?.is_empty() {
+            if self.has_visitors(app).await {
                 sleep(DRAIN).await;
             }
             self.remove_containers(|c| c.app_id == app.id && c.deploy_id < deploy_id)
@@ -640,6 +775,11 @@ impl Apps {
             // The next deploy, or the next start of the panel, removes them.
             eprintln!("error: could not remove the old {}: {err}", app.name);
         }
+    }
+
+    /// Whether anyone can reach the app through the proxy.
+    async fn has_visitors(&self, app: &App) -> bool {
+        !matches!(self.domains(app).await, Ok(domains) if domains.is_empty())
     }
 
     /// Frees the space of versions that are too old to go back to.
@@ -676,7 +816,32 @@ impl Apps {
                 kept.extend(deploy.image_id.clone());
             }
         }
-        self.remove_images(&deploys, &kept).await
+        self.remove_images(&deploys, &kept).await?;
+        self.remove_unknown_images(app).await
+    }
+
+    /// Removes images of deploys that were canceled while Docker stored them.
+    pub(super) async fn remove_unknown_images(&self, app: &App) -> Result<()> {
+        for name in self.engine.built_images(&app.name).await? {
+            let Some(id) = name
+                .rsplit(':')
+                .next()
+                .and_then(|id| id.parse::<i64>().ok())
+            else {
+                continue;
+            };
+            let known: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM deploys
+                 WHERE id = ? AND (status = 'active' OR image_id IS NOT NULL))",
+            )
+            .bind(id)
+            .fetch_one(&self.db)
+            .await?;
+            if !known {
+                self.engine.remove_image(&name).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Removes the images of these deploys, except the ones in `kept`, in use
@@ -699,7 +864,18 @@ impl Apps {
             .bind(deploy.app_id)
             .fetch_one(&self.db)
             .await?;
-            if !shared && self.engine.remove_image(id).await? {
+            if shared {
+                continue;
+            }
+            for same in deploys {
+                // The name may belong to a newer image by now.
+                if same.image_id.as_ref() == Some(id)
+                    && self.engine.image_id(&same.image).await?.as_ref() == Some(id)
+                {
+                    self.engine.remove_image(&same.image).await?;
+                }
+            }
+            if self.engine.remove_image(id).await? {
                 sqlx::query("UPDATE deploys SET image_id = NULL, own_image = 0 WHERE image_id = ?")
                     .bind(id)
                     .execute(&self.db)
@@ -708,4 +884,11 @@ impl Apps {
         }
         Ok(())
     }
+}
+
+/// The port that the variables of an app choose.
+fn chosen_port(env: &[Variable]) -> Option<i64> {
+    let port = env.iter().find(|variable| variable.key == "PORT")?;
+    let port = port.value.trim().parse().ok()?;
+    (1..=65_535).contains(&port).then_some(port)
 }

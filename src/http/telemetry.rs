@@ -17,7 +17,7 @@ use crate::{
     db::now,
     error::{Error, Result},
     history,
-    logs::{Line, Retention, Search},
+    logs::{Page, Retention, Search},
     metrics::{Point, SERVER},
     monitor::Overview,
 };
@@ -94,8 +94,13 @@ pub async fn app_usage(
 
 async fn series(panel: &Panel, target: i64, period: &Period) -> Result<Json<Vec<Point>>> {
     let Period { from, to, points } = *period;
-    if !(1..=MAX_POINTS).contains(&points) || from < 0 || to > now() + 86_400 || to - from < points
-    {
+    let is_valid = (1..=MAX_POINTS).contains(&points)
+        && from >= 0
+        && to.saturating_sub(from) >= points
+        // A chart ends with a whole column, and part of it is still to come.
+        // The clock of the browser can be wrong too.
+        && to <= now() + 86_400 + (to - from) / points;
+    if !is_valid {
         return Err(Error::Invalid("That is not a period.".into()));
     }
     let metrics = &panel.monitor.metrics;
@@ -139,7 +144,7 @@ pub async fn logs(
     State(panel): State<Arc<Panel>>,
     Path(name): Path<String>,
     Query(search): Query<Search>,
-) -> Result<Json<Vec<Line>>> {
+) -> Result<Json<Page>> {
     let app = panel.apps.get(&name).await?;
     Ok(Json(panel.logs.search(app.id, &search).await?))
 }

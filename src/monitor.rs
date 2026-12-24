@@ -23,6 +23,8 @@ use crate::{
 /// An app that crashes in a loop is "running" for a moment between crashes.
 /// It counts as recovered only after staying up for this long.
 const RECOVERY_SECONDS: i64 = 10;
+/// How long a process can take to end after it ran out of memory.
+const OOM_SECONDS: i64 = 10;
 const REFRESH: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, sqlx::Type)]
@@ -64,7 +66,10 @@ pub struct AppStatus {
     pub step: Option<Step>,
     pub usage: Option<Usage>,
     pub last_crash: Option<Crash>,
+    /// The last deploy, however it ended.
     pub deploy: Option<Deploy>,
+    /// The deploy of the version that runs.
+    pub current: Option<Deploy>,
     pub domains: Vec<String>,
     /// Where it keeps data that outlives its containers.
     pub folders: Vec<String>,
@@ -86,6 +91,13 @@ pub struct Overview {
     pub apps: Vec<AppStatus>,
 }
 
+/// How a container ended, as Docker told it at that moment.
+struct End {
+    at: i64,
+    exit_code: Option<i64>,
+    out_of_memory: bool,
+}
+
 #[derive(Clone)]
 pub struct Monitor {
     pub engine: Engine,
@@ -96,13 +108,14 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub async fn watch(self, overview: watch::Sender<Overview>) {
+    pub async fn watch(self, overview: watch::Sender<Option<Overview>>) {
         let mut recovered = false;
         let mut crashes = HashMap::new();
         loop {
             let result = self.follow(&overview, &mut crashes, &mut recovered).await;
             if let Err(err) = result {
                 overview.send_if_modified(|current| {
+                    let current = current.get_or_insert_default();
                     let message = Some(err.to_string());
                     let changed = current.docker_error != message;
                     current.docker_error = message;
@@ -116,7 +129,7 @@ impl Monitor {
 
     async fn follow(
         &self,
-        overview: &watch::Sender<Overview>,
+        overview: &watch::Sender<Option<Overview>>,
         crashes: &mut HashMap<i64, Crash>,
         recovered: &mut bool,
     ) -> Result<()> {
@@ -126,6 +139,7 @@ impl Monitor {
         }
         let mut events = Box::pin(self.engine.events());
         let mut refresh = interval(REFRESH);
+        let mut out_of_memory = HashMap::new();
         loop {
             let mut next = tokio::select! {
                 event = events.next() => Some(event),
@@ -139,10 +153,27 @@ impl Monitor {
                 let Some(event) = event.transpose()? else {
                     return Ok(());
                 };
-                if event.action.as_deref() == Some("die") {
-                    let at = event.time.unwrap_or_else(now);
-                    self.record_crash(event.actor.and_then(|a| a.id), at, crashes)
-                        .await?;
+                let at = event.time.unwrap_or_else(now);
+                let actor = event.actor.unwrap_or_default();
+                let id = actor.id.unwrap_or_default();
+                match event.action.as_deref() {
+                    Some("oom") => {
+                        out_of_memory.insert(id, at);
+                    }
+                    Some("die") => {
+                        // Docker starts it again at once, and then the
+                        // container does not say anymore how it ended.
+                        let code = actor.attributes.unwrap_or_default().remove("exitCode");
+                        let end = End {
+                            at,
+                            exit_code: code.and_then(|code| code.parse().ok()),
+                            out_of_memory: out_of_memory
+                                .remove(&id)
+                                .is_some_and(|before| at - before <= OOM_SECONDS),
+                        };
+                        self.record_crash(&id, end, crashes).await?;
+                    }
+                    _ => {}
                 }
                 next = events.next().now_or_never();
             }
@@ -151,16 +182,18 @@ impl Monitor {
                 eprintln!("error: could not record the state of the apps: {err}");
             }
             overview.send_if_modified(|previous| {
-                let changed = *previous != current;
-                *previous = current;
+                let changed = previous.as_ref() != Some(&current);
+                *previous = Some(current);
                 changed
             });
             self.tell(overview).await;
         }
     }
 
-    async fn tell(&self, overview: &watch::Sender<Overview>) {
-        let overview = overview.borrow().clone();
+    async fn tell(&self, overview: &watch::Sender<Option<Overview>>) {
+        let Some(overview) = overview.borrow().clone() else {
+            return;
+        };
         if let Err(err) = self.alerts.update(&overview, &self.apps, now()).await {
             eprintln!("error: could not check for alerts: {err}");
         }
@@ -168,17 +201,14 @@ impl Monitor {
 
     async fn record_crash(
         &self,
-        container_id: Option<String>,
-        at: i64,
+        id: &str,
+        end: End,
         crashes: &mut HashMap<i64, Crash>,
     ) -> Result<()> {
-        let Some(id) = container_id else {
+        let Some(container) = self.engine.container(id).await? else {
             return Ok(());
         };
-        let Some(container) = self.engine.container(&id).await? else {
-            return Ok(());
-        };
-        if self.apps.is_ending(&id) {
+        if self.apps.is_ending(id) {
             return Ok(());
         }
         // Containers also die when someone stops, replaces, or deletes the app.
@@ -195,8 +225,12 @@ impl Monitor {
         let Some(app) = app.filter(|app| !app.stopped) else {
             return Ok(());
         };
-        let reason = crash_reason(container.exit_code, container.out_of_memory, app.memory_mb);
-        crashes.insert(app.id, Crash { at, reason });
+        let reason = crash_reason(
+            end.exit_code.unwrap_or(container.exit_code),
+            end.out_of_memory || container.out_of_memory,
+            app.memory_mb,
+        );
+        crashes.insert(app.id, Crash { at: end.at, reason });
         Ok(())
     }
 
@@ -204,7 +238,7 @@ impl Monitor {
         let apps = &self.apps;
         let containers = self.engine.containers().await?;
         let mut latest = apps.latest_deploys(i64::MAX).await?;
-        let current = apps.current_deploys().await?;
+        let mut current = apps.current_deploys().await?;
         let mut domains = apps.all_domains().await?;
         let mut folders = apps.all_folders().await?;
         let mut backup_problems = apps.backup_problems().await?;
@@ -217,7 +251,13 @@ impl Monitor {
                     .get(&app.id)
                     .and_then(|deploy| containers.iter().find(|c| c.deploy_id == deploy.id));
                 let deploy = latest.remove(&app.id);
-                let crash = crashes.get(&app.id);
+                let current = current.remove(&app.id);
+                // A crash says nothing about a version that came after it.
+                let crash = crashes.get(&app.id).filter(|crash| {
+                    current
+                        .as_ref()
+                        .is_none_or(|current| crash.at >= current.started_at)
+                });
                 let (mut state, mut reason) = state(&app, container, deploy.as_ref(), crash, now());
                 if state == State::Running
                     && let Some(problem) = self.metrics.problem(app.id)
@@ -242,6 +282,7 @@ impl Monitor {
                     usage: self.metrics.latest(app.id),
                     last_crash: crash.cloned(),
                     deploy,
+                    current,
                     created_at: app.created_at,
                 }
             })
@@ -260,7 +301,7 @@ impl Monitor {
     pub async fn past(&self, at: i64) -> Result<Overview> {
         let mut events = self.history.at(at).await?;
         let mut deploys = self.apps.latest_deploys(at).await?;
-        let mut domains = self.apps.all_domains().await?;
+        let mut current = self.apps.current_deploys_at(at).await?;
         let mut folders = self.apps.all_folders().await?;
         let mut apps = Vec::new();
         for app in self.apps.list().await? {
@@ -268,15 +309,21 @@ impl Monitor {
                 continue;
             };
             let deploy = deploys.remove(&app.id).map(|deploy| deploy.seen_at(at));
+            let current = current.remove(&app.id);
+            let image = current
+                .as_ref()
+                .or(deploy.as_ref())
+                .map(|d| d.image.clone());
             apps.push(AppStatus {
                 id: app.id,
                 step: None,
-                domains: domains.remove(&app.id).unwrap_or_default(),
+                // Nobody wrote down which ones it had.
+                domains: Vec::new(),
                 folders: folders.remove(&app.id).unwrap_or_default(),
                 backup_problem: None,
                 name: app.name,
                 kind: app.kind,
-                image: app.image,
+                image: image.unwrap_or(app.image),
                 repo: app.repo,
                 branch: app.branch,
                 memory_mb: app.memory_mb,
@@ -286,6 +333,7 @@ impl Monitor {
                 usage: self.metrics.at(app.id, at).await?,
                 last_crash: None,
                 deploy,
+                current,
                 created_at: app.created_at,
             });
         }
@@ -319,9 +367,13 @@ fn state(
     }
     match container {
         Some(container) if container.running => match crash {
-            Some(crash) if now - crash.at < RECOVERY_SECONDS => {
-                (State::Crashed, Some(crash.reason.clone()))
-            }
+            Some(crash) if now - crash.at < RECOVERY_SECONDS => (
+                State::Crashed,
+                Some(format!(
+                    "{} Plainship keeps trying to start it.",
+                    crash.reason
+                )),
+            ),
             _ => match failed {
                 Some(deploy) => (State::DeployFailed, deploy.error.clone()),
                 None => (State::Running, None),
@@ -329,17 +381,16 @@ fn state(
         },
         Some(container) => (
             State::Crashed,
-            Some(crash_reason(
-                container.exit_code,
-                container.out_of_memory,
-                app.memory_mb,
+            Some(format!(
+                "{} Plainship keeps trying to start it.",
+                crash_reason(container.exit_code, container.out_of_memory, app.memory_mb,)
             )),
         ),
         None => match failed {
             Some(deploy) => (State::DeployFailed, deploy.error.clone()),
             None => (
                 State::Crashed,
-                Some("Its container is gone. Deploy it again.".to_owned()),
+                Some("Its container is gone. Restart it to make a new one.".to_owned()),
             ),
         },
     }
@@ -362,6 +413,7 @@ pub fn status(id: i64, state: State, reason: Option<&str>) -> AppStatus {
         usage: None,
         last_crash: None,
         deploy: None,
+        current: None,
         domains: Vec::new(),
         folders: Vec::new(),
         backup_problem: None,

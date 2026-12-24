@@ -3,17 +3,13 @@ import {
   ArrowLeftIcon,
   ArrowCounterClockwiseIcon,
   ArrowSquareOutIcon,
-  CheckIcon,
   ClockCounterClockwiseIcon,
-  HourglassIcon,
   MagnifyingGlassIcon,
   PlayIcon,
-  ProhibitIcon,
   RocketLaunchIcon,
   StopIcon,
-  XIcon,
 } from '@phosphor-icons/react'
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Link } from 'wouter'
 import {
   type AppDetails,
@@ -24,11 +20,19 @@ import {
   api,
 } from '../api'
 import { ErrorText } from '../form'
-import { useAction, useDeployLog, useLive, useLogs, useSettled, useTitle } from '../hooks'
+import {
+  scrollToTop,
+  useAction,
+  useDeployLog,
+  useLive,
+  useLogs,
+  useSettled,
+  useTitle,
+} from '../hooks'
 import { Panel } from '../panel'
 import { Backups, Connect } from './app-data'
 import { Domains, Environment, Settings } from './app-settings'
-import { STEPS, StateLabel, about, ago, headline, poseOf, versionOf } from '../status'
+import { MARKS, STEPS, StateLabel, ago, headline, poseOf, running, versionOf } from '../status'
 import { day, duration, moment, useTime } from '../time'
 import { UsagePanel } from '../usage'
 
@@ -60,6 +64,14 @@ export function AppPage({ name, tab }: { name: string; tab?: string }) {
   if (!overview) return <div aria-busy="true" />
 
   const app = overview.apps.find((app) => app.name === name)
+  if (!app && at === null && overview.docker_error) {
+    return (
+      <Panel pose="parked">
+        <h1 data-clear>Docker is not answering</h1>
+        <p data-clear>{name} can be seen again as soon as it does.</p>
+      </Panel>
+    )
+  }
   if (!app && at === null) {
     return (
       <Panel pose="parked">
@@ -132,7 +144,7 @@ function PastSituation({ app }: { app: AppStatus }) {
     <>
       <h1 data-clear>{headline(app)}</h1>
       <p data-clear>
-        {app.reason ?? (app.deploy?.commit_sha ? versionOf(app.deploy) : about(app))}
+        {app.reason ?? running(app)}
       </p>
     </>
   )
@@ -154,6 +166,25 @@ function Situation({ app }: { app: AppStatus }) {
     </button>
   )
 
+  const deploy = app.repo && (
+    <button className="pill ghost" disabled={busy} onClick={() => run(() => api.deploy(name))}>
+      <RocketLaunchIcon weight="fill" />
+      Deploy
+    </button>
+  )
+  const visit = (style: 'hot' | 'ghost') =>
+    app.domains[0] && (
+      <a
+        className={`pill ${style}`}
+        href={`https://${app.domains[0]}`}
+        target="_blank"
+        rel="noreferrer"
+      >
+        <ArrowSquareOutIcon weight="bold" />
+        Visit
+      </a>
+    )
+
   let text: string
   let actions: React.ReactNode
   switch (app.state) {
@@ -166,7 +197,7 @@ function Situation({ app }: { app: AppStatus }) {
       } else if (app.last_crash) {
         text = `It recovered from a crash ${moment(app.last_crash.at)}. ${app.last_crash.reason}`
       } else {
-        text = app.repo && app.deploy ? versionOf(app.deploy) : about(app)
+        text = running(app)
       }
       actions = (
         <>
@@ -180,27 +211,8 @@ function Situation({ app }: { app: AppStatus }) {
               Open backups
             </Link>
           )}
-          {app.domains[0] && (
-            <a
-              className={app.state === 'high_usage' ? 'pill ghost' : 'pill hot'}
-              href={`https://${app.domains[0]}`}
-              target="_blank"
-              rel="noreferrer"
-            >
-              <ArrowSquareOutIcon weight="bold" />
-              Visit
-            </a>
-          )}
-          {app.repo && (
-            <button
-              className="pill ghost"
-              disabled={busy}
-              onClick={() => run(() => api.deploy(name))}
-            >
-              <RocketLaunchIcon weight="fill" />
-              Deploy
-            </button>
-          )}
+          {visit(app.state === 'high_usage' || app.backup_problem ? 'ghost' : 'hot')}
+          {deploy}
           {restart}
           {stop}
         </>
@@ -208,11 +220,7 @@ function Situation({ app }: { app: AppStatus }) {
       break
     case 'deploying':
       text = app.step ? `${STEPS[app.step]}.` : 'Getting ready.'
-      actions = (
-        <button className="pill ghost" disabled={busy} onClick={() => run(() => api.cancel(name))}>
-          Cancel
-        </button>
-      )
+      actions = <Cancel disabled={busy} onClick={() => run(() => api.cancel(name))} />
       break
     case 'stopped':
       text = app.reason
@@ -226,9 +234,10 @@ function Situation({ app }: { app: AppStatus }) {
       )
       break
     case 'crashed':
-      text = `${app.reason ?? ''} Plainship keeps trying to start it.`
+      text = app.reason ?? ''
       actions = (
         <>
+          {deploy}
           {restart}
           {stop}
         </>
@@ -236,14 +245,26 @@ function Situation({ app }: { app: AppStatus }) {
       break
     case 'deploy_failed':
       text = app.reason ?? ''
-      actions = app.deploy?.kind === 'restore' ? (
-        <Link href={`/apps/${name}/backups`} className="pill hot">
-          Open backups
-        </Link>
-      ) : (
-        <button className="pill hot" disabled={busy} onClick={() => run(() => api.deploy(name))}>
-          Try again
-        </button>
+      actions = (
+        <>
+          {app.deploy?.kind === 'restore' || app.deploy?.kind === 'undo' ? (
+            <Link href={`/apps/${name}/backups`} className="pill hot">
+              Open backups
+            </Link>
+          ) : (
+            <button className="pill hot" disabled={busy} onClick={() => run(() => api.retry(name))}>
+              Try again
+            </button>
+          )}
+          {app.up && (
+            <>
+              {visit('ghost')}
+              {app.deploy?.kind !== 'deploy' && deploy}
+              {restart}
+              {stop}
+            </>
+          )}
+        </>
       )
   }
   return (
@@ -260,8 +281,23 @@ function Situation({ app }: { app: AppStatus }) {
   )
 }
 
+/** It takes the place of the button that was just clicked, maybe twice. */
+function Cancel({ disabled, onClick }: { disabled: boolean; onClick: () => void }) {
+  const [shown] = useState(Date.now)
+  return (
+    <button
+      className="pill ghost"
+      disabled={disabled}
+      onClick={() => Date.now() - shown > 700 && onClick()}
+    >
+      Cancel
+    </button>
+  )
+}
+
 function Logs({ app }: { app: AppStatus }) {
-  const { at } = useTime()
+  // While someone drags, only the moments where they pause are asked for.
+  const at = useSettled(useTime().at, 60)
   const [query, setQuery] = useState('')
   const wanted = useSettled(query.trim(), 250)
   const { lines, error, showEarlier } = useLogs(app.name, wanted, at)
@@ -353,18 +389,23 @@ function Lines({ lines, query = '', label, showEarlier }: LinesProps) {
         return (
           <Fragment key={line.id ?? index}>
             {isNewDay && <li className="day">{today}</li>}
-            <li className={line.error ? 'stderr' : undefined}>
-              <time>{exactTime(line.at)}</time>
-              <span>
-                <Highlight text={line.text} query={query} />
-              </span>
-            </li>
+            <Row at={line.at} text={line.text} query={query} />
           </Fragment>
         )
       })}
     </ol>
   )
 }
+
+/** Remembered, because an app can add hundreds of lines a second to thousands. */
+const Row = memo(({ at, text, query }: { at: number; text: string; query: string }) => (
+  <li>
+    <time>{exactTime(at)}</time>
+    <span>
+      <Highlight text={text} query={query} />
+    </span>
+  </li>
+))
 
 const exactTime = (at: number) => new Date(at).toLocaleTimeString('en', { hour12: false })
 
@@ -374,7 +415,14 @@ function History({ app }: { app: AppStatus }) {
   const [events, setEvents] = useState<StateEvent[] | null>(null)
   const { error, run } = useAction()
   useEffect(() => {
-    run(async () => setEvents(await api.history(app.name, at)))
+    let old = false
+    run(async () => {
+      const events = await api.history(app.name, at)
+      if (!old) setEvents(events)
+    })
+    return () => {
+      old = true
+    }
   }, [app.name, app.state, at, run])
 
   if (!events) return error ? <p className="empty">{error}</p> : <div aria-busy="true" />
@@ -382,7 +430,7 @@ function History({ app }: { app: AppStatus }) {
   return (
     <ol className="list">
       {events.map((event, index) => (
-        <li key={event.at}>
+        <li key={event.at} className="event">
           <div>
             <strong>
               <StateLabel state={event.state} />
@@ -398,7 +446,7 @@ function History({ app }: { app: AppStatus }) {
             className="pill"
             onClick={() => {
               rewind(event.at)
-              scrollTo({ top: 0, behavior: 'smooth' })
+              scrollToTop()
             }}
           >
             <ClockCounterClockwiseIcon weight="bold" />
@@ -459,11 +507,7 @@ function Deploys({ app, details }: { app: AppStatus; details: AppDetails }) {
 
   return (
     <>
-      {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
-      )}
+      <ErrorText text={error} />
       <ol className="list">
         {deploys.map((deploy) => (
           <li key={deploy.id} className="deploy">
@@ -510,12 +554,6 @@ function Deploys({ app, details }: { app: AppStatus; details: AppDetails }) {
   )
 }
 
-const MARKS: Record<Deploy['status'], React.ReactNode> = {
-  active: <HourglassIcon weight="bold" />,
-  succeeded: <CheckIcon weight="bold" />,
-  failed: <XIcon weight="bold" />,
-  canceled: <ProhibitIcon weight="bold" />,
-}
 const RESULTS = {
   active: 'In progress',
   succeeded: 'Replaced',
@@ -532,11 +570,10 @@ const KINDS = {
 
 function DeployLog({ name, deploy }: { name: string; deploy: Deploy }) {
   const lines = useDeployLog(name, deploy.id)
-  if (lines.length === 0) {
+  if (!lines?.length) {
+    const isComing = lines === null || deploy.status === 'active'
     return (
-      <p className="log">
-        {deploy.status === 'active' ? 'Waiting for the first line.' : 'This deploy has no log.'}
-      </p>
+      <p className="log">{isComing ? 'Waiting for the first line.' : 'This deploy has no log.'}</p>
     )
   }
   return <Lines lines={lines} label={`Log of ${versionOf(deploy)}`} />

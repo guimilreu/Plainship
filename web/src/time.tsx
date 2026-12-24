@@ -17,6 +17,8 @@ interface Time {
   setPeriod: (period: Period) => void
   /** The chart moves to have the moment, unless it was chosen in the chart. */
   rewind: (at: number | null, isInChart?: boolean) => void
+  /** Whether the last moment that someone chose could not be shown. */
+  failed: boolean
 }
 
 const TimeContext = createContext<Time>(null!)
@@ -27,21 +29,29 @@ const now = () => Math.floor(Date.now() / 1000)
 /** Lets the screens inside show any moment without knowing about it. */
 export function TimeMachine({ children }: { children: ReactNode }) {
   const live = useLive()
-  const [period, setPeriod] = useState<Period>('24 hours')
+  const [period, choosePeriod] = useState<Period>('24 hours')
+  const [failed, setFailed] = useState(false)
   const [{ at, end }, setMoment] = useState<Pick<Time, 'at' | 'end'>>({ at: null, end: null })
   const [past, setPast] = useState<Overview | null>(null)
   const seconds = PERIODS[period]
 
+  const move = useCallback((at: number | null, isInChart: boolean, seconds: number) => {
+    setFailed(false)
+    setMoment((before) => {
+      if (at === null) return { at, end: null }
+      const end = before.end ?? now()
+      const visible = isInChart || (at > end - seconds && at <= end)
+      return { at, end: visible ? end : Math.min(now(), at + Math.floor(seconds / 2)) }
+    })
+  }, [])
   const rewind = useCallback(
-    (at: number | null, isInChart = false) =>
-      setMoment((before) => {
-        if (at === null) return { at, end: null }
-        const end = before.end ?? now()
-        const visible = isInChart || (at > end - seconds && at <= end)
-        return { at, end: visible ? end : Math.min(now(), at + Math.floor(seconds / 2)) }
-      }),
-    [seconds],
+    (at: number | null, isInChart = false) => move(at, isInChart, seconds),
+    [move, seconds],
   )
+  const setPeriod = (period: Period) => {
+    choosePeriod(period)
+    move(at, false, PERIODS[period])
+  }
 
   useEffect(() => {
     if (at === null) {
@@ -53,14 +63,18 @@ export function TimeMachine({ children }: { children: ReactNode }) {
     const timer = setTimeout(() => {
       api.past(at).then(
         (overview) => old || setPast(overview),
-        () => old || rewind(null),
+        () => {
+          if (old) return
+          move(null, false, 0)
+          setFailed(true)
+        },
       )
     }, 60)
     return () => {
       old = true
       clearTimeout(timer)
     }
-  }, [at, rewind])
+  }, [at, move])
 
   // These screens change things, which only makes sense now.
   const [location] = useLocation()
@@ -72,7 +86,7 @@ export function TimeMachine({ children }: { children: ReactNode }) {
   // Until the first answer comes, the present stays on the screen.
   const overview = at === null ? live.overview : (past ?? live.overview)
   return (
-    <TimeContext value={{ at, end, period, seconds, setPeriod, rewind }}>
+    <TimeContext value={{ at, end, period, seconds, setPeriod, rewind, failed }}>
       <LiveContext value={{ ...live, overview }}>{children}</LiveContext>
     </TimeContext>
   )
@@ -80,7 +94,7 @@ export function TimeMachine({ children }: { children: ReactNode }) {
 
 /** Chooses how far back the chart goes, and brings the panel back to now. */
 export function TimeBar() {
-  const { at, period, setPeriod, rewind } = useTime()
+  const { at, period, setPeriod, rewind, failed } = useTime()
   return (
     <div className="time-bar">
       <fieldset className="segments">
@@ -97,6 +111,7 @@ export function TimeBar() {
           </label>
         ))}
       </fieldset>
+      {failed && <p role="alert">That moment could not be loaded. This is now.</p>}
       {at !== null && (
         <>
           <p role="status">This is how it was {moment(at)}.</p>
@@ -119,7 +134,8 @@ export function day(seconds: number): string {
   yesterday.setDate(yesterday.getDate() - 1)
   if (isSameDay(date, new Date())) return 'today'
   if (isSameDay(date, yesterday)) return 'yesterday'
-  return date.toLocaleDateString('en', { month: 'long', day: 'numeric' })
+  const year = date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric'
+  return date.toLocaleDateString('en', { month: 'long', day: 'numeric', year })
 }
 
 export const clock = (seconds: number) =>

@@ -42,7 +42,7 @@ main() {
 
   if ! command -v docker >/dev/null; then
     echo 'Installing Docker, with the script from https://get.docker.com'
-    curl -fsSL https://get.docker.com | sh
+    curl --proto '=https' -fsSL https://get.docker.com | sh
   fi
   if [ ! -e /usr/local/bin/plainship ]; then
     warn_about_port 80
@@ -53,8 +53,8 @@ main() {
   trap 'rm -rf "${work:?}"' EXIT
   cd "$work"
   echo 'Downloading Plainship'
-  curl -fsSLO "$from/$archive"
-  curl -fsSLO "$from/SHA256SUMS"
+  curl --proto-redir '=https' -fsSLO "$from/$archive"
+  curl --proto-redir '=https' -fsSLO "$from/SHA256SUMS"
   grep " $archive\$" SHA256SUMS | sha256sum --check --quiet - || fail 'The download is damaged. Try again.'
   tar -xzf "$archive"
   ./plainship install

@@ -148,6 +148,20 @@ SITE="$(docker ps -q --filter name=plainship-site-)"
 api POST /apps -d '{"name":"code","repo":"docker/welcome-to-docker","branch":"","root_dir":"","memory_mb":256}'
 wait_for 'the build' 'state code' running
 
+if [ "$BEFORE" = 1.0.0 ]; then
+  step "Back to $BEFORE, which must leave the new containers alone"
+  plainship revert
+  [ "$(plainship version)" = "$BEFORE" ]
+  wait_for 'the earlier version' version "$BEFORE"
+  sleep 20
+  wait_for 'the database' 'state notes' running
+  wait_for 'the build' 'state code' running
+  [ "$(rows)" = 1000 ]
+  [ "$(docker ps -q --filter name=plainship-site-)" = "$SITE" ]
+  plainship upgrade
+  wait_for 'the new version' version "$THIS"
+fi
+
 step 'An upgrade that does not start goes back on its own'
 # Every text keeps its length, so that the binary stays whole. A short text would
 # not work, because the compiler can turn it into instructions.

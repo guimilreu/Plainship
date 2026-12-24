@@ -145,14 +145,19 @@ impl Proxy {
             sockets: (&self.0.sockets, SOCKET_DIR),
         };
         let mut found = engine.proxy().await?;
-        if let Some(outdated) = found.take_if(|proxy| proxy.version != spec.version()) {
-            engine.remove(&outdated.id).await?;
-        }
+        let outdated = found.take_if(|proxy| proxy.version != spec.version());
         let Some(proxy) = found else {
-            if routes.is_empty() && !needed {
+            let unused = routes.is_empty() && !needed;
+            if !unused {
+                // While the old one still serves everyone.
+                engine.pull_if_missing(IMAGE).await?;
+            }
+            if let Some(outdated) = outdated {
+                engine.remove(&outdated.id).await?;
+            }
+            if unused {
                 return Ok(None);
             }
-            engine.pull(IMAGE).await?;
             let id = engine.create_proxy(&spec).await?;
             engine.put_files(&id, CONFIG_DIR, &files).await?;
             if let Err(err) = engine.start(&id).await {
@@ -228,7 +233,12 @@ impl Proxy {
         path: Option<&str>,
         domain: Option<&str>,
     ) -> Result<bool> {
-        let id = self.apply(true).await?.ok_or_else(|| {
+        let running = self.apply(true).await.map_err(|err| {
+            Error::Internal(format!(
+                "Plainship checks the app through its proxy, which is not running. {err}"
+            ))
+        })?;
+        let id = running.ok_or_else(|| {
             Error::Internal("Caddy is not running, so the app cannot be checked.".into())
         })?;
         let port = port.to_string();
@@ -241,6 +251,9 @@ impl Proxy {
                 let host_header = format!("Host: {}", domain.unwrap_or(host));
                 let url = format!("http://{host}:{port}{path}");
                 let command = [
+                    // An answer can go on forever.
+                    "timeout",
+                    "10",
                     "wget",
                     "-q",
                     "-O",
@@ -260,8 +273,13 @@ impl Proxy {
         Ok(result.0 == 0)
     }
 
-    /// The domains that already have a certificate.
-    pub async fn secured(&self) -> Result<HashSet<String>> {
+    /// The domains that already have a certificate. None when Docker cannot
+    /// tell, because nothing else depends on it.
+    pub async fn secured(&self) -> HashSet<String> {
+        self.find_secured().await.unwrap_or_default()
+    }
+
+    async fn find_secured(&self) -> Result<HashSet<String>> {
         let Some(proxy) = self.0.engine.proxy().await?.filter(|proxy| proxy.running) else {
             return Ok(HashSet::new());
         };

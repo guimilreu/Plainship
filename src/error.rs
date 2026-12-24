@@ -9,6 +9,8 @@ use serde_json::json;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+const NO_DOCKER: &str = "Docker does not answer. Check if it is running on this server.";
+
 /// Every message here is shown to the administrator, so it says what happened
 /// and, when possible, what to do.
 #[derive(Debug)]
@@ -36,13 +38,45 @@ impl fmt::Display for Error {
             Self::Docker(bollard::errors::Error::DockerResponseServerError { message, .. }) => {
                 write!(f, "Docker: {message}")
             }
-            Self::Docker(err) => write!(f, "Docker: {err}"),
+            Self::Docker(bollard::errors::Error::RequestTimeoutError) => {
+                f.write_str("Docker took too long to answer.")
+            }
+            Self::Docker(bollard::errors::Error::SocketNotFoundError(_)) => f.write_str(NO_DOCKER),
+            Self::Docker(bollard::errors::Error::HyperLegacyError { err }) if err.is_connect() => {
+                f.write_str(NO_DOCKER)
+            }
+            Self::Docker(err) => {
+                // The first ones only say which library noticed.
+                let mut cause: &dyn std::error::Error = err;
+                while let Some(source) = cause.source() {
+                    cause = source;
+                }
+                write!(f, "Docker: {cause}")
+            }
             Self::Database(err) => write!(f, "Database: {err}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+impl Error {
+    /// Whether the same thing can work later without anybody repairing it,
+    /// like when Docker restarts or the disk is full for a while.
+    pub fn is_temporary(&self) -> bool {
+        use bollard::errors::Error as Docker;
+        matches!(
+            self,
+            Self::Database(_)
+                | Self::Docker(
+                    Docker::HyperLegacyError { .. }
+                        | Docker::HyperResponseError { .. }
+                        | Docker::IOError { .. }
+                        | Docker::SocketNotFoundError(_)
+                )
+        )
+    }
+}
 
 impl From<bollard::errors::Error> for Error {
     fn from(err: bollard::errors::Error) -> Self {

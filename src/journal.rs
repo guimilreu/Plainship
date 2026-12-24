@@ -43,7 +43,9 @@ impl Journals {
     pub fn start(&self, deploy_id: i64, secrets: Vec<String>) -> io::Result<Journal> {
         let file = OpenOptions::new()
             .create(true)
-            .append(true)
+            // After `revert`, a deploy can get the number of a forgotten one.
+            .truncate(true)
+            .write(true)
             .open(self.path(deploy_id))?;
         // A key has many lines, and so has whatever prints it.
         let lines = secrets.iter().flat_map(|secret| secret.lines());
@@ -96,6 +98,14 @@ impl Journals {
 
 impl Journal {
     pub fn write(&self, text: &str) {
+        self.write_at(now(), text);
+    }
+
+    /// For what happened before it is written down.
+    pub fn write_at(&self, at: i64, text: &str) {
+        if self.0.file.lock().unwrap().1 > MAX_BYTES {
+            return;
+        }
         let mut text = text.trim_end().replace(['\n', '\r'], " ");
         for secret in &self.0.secrets {
             if text.contains(secret.as_str()) {
@@ -104,15 +114,13 @@ impl Journal {
         }
         let mut guard = self.0.file.lock().unwrap();
         let (file, written) = &mut *guard;
-        if *written > MAX_BYTES {
-            return;
-        }
-        *written += text.len();
+        // With the time and the end of the line.
+        *written += text.len() + 12;
         if *written > MAX_BYTES {
             "The rest is not shown, because it is too long.".clone_into(&mut text);
         }
         // Losing a line of the journal must not fail the deploy.
-        let _ = writeln!(file, "{} {text}", now());
+        let _ = writeln!(file, "{at} {text}");
     }
 }
 

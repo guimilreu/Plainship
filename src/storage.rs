@@ -1,6 +1,9 @@
 //! Where backups are kept: any storage that speaks the S3 protocol.
 
-use std::{io, time::Duration};
+use std::{
+    io::{self, Read, Write},
+    time::Duration,
+};
 
 use axum::body::Bytes;
 use flate2::{
@@ -8,15 +11,18 @@ use flate2::{
     write::{GzEncoder, MultiGzDecoder},
 };
 use futures_util::{Stream, TryStreamExt, stream};
-use io::Write;
 use reqwest::{Client, Method, Response, StatusCode, Url, header::ETAG, redirect::Policy};
 use rusty_s3::{
     Bucket, Credentials, S3Action, UrlStyle,
     actions::{CreateMultipartUpload, ListObjectsV2},
 };
 use serde::{Deserialize, Serialize};
+use tar::{EntryType, Header, PaxExtensions};
 use tokio::time::{sleep, timeout};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{
+    io::{StreamReader, SyncIoBridge},
+    sync::CancellationToken,
+};
 
 use crate::{
     auth,
@@ -52,6 +58,12 @@ pub struct Destination {
     pub access_key: String,
     /// Never sent to the browser. `None` from there means "the saved one".
     pub secret_key: Option<String>,
+    /// Whether the name of the bucket goes before the host, and not after it.
+    #[serde(default)]
+    pub bucket_in_host: bool,
+    /// Since when backups go to this place.
+    #[serde(default)]
+    pub since: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -73,6 +85,11 @@ impl Destination {
     pub fn redacted(mut self) -> Self {
         self.secret_key = None;
         self
+    }
+
+    /// Whether the files of one are also in the other.
+    pub fn same_place(&self, other: &Self) -> bool {
+        (&self.endpoint, &self.bucket) == (&other.endpoint, &other.bucket)
     }
 
     /// Whether a saved secret can be used for this one too. If anything else
@@ -121,13 +138,13 @@ impl Storage {
         if to.folder.len() > 200 || to.folder.chars().any(char::is_control) {
             return Err(invalid("That is not a name for a folder."));
         }
-        let bucket = Bucket::new(
-            endpoint,
-            UrlStyle::Path,
-            to.bucket.clone(),
-            to.region.clone(),
-        )
-        .map_err(|err| invalid(&err.to_string()))?;
+        let style = if to.bucket_in_host {
+            UrlStyle::VirtualHost
+        } else {
+            UrlStyle::Path
+        };
+        let bucket = Bucket::new(endpoint, style, to.bucket.clone(), to.region.clone())
+            .map_err(|err| invalid(&err.to_string()))?;
         let http = Client::builder()
             .connect_timeout(TIMEOUT)
             .redirect(Policy::none())
@@ -290,14 +307,12 @@ impl Storage {
 
     pub async fn delete(&self, key: &str) -> Result<()> {
         let action = self.bucket.delete_object(Some(&self.credentials), key);
-        self.send(
-            Method::DELETE,
-            action.sign(SIGNED_FOR),
-            Bytes::new(),
-            TIMEOUT,
-        )
-        .await?;
-        Ok(())
+        let url = action.sign(SIGNED_FOR);
+        match self.send(Method::DELETE, url, Bytes::new(), TIMEOUT).await {
+            // Someone else deleted it, which is as good.
+            Ok(_) | Err(Error::NotFound(_)) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
     /// Every file in the folder.
@@ -374,6 +389,9 @@ fn refused(status: StatusCode, body: &str) -> Error {
         let (value, _) = rest.split_once(&format!("</{name}>"))?;
         Some(value.trim()).filter(|value| !value.is_empty())
     };
+    if field("Code") == Some("NoSuchKey") {
+        return Error::NotFound("The storage does not have this backup.".into());
+    }
     let reason = field("Message").or_else(|| field("Code"));
     Error::Internal(match reason {
         Some(reason) => format!("The storage refused it: {reason}"),
@@ -392,7 +410,11 @@ async fn text(mut response: Response) -> Result<String> {
             return Err(strange("it is too long"));
         }
     }
-    Ok(String::from_utf8_lossy(&text).into_owned())
+    // Google answers like Amazon does, under a name of its own.
+    Ok(String::from_utf8_lossy(&text).replace(
+        "http://doc.s3.amazonaws.com/2006-03-01",
+        "http://s3.amazonaws.com/doc/2006-03-01/",
+    ))
 }
 
 fn unreachable(err: reqwest::Error) -> Error {
@@ -471,6 +493,87 @@ fn damaged(err: io::Error) -> Error {
     Error::Internal(format!("The backup is damaged: {err}"))
 }
 
+/// Reads a whole tar, and gives `each` the kind and the name of what is there.
+pub async fn read_tar<T: Send + 'static>(
+    content: impl Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
+    mut found: T,
+    each: impl Fn(&mut T, EntryType, &[u8]) + Send + 'static,
+) -> Result<T> {
+    let reader = SyncIoBridge::new(StreamReader::new(content.map_err(io::Error::other)));
+    let read = tokio::task::spawn_blocking(move || {
+        walk_tar(reader, |kind, name| each(&mut found, kind, name))?;
+        Ok::<_, io::Error>(found)
+    });
+    read.await
+        .map_err(|err| Error::Internal(err.to_string()))?
+        .map_err(|err| Error::Internal(err.to_string()))
+}
+
+/// Goes from header to header. `tar::Archive` would keep long names in memory,
+/// however long the file says that they are.
+fn walk_tar(mut tar: impl Read, mut each: impl FnMut(EntryType, &[u8])) -> io::Result<()> {
+    /// Docker does not accept a longer one either.
+    const MAX_DESCRIPTION: u64 = 1024 * 1024;
+    let broken = || io::Error::other("The tar is damaged.");
+    let (mut described_size, mut described_name) = (None, None);
+    let mut block = [0; 512];
+    loop {
+        tar.read_exact(&mut block)?;
+        if block == [0; 512] {
+            break;
+        }
+        let header = Header::from_byte_slice(&block);
+        // The field of the sum counts as eight spaces.
+        let sum = block[..148].iter().chain(b"        ").chain(&block[156..]);
+        if header.cksum()? != sum.map(|&byte| u32::from(byte)).sum::<u32>() {
+            return Err(broken());
+        }
+        let kind = header.entry_type();
+        let mut size = header.entry_size()?;
+        let describes_next = kind.is_pax_local_extensions()
+            || kind.is_pax_global_extensions()
+            || kind.is_gnu_longname()
+            || kind.is_gnu_longlink();
+        if !describes_next {
+            let name = described_name.take();
+            each(kind, name.as_deref().unwrap_or(&header.path_bytes()));
+            size = described_size.take().unwrap_or(size);
+        } else if size > MAX_DESCRIPTION {
+            return Err(broken());
+        }
+        let blocks = size.checked_next_multiple_of(512).ok_or_else(broken)?;
+        let mut content = tar.by_ref().take(blocks);
+        if kind.is_pax_local_extensions() || kind.is_gnu_longname() {
+            let mut text = Vec::new();
+            content.read_to_end(&mut text)?;
+            text.truncate(size as usize);
+            if kind.is_gnu_longname() {
+                text.retain(|&byte| byte != 0);
+                described_name = Some(text);
+            } else {
+                for record in PaxExtensions::new(&text).flatten() {
+                    match record.key_bytes() {
+                        // The header has no room for sizes from 8 GB on.
+                        b"size" => {
+                            described_size = record.value().ok().and_then(|v| v.parse().ok());
+                        }
+                        b"path" => described_name = Some(record.value_bytes().to_vec()),
+                        _ => {}
+                    }
+                }
+            }
+        } else {
+            io::copy(&mut content, &mut io::sink())?;
+        }
+        if content.limit() > 0 {
+            return Err(broken());
+        }
+    }
+    // What comes after the last file can still be damaged.
+    io::copy(&mut tar, &mut io::sink())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,6 +613,8 @@ mod tests {
             folder: "/plainship/".into(),
             access_key: "key".into(),
             secret_key: Some("secret".into()),
+            bucket_in_host: false,
+            since: 0,
         };
         to.normalize();
         assert_eq!(to.endpoint, "https://s3.eu-west-1.amazonaws.com");
@@ -527,5 +632,50 @@ mod tests {
         assert_eq!(err, "The storage refused it: Access Denied.");
         let err = refused(StatusCode::BAD_GATEWAY, "").to_string();
         assert_eq!(err, "The storage answered 502 Bad Gateway.");
+    }
+
+    fn header(kind: EntryType, name: &str, size: u64) -> Vec<u8> {
+        let mut header = Header::new_ustar();
+        header.set_path(name).unwrap();
+        header.set_entry_type(kind);
+        header.set_size(size);
+        header.set_cksum();
+        header.as_bytes().to_vec()
+    }
+
+    #[test]
+    fn a_tar_with_any_size_and_name_is_read() {
+        // How Go writes a size that the header has no room for.
+        let mut start = header(EntryType::XHeader, "x", 31);
+        start.extend(b"16 size=5120000\n15 path=a-name\n");
+        start.resize(1024, 0);
+        start.extend(header(EntryType::Regular, "large", 0));
+        let mut names = tar::Builder::new(Vec::new());
+        let mut long = Header::new_gnu();
+        long.set_size(3);
+        let path = "long/".repeat(80) + "file";
+        names.append_data(&mut long, &path, &b"abc"[..]).unwrap();
+        names.append_dir("folder", ".").unwrap();
+        let end = names.into_inner().unwrap();
+        let tar = start.chain(io::repeat(0).take(5_120_000)).chain(&end[..]);
+        let mut found = Vec::new();
+        walk_tar(tar, |kind, name| {
+            found.push((kind.is_dir(), String::from_utf8_lossy(name).into_owned()));
+        })
+        .unwrap();
+        let expected = [(false, "a-name"), (false, &path), (true, "folder")];
+        assert_eq!(found, expected.map(|(dir, name)| (dir, name.to_owned())));
+        for cut in (0..end.len() - 1023).step_by(256) {
+            assert!(walk_tar(&end[..cut], |_, _| {}).is_err(), "{cut}");
+        }
+    }
+
+    #[test]
+    fn a_hostile_tar_does_not_fill_the_memory() {
+        for kind in [EntryType::GNULongName, EntryType::XHeader] {
+            let start = header(kind, "x", 1 << 40);
+            let read = walk_tar(start.chain(io::repeat(b'a')), |_, _| {});
+            assert!(read.is_err());
+        }
     }
 }

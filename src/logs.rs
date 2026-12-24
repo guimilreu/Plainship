@@ -10,12 +10,13 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{Notify, mpsc, watch},
     task::JoinHandle,
     time::{MissedTickBehavior, interval, sleep},
 };
 
 use crate::{
+    builder::without_colors,
     db::now,
     docker::{Engine, Listed},
     error::{Error, Result},
@@ -29,8 +30,12 @@ const LOOK: Duration = Duration::from_secs(15);
 const SOON: Duration = Duration::from_secs(1);
 /// Lines are stored together, because each write reaches the disk.
 const FLUSH: Duration = Duration::from_millis(200);
-const BATCH: usize = 5_000;
+/// How many lines wait in memory, and then in a transaction.
+const BATCH: usize = 1_000;
 const CLEAN: Duration = Duration::from_secs(15);
+const REMOVED_AT_ONCE: i64 = 20_000;
+/// How many times that happens before looking for the heaviest app again.
+const HEAVIEST_FOR: usize = 5;
 const MAX_LINE: usize = 16 * 1024;
 const SECOND: i64 = 1_000_000_000;
 
@@ -91,7 +96,15 @@ struct Reader {
     running: bool,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Serialize)]
+pub struct Page {
+    pub lines: Vec<Line>,
+    /// The last line of all, also when it does not match. What comes after it
+    /// is new.
+    newest: i64,
+}
+
+#[derive(Deserialize)]
 pub struct Search {
     #[serde(default)]
     pub query: String,
@@ -137,13 +150,17 @@ impl Logs {
     }
 
     /// The last lines that match, from the oldest to the newest.
-    pub async fn search(&self, app_id: i64, search: &Search) -> Result<Vec<Line>> {
+    pub async fn search(&self, app_id: i64, search: &Search) -> Result<Page> {
+        // Asked first, so that a line that comes in the meantime is not missed.
+        let newest = sqlx::query_scalar("SELECT coalesce(max(id), 0) FROM logs")
+            .fetch_one(&self.db)
+            .await?;
         let mut lines: Vec<Line> = sqlx::query_as(
             "SELECT id, at / 1000000 AS at, deploy_id, error, text FROM logs
              WHERE app_id = ?1 AND at < ?2
              AND (?3 IS NULL OR (at, id) < (SELECT at, id FROM logs WHERE id = ?3))
              AND (?4 = '' OR instr(lower(text), ?4) > 0)
-             ORDER BY at DESC, id DESC LIMIT ?5",
+             ORDER BY logs.at DESC, logs.id DESC LIMIT ?5",
         )
         .bind(app_id)
         .bind(search.until.map_or(i64::MAX, |until| {
@@ -156,14 +173,16 @@ impl Logs {
         .fetch_all(&self.db)
         .await?;
         lines.reverse();
-        Ok(lines)
+        Ok(Page { lines, newest })
     }
 
     /// The lines that were stored after `id`.
     pub async fn after(&self, app_id: i64, id: i64) -> Result<Vec<Line>> {
         Ok(sqlx::query_as(
             "SELECT id, at / 1000000 AS at, deploy_id, error, text FROM logs
-             WHERE id > ? AND app_id = ? ORDER BY id LIMIT ?",
+             -- The plus makes SQLite start from the last lines of all, and not
+             -- read everything that this app ever wrote.
+             WHERE id > ? AND +app_id = ? ORDER BY id LIMIT ?",
         )
         .bind(id)
         .bind(app_id)
@@ -173,14 +192,27 @@ impl Logs {
     }
 
     pub async fn forget(&self, app_id: i64) -> Result<()> {
-        for table in ["logs", "cursors"] {
-            let query = format!("DELETE FROM {table} WHERE app_id = ?");
-            sqlx::query(sqlx::AssertSqlSafe(query))
-                .bind(app_id)
-                .execute(&self.db)
-                .await?;
-        }
+        while self.remove_oldest(app_id, i64::MAX).await? > 0 {}
+        sqlx::query("DELETE FROM cursors WHERE app_id = ?")
+            .bind(app_id)
+            .execute(&self.db)
+            .await?;
         Ok(())
+    }
+
+    /// Removes some of the lines from before a moment, and says how many. All
+    /// at once would keep new lines waiting.
+    async fn remove_oldest(&self, app_id: i64, before: i64) -> Result<u64> {
+        let removed = sqlx::query(
+            "DELETE FROM logs WHERE id IN
+             (SELECT id FROM logs WHERE app_id = ? AND at < ? ORDER BY at LIMIT ?)",
+        )
+        .bind(app_id)
+        .bind(before)
+        .bind(REMOVED_AT_ONCE)
+        .execute(&self.db)
+        .await?;
+        Ok(removed.rows_affected())
     }
 
     /// Reads the logs of every container until the panel stops.
@@ -262,27 +294,43 @@ impl Logs {
     }
 
     async fn store(self, mut receiver: mpsc::Receiver<NewLine>) {
+        let full = Arc::new(Notify::new());
+        tokio::spawn(self.clone().keep_clean(full.clone()));
         let mut batch = Vec::new();
+        let mut written = 0;
+        loop {
+            let received = receiver.recv_many(&mut batch, BATCH).await;
+            if received == 0 {
+                return;
+            }
+            if let Err(err) = self.insert(&batch).await {
+                eprintln!("error: could not store {received} log lines: {err}");
+            }
+            written += batch.iter().map(|line| line.text.len() as i64).sum::<i64>();
+            batch.clear();
+            self.stored.send_replace(());
+            // An app that writes a lot could fill the disk before the next
+            // time.
+            if written > self.retention().megabytes * 1024 * 1024 / 10 {
+                written = 0;
+                full.notify_one();
+            } else if received < BATCH {
+                sleep(FLUSH).await;
+            }
+        }
+    }
+
+    /// Apart from what stores the lines, which must not wait for it.
+    async fn keep_clean(self, full: Arc<Notify>) {
         let mut clean = interval(CLEAN);
         clean.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                received = receiver.recv_many(&mut batch, BATCH) => {
-                    if received == 0 {
-                        return;
-                    }
-                    if let Err(err) = self.insert(&batch).await {
-                        eprintln!("error: could not store {received} log lines: {err}");
-                    }
-                    batch.clear();
-                    self.stored.send_replace(());
-                    sleep(FLUSH).await;
-                }
-                _ = clean.tick() => {
-                    if let Err(err) = self.clean().await {
-                        eprintln!("error: could not remove old logs: {err}");
-                    }
-                }
+                _ = clean.tick() => {}
+                () = full.notified() => {}
+            }
+            if let Err(err) = self.clean().await {
+                eprintln!("error: could not remove old logs: {err}");
             }
         }
     }
@@ -336,11 +384,7 @@ impl Logs {
             .fetch_all(&self.db)
             .await?;
         for app_id in apps {
-            sqlx::query("DELETE FROM logs WHERE app_id = ? AND at < ?")
-                .bind(app_id)
-                .bind(oldest)
-                .execute(&self.db)
-                .await?;
+            while self.remove_oldest(app_id, oldest).await? > 0 {}
         }
         sqlx::query("DELETE FROM cursors WHERE at < ?")
             .bind(oldest)
@@ -351,21 +395,19 @@ impl Logs {
             // line. The app that writes the most loses its lines first, and
             // not the quiet one that shares the server with it.
             while self.size().await? > limit / 10 * 9 {
+                // Counting lines only reads the index, and not the lines.
                 let heaviest: Option<i64> = sqlx::query_scalar(
-                    "SELECT app_id FROM logs GROUP BY app_id
-                     ORDER BY sum(length(text) + 40) DESC LIMIT 1",
+                    "SELECT app_id FROM logs GROUP BY app_id ORDER BY count(*) DESC LIMIT 1",
                 )
                 .fetch_optional(&self.db)
                 .await?;
-                let removed = sqlx::query(
-                    "DELETE FROM logs WHERE id IN
-                     (SELECT id FROM logs WHERE app_id = ? ORDER BY at LIMIT 50000)",
-                )
-                .bind(heaviest)
-                .execute(&self.db)
-                .await?;
-                if removed.rows_affected() == 0 {
-                    break;
+                let Some(app_id) = heaviest else { break };
+                for _ in 0..HEAVIEST_FOR {
+                    if self.size().await? <= limit / 10 * 9
+                        || self.remove_oldest(app_id, i64::MAX).await? == 0
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -388,7 +430,7 @@ async fn read(engine: Engine, container: Listed, since: i64, sender: mpsc::Sende
             continue;
         }
         last = last.max(at);
-        let mut text = line.text;
+        let mut text = without_colors(&line.text);
         text.truncate(text.floor_char_boundary(MAX_LINE));
         let line = NewLine {
             container: id.clone(),
@@ -409,7 +451,7 @@ async fn read(engine: Engine, container: Listed, since: i64, sender: mpsc::Sende
 
 /// Reads the times that Docker writes, like `2026-12-24T17:28:00.123456789Z`,
 /// as nanoseconds since the Unix epoch.
-fn parse_time(text: &str) -> Option<i64> {
+pub fn parse_time(text: &str) -> Option<i64> {
     let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
     let (clock, fraction) = time.split_once('.').unwrap_or((time, ""));
     let numbers = |text: &str, separator| -> Option<[i64; 3]> {
@@ -489,7 +531,7 @@ mod tests {
                     before,
                     until,
                 };
-                logs.search(1, &search).await.unwrap()
+                logs.search(1, &search).await.unwrap().lines
             }
         };
         let last = search("", None, None).await;

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Panel;
 use crate::{
+    apps::data::Replaced,
     backups::{Other, Record, Schedule},
     error::Result,
     storage::Destination,
@@ -22,13 +23,18 @@ pub struct AppBackups {
     ready: bool,
     schedule: Schedule,
     records: Vec<Record>,
-    /// Until when the data from before the last restore can come back.
-    undo_until: Option<i64>,
+    replaced: Vec<Replaced>,
 }
 
 #[derive(Deserialize)]
 pub struct Restore {
     key: String,
+}
+
+#[derive(Deserialize)]
+pub struct Undo {
+    /// Which of the ones in `replaced`.
+    at: i64,
 }
 
 pub async fn set_folders(
@@ -50,7 +56,7 @@ pub async fn backups(
         ready: panel.backups.destination().await?.is_some(),
         schedule: panel.backups.schedule(&app).await?,
         records: panel.backups.records(&app).await?,
-        undo_until: panel.apps.undo_until(&app).await?,
+        replaced: panel.apps.replaced(&app).await?,
     }))
 }
 
@@ -103,9 +109,10 @@ pub async fn restore(
 pub async fn undo_restore(
     State(panel): State<Arc<Panel>>,
     Path(name): Path<String>,
+    Json(Undo { at }): Json<Undo>,
 ) -> Result<StatusCode> {
     let app = panel.apps.get(&name).await?;
-    panel.apps.undo_restore(&app).await?;
+    panel.apps.undo_restore(&app, at).await?;
     Ok(StatusCode::ACCEPTED)
 }
 

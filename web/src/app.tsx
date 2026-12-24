@@ -5,11 +5,15 @@ import { LiveContext, useLiveSource } from './hooks'
 import { Layout } from './layout'
 import { Account } from './pages/account'
 import { AppPage } from './pages/app-page'
+import { forgetDrafts } from './pages/app-settings'
 import { GitHub } from './pages/github'
 import { Home } from './pages/home'
 import { NewApp } from './pages/new-app'
 import { Server } from './pages/server'
 import { TimeMachine } from './time'
+
+/** The ones of this panel, which share the session. */
+const OTHER_TABS = new BroadcastChannel('plainship-session')
 
 export function App() {
   const [session, setSession] = useState<Session | null>(null)
@@ -24,8 +28,18 @@ export function App() {
     refresh()
     const signedOut = () => setSession({ status: 'signed_out' })
     addEventListener('signed-out', signedOut)
-    return () => removeEventListener('signed-out', signedOut)
+    OTHER_TABS.addEventListener('message', signedOut)
+    return () => {
+      removeEventListener('signed-out', signedOut)
+      OTHER_TABS.removeEventListener('message', signedOut)
+    }
   }, [refresh])
+
+  // They have secrets of whoever was here.
+  const isSignedIn = session?.status === 'signed_in'
+  useEffect(() => {
+    if (!isSignedIn) forgetDrafts()
+  }, [isSignedIn])
 
   if (error) {
     return (
@@ -42,7 +56,11 @@ export function App() {
   if (session.status !== 'signed_in') {
     return <Account setup={session.status === 'needs_setup'} onDone={refresh} />
   }
-  return <SignedIn onSignedOut={() => setSession({ status: 'signed_out' })} />
+  const signedOut = () => {
+    setSession({ status: 'signed_out' })
+    OTHER_TABS.postMessage('signed-out')
+  }
+  return <SignedIn onSignedOut={signedOut} />
 }
 
 function SignedIn({ onSignedOut }: { onSignedOut: () => void }) {

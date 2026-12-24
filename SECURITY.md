@@ -17,9 +17,10 @@ Whoever controls the panel controls Docker, and with it the server. These are th
 - Nobody gets into the panel without the password, or the setup link before there is one.
 - An app cannot reach the panel, the proxy's controls, or the secrets of another app.
 - Building a repository cannot read or change the server, the secrets of another app, or anything that runs.
-- Passwords are hashed, and other secrets are encrypted on disk. They are not written to logs, and the panel does not send saved keys back to the browser.
+- Passwords are hashed, and other secrets are encrypted on disk. They are not written to logs. The panel does not send the keys of the storage, the email, GitHub or a webhook back to the browser. It does show the variables of an app and the password of a database, to whoever is signed in.
 
 These are not vulnerabilities:
 
+- Someone who can read the system journal can use the setup link, until there is an account.
 - The administrator, or someone with root or in the `docker` group, can do anything on the server.
 - Apps on the same server can open connections to each other, and share its kernel. Builds share one builder, which keeps the caches of each app apart, but a Dockerfile that chooses its own `# syntax` can get around that. Do not run code from people you do not trust next to things that matter.

@@ -177,6 +177,15 @@ impl Alerts {
     }
 
     pub async fn set(&self, mut settings: Settings) -> Result<Settings> {
+        if let Some(webhook) = &mut settings.webhook
+            && webhook.ends_with('…')
+        {
+            // The browser only knows this much of the address that is saved.
+            let saved = self.settings().await?.webhook;
+            let saved = saved.filter(|saved| without_path(saved) == *webhook);
+            *webhook = saved
+                .ok_or_else(|| Error::Invalid("Enter the whole address of the webhook.".into()))?;
+        }
         settings.validate()?;
         if let Some(mail) = &mut settings.email
             && mail.password.is_none()
@@ -230,7 +239,7 @@ impl Alerts {
         }
         let settings = self.settings().await?;
         let domain = apps.panel_domain().await?;
-        for mut message in messages {
+        for (key, mut message) in messages {
             let wanted = match message.kind {
                 Kind::Crash => settings.rules.crashes,
                 Kind::Deploy => settings.rules.deploys,
@@ -238,6 +247,9 @@ impl Alerts {
                 Kind::Backup => settings.rules.backups,
             };
             if !wanted || (settings.email.is_none() && settings.webhook.is_none()) {
+                if message.status == "problem" {
+                    self.remember(&key, &message).await?;
+                }
                 continue;
             }
             message.url = domain.as_ref().map(|domain| match &message.app {
@@ -245,27 +257,79 @@ impl Alerts {
                 None => format!("https://{domain}/"),
             });
             let (alerts, settings) = (self.clone(), settings.clone());
-            tokio::spawn(async move { alerts.deliver(settings, message).await });
+            tokio::spawn(async move { alerts.deliver(settings, key, message).await });
         }
         Ok(())
     }
 
-    async fn deliver(&self, settings: Settings, message: Message) {
-        let mut result = Ok(());
-        for delay in RETRIES {
+    /// `key` is the problem that this message is about.
+    async fn deliver(&self, settings: Settings, key: String, message: Message) {
+        let (mut mail, mut hook) = (Ok(()), Ok(()));
+        for (attempt, delay) in RETRIES.into_iter().enumerate() {
             sleep(delay).await;
-            result = self.0.send(&settings, &message).await;
-            if result.is_ok() {
+            // Whoever got it does not need it again.
+            let (mailed, hooked) = tokio::join!(
+                async {
+                    match &mail {
+                        Ok(()) if attempt > 0 => Ok(()),
+                        _ => self.0.mail(&settings, &message).await,
+                    }
+                },
+                async {
+                    match &hook {
+                        Ok(()) if attempt > 0 => Ok(()),
+                        _ => self.0.hook(&settings, &message).await,
+                    }
+                }
+            );
+            (mail, hook) = (mailed, hooked);
+            if mail.is_ok() && hook.is_ok() {
                 break;
             }
         }
+        // If nobody heard about it, it is news again after a restart.
+        if message.status == "problem"
+            && (mail.is_ok() && settings.email.is_some()
+                || hook.is_ok() && settings.webhook.is_some())
+            && let Err(err) = self.remember(&key, &message).await
+        {
+            eprintln!("error: could not record an alert: {err}");
+        }
+        let result = both(mail, hook);
         if let Err(err) = &result {
             eprintln!("error: could not send an alert: {err}");
         }
         *self.0.failure.lock().unwrap() = result.err();
     }
 
-    async fn compare(&self, overview: &Overview, now: i64) -> Result<Vec<Message>> {
+    /// So that a restart of the panel does not tell it again.
+    async fn remember(&self, key: &str, message: &Message) -> Result<()> {
+        let is_open = || self.0.open.lock().unwrap().contains_key(key);
+        if !is_open() {
+            return Ok(());
+        }
+        sqlx::query("INSERT OR REPLACE INTO open_alerts VALUES (?, ?, ?)")
+            .bind(key)
+            .bind(&message.title)
+            .bind(message.at)
+            .execute(&self.0.db)
+            .await?;
+        // It can end while that is written.
+        if !is_open() {
+            self.forget(key).await?;
+        }
+        Ok(())
+    }
+
+    async fn forget(&self, key: &str) -> Result<()> {
+        sqlx::query("DELETE FROM open_alerts WHERE key = ?")
+            .bind(key)
+            .execute(&self.0.db)
+            .await?;
+        Ok(())
+    }
+
+    async fn compare(&self, overview: &Overview, now: i64) -> Result<Vec<(String, Message)>> {
         let problems = problems(overview);
         let mut messages = Vec::new();
         {
@@ -296,7 +360,9 @@ impl Alerts {
                 ));
             }
             for (key, open) in open.iter_mut() {
-                if problems.iter().any(|problem| problem.key == *key) {
+                // Without Docker, nobody knows how the apps are.
+                let is_unknown = overview.docker_error.is_some() && key.contains(':');
+                if is_unknown || problems.iter().any(|problem| problem.key == *key) {
                     continue;
                 }
                 let since = *open.well_since.get_or_insert(now);
@@ -310,25 +376,17 @@ impl Alerts {
         let mut result = Vec::new();
         for (key, message) in messages {
             if let Some(message) = message {
-                sqlx::query("INSERT OR REPLACE INTO open_alerts VALUES (?, ?, ?)")
-                    .bind(&key)
-                    .bind(&message.title)
-                    .bind(now)
-                    .execute(&self.0.db)
-                    .await?;
                 let open = Open {
                     title: message.title.clone(),
                     well_since: None,
                 };
-                self.0.open.lock().unwrap().insert(key, open);
-                result.push(message);
+                self.0.open.lock().unwrap().insert(key.clone(), open);
+                result.push((key, message));
             } else {
-                sqlx::query("DELETE FROM open_alerts WHERE key = ?")
-                    .bind(&key)
-                    .execute(&self.0.db)
-                    .await?;
                 let open = self.0.open.lock().unwrap().remove(&key);
-                result.extend(open.and_then(|open| resolved(overview, &key, &open.title, now)));
+                self.forget(&key).await?;
+                let message = open.and_then(|open| resolved(overview, &key, &open.title, now));
+                result.extend(message.map(|message| (key, message)));
             }
         }
         Ok(result)
@@ -337,27 +395,27 @@ impl Alerts {
 
 impl Inner {
     async fn send(&self, settings: &Settings, message: &Message) -> Result<(), String> {
-        let mail = async {
-            match &settings.email {
-                Some(mail) => send_mail(mail, message)
-                    .await
-                    .map_err(|err| format!("The email was not sent. {err}")),
-                None => Ok(()),
-            }
-        };
-        let hook = async {
-            match &settings.webhook {
-                Some(url) => self
-                    .post(url, message)
-                    .await
-                    .map_err(|err| format!("The webhook did not work. {err}")),
-                None => Ok(()),
-            }
-        };
         // One that does not work must not stop the other.
-        match tokio::join!(mail, hook) {
-            (Err(mail), Err(hook)) => Err(format!("{mail} {hook}")),
-            (mail, hook) => mail.and(hook),
+        let (mail, hook) = tokio::join!(self.mail(settings, message), self.hook(settings, message));
+        both(mail, hook)
+    }
+
+    async fn mail(&self, settings: &Settings, message: &Message) -> Result<(), String> {
+        match &settings.email {
+            Some(mail) => send_mail(mail, message)
+                .await
+                .map_err(|err| format!("The email was not sent. {err}")),
+            None => Ok(()),
+        }
+    }
+
+    async fn hook(&self, settings: &Settings, message: &Message) -> Result<(), String> {
+        match &settings.webhook {
+            Some(url) => self
+                .post(url, message)
+                .await
+                .map_err(|err| format!("The webhook did not work. {err}")),
+            None => Ok(()),
         }
     }
 
@@ -384,6 +442,7 @@ impl Settings {
         if let Some(mail) = &mut self.email {
             mail.password = None;
         }
+        self.webhook = self.webhook.as_deref().map(without_path);
         self
     }
 
@@ -415,6 +474,13 @@ impl Settings {
             ));
         }
         Ok(())
+    }
+}
+
+fn both(mail: Result<(), String>, hook: Result<(), String>) -> Result<(), String> {
+    match (mail, hook) {
+        (Err(mail), Err(hook)) => Err(format!("{mail} {hook}")),
+        (mail, hook) => mail.and(hook),
     }
 }
 
@@ -518,13 +584,16 @@ fn resolved(overview: &Overview, key: &str, before: &str, now: i64) -> Option<Me
     let kind = match kind {
         "deploy" => return None,
         "usage" => Kind::Usage,
+        "backup" => Kind::Backup,
         _ => Kind::Crash,
     };
     let id: i64 = id.parse().ok()?;
     let app = if id == SERVER {
         None
     } else {
-        Some(overview.apps.iter().find(|app| app.id == id && app.up)?)
+        let found = overview.apps.iter().find(|app| app.id == id);
+        // A backup is as good when the app does not run.
+        Some(found.filter(|app| app.up || kind == Kind::Backup)?)
     };
     Some(Message {
         status: "resolved",
@@ -532,6 +601,7 @@ fn resolved(overview: &Overview, key: &str, before: &str, now: i64) -> Option<Me
         app: app.map(|app| app.name.clone()),
         title: match (app, kind) {
             (Some(app), Kind::Crash) => format!("{} is running again", app.name),
+            (Some(app), Kind::Backup) => format!("{} has a good backup again", app.name),
             (Some(app), _) => format!("{} is back within its limits", app.name),
             (None, _) => "The server is fine again".into(),
         },
@@ -539,6 +609,14 @@ fn resolved(overview: &Overview, key: &str, before: &str, now: i64) -> Option<Me
         at: now,
         url: None,
     })
+}
+
+/// Where a webhook goes, without the part that lets anyone use it.
+fn without_path(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(url) => format!("{}/…", url.origin().ascii_serialization()),
+        Err(_) => "…".into(),
+    }
 }
 
 /// What a service expects to receive.
@@ -654,7 +732,7 @@ mod tests {
             (100 + QUIET, &running),
             (101 + QUIET, &running),
         ] {
-            for message in alerts.compare(overview, at).await.unwrap() {
+            for (_, message) in alerts.compare(overview, at).await.unwrap() {
                 told.push((at, message.status, message.title));
             }
         }
@@ -669,7 +747,14 @@ mod tests {
     async fn stopping_an_app_is_not_good_news_and_a_restart_forgets_nothing() {
         let first = alerts().await;
         let crashed = overview(State::Crashed, Some("It exited with code 1."));
-        assert_eq!(first.compare(&crashed, 0).await.unwrap().len(), 1);
+        let told = first.compare(&crashed, 0).await.unwrap();
+        // Until someone heard about it, a restart tells it again.
+        let unheard = Alerts::open(first.0.db.clone(), first.0.sealed.clone())
+            .await
+            .unwrap();
+        assert_eq!(unheard.compare(&crashed, 1).await.unwrap().len(), 1);
+        let (key, message) = &told[0];
+        first.remember(key, message).await.unwrap();
         let again = Alerts::open(first.0.db.clone(), first.0.sealed.clone())
             .await
             .unwrap();
@@ -679,6 +764,19 @@ mod tests {
         let later = again.compare(&stopped, 10 + QUIET).await.unwrap();
         assert!(later.is_empty());
         assert!(again.0.open.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_good_backup_is_told_as_one() {
+        let alerts = alerts().await;
+        let mut bad = overview(State::Stopped, None);
+        bad.apps[0].backup_problem = Some("The last backup failed.".into());
+        let told = alerts.compare(&bad, 0).await.unwrap();
+        assert_eq!(told[0].1.title, "app-1 has no good backup");
+        let good = overview(State::Stopped, None);
+        let told = alerts.compare(&good, 1).await.unwrap();
+        assert_eq!(told[0].1.title, "app-1 has a good backup again");
+        assert_eq!(told[0].1.kind, Kind::Backup);
     }
 
     #[tokio::test]
@@ -692,7 +790,25 @@ mod tests {
         assert!(alerts.compare(&away, 59).await.unwrap().is_empty());
         let told = alerts.compare(&away, 60).await.unwrap();
         assert_eq!(told.len(), 1);
-        assert_eq!(told[0].title, "Docker is not answering");
+        assert_eq!(told[0].1.title, "Docker is not answering");
+    }
+
+    #[tokio::test]
+    async fn an_app_is_not_fine_because_docker_is_away() {
+        let alerts = alerts().await;
+        let crashed = overview(State::Crashed, Some("It exited with code 1."));
+        assert_eq!(alerts.compare(&crashed, 0).await.unwrap().len(), 1);
+        let away = Overview {
+            docker_error: Some("Docker: connection refused".into()),
+            ..overview(State::Crashed, Some("old"))
+        };
+        for at in [10, 40, 60, 60 + QUIET, 60 + 2 * QUIET] {
+            for (_, message) in alerts.compare(&away, at).await.unwrap() {
+                assert_eq!(message.title, "Docker is not answering");
+            }
+        }
+        let later = 60 + 2 * QUIET + 5;
+        assert!(alerts.compare(&crashed, later).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -721,6 +837,22 @@ mod tests {
             settings.email.as_mut().unwrap().to = bad.into();
             assert!(settings.validate().is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_browser_does_not_get_the_address_of_a_webhook() {
+        let alerts = alerts().await;
+        let to = |webhook: &str| Settings {
+            webhook: Some(webhook.into()),
+            ..Settings::default()
+        };
+        let secret = to("https://hooks.slack.com/services/T0/B0/token");
+        alerts.set(secret.clone()).await.unwrap();
+        let shown = secret.clone().redacted();
+        assert_eq!(shown.webhook.as_deref(), Some("https://hooks.slack.com/…"));
+        assert_eq!(alerts.set(shown).await.unwrap(), secret);
+        assert!(alerts.set(to("https://example.com/…")).await.is_err());
+        assert_eq!(alerts.settings().await.unwrap(), secret);
     }
 
     #[test]

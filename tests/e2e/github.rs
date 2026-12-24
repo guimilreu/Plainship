@@ -11,7 +11,7 @@ use axum::{
     body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, StatusCode as Status},
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -24,20 +24,33 @@ const TOKEN: &str = "token-of-the-installation";
 
 type Files = Vec<(&'static str, String)>;
 
-/// Every commit so far, from the first to the last.
 #[derive(Clone, Default)]
-struct GitHub(Arc<Mutex<Vec<Files>>>);
+struct GitHub(Arc<Mutex<Remote>>);
+
+#[derive(Default)]
+struct Remote {
+    /// Every commit so far, from the first to the last.
+    commits: Vec<Files>,
+    /// How many times an app was registered. Each one has other installations.
+    apps: i64,
+    /// What the repository is called now, if that changed.
+    name: Option<&'static str>,
+    /// Where pushes go.
+    webhook: String,
+}
 
 impl GitHub {
     async fn start(&self) -> String {
         let routes = Router::new()
             .route("/app-manifests/{code}/conversions", post(register))
             .route("/app/installations", get(installations))
-            .route("/app/installations/5/access_tokens", post(access))
+            .route("/app/installations/{id}/access_tokens", post(access))
+            .route("/app/hook/config", patch(set_webhook))
             .route("/installation/repositories", get(repositories))
-            .route("/repos/acme/shop", get(repository))
-            .route("/repos/acme/shop/commits/{branch}", get(head))
-            .route("/repos/acme/shop/tarball/{sha}", get(tarball))
+            .route("/repos/acme/{name}", get(repository))
+            .route("/repos/acme/{name}/installation", get(installation))
+            .route("/repos/acme/{name}/commits/{branch}", get(head))
+            .route("/repos/acme/{name}/tarball/{sha}", get(tarball))
             .with_state(self.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -45,14 +58,19 @@ impl GitHub {
         format!("http://{address}")
     }
 
+    fn installation(&self) -> i64 {
+        4 + self.0.lock().unwrap().apps
+    }
+
     fn commit(&self, files: Files) {
-        self.0.lock().unwrap().push(files);
+        self.0.lock().unwrap().commits.push(files);
     }
 
     /// Commits, and tells the panel like GitHub does.
     async fn push(&self, panel: &Panel, files: Files) {
         self.commit(files);
-        let body = json!({ "ref": "refs/heads/main", "repository": { "full_name": "Acme/Shop" } });
+        let name = self.0.lock().unwrap().name.unwrap_or("Acme/Shop");
+        let body = json!({ "ref": "refs/heads/main", "repository": { "full_name": name } });
         let body = body.to_string();
         let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
         mac.update(body.as_bytes());
@@ -79,10 +97,14 @@ async fn webhook(panel: &Panel, signature: &str, body: String) -> StatusCode {
     request.body(body).send().await.unwrap().status()
 }
 
-async fn register(Path(code): Path<String>) -> Result<Json<Value>, Status> {
+async fn register(
+    State(github): State<GitHub>,
+    Path(code): Path<String>,
+) -> Result<Json<Value>, Status> {
     if code != "right-code" {
         return Err(Status::NOT_FOUND);
     }
+    github.0.lock().unwrap().apps += 1;
     let key = Command::new("openssl").args(["genrsa", "2048"]).output();
     Ok(Json(json!({
         "id": 7,
@@ -93,14 +115,42 @@ async fn register(Path(code): Path<String>) -> Result<Json<Value>, Status> {
     })))
 }
 
-async fn installations(headers: HeaderMap) -> Result<Json<Value>, Status> {
+async fn installations(
+    State(github): State<GitHub>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Status> {
     signed_by_app(&headers)?;
-    Ok(Json(json!([{ "id": 5 }])))
+    Ok(Json(json!([{ "id": github.installation() }])))
 }
 
-async fn access(headers: HeaderMap) -> Result<Json<Value>, Status> {
+async fn installation(
+    State(github): State<GitHub>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Status> {
     signed_by_app(&headers)?;
+    Ok(Json(json!({ "id": github.installation() })))
+}
+
+async fn access(
+    State(github): State<GitHub>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Status> {
+    signed_by_app(&headers)?;
+    if id != github.installation() {
+        return Err(Status::NOT_FOUND);
+    }
     Ok(Json(json!({ "token": TOKEN })))
+}
+
+async fn set_webhook(
+    State(github): State<GitHub>,
+    headers: HeaderMap,
+    Json(config): Json<Value>,
+) -> Result<Json<Value>, Status> {
+    signed_by_app(&headers)?;
+    github.0.lock().unwrap().webhook = config["url"].as_str().unwrap().to_owned();
+    Ok(Json(config))
 }
 
 fn signed_by_app(headers: &HeaderMap) -> Result<(), Status> {
@@ -130,21 +180,29 @@ async fn repositories(headers: HeaderMap) -> Result<Json<Value>, Status> {
     Ok(Json(json!({ "repositories": [details()] })))
 }
 
-async fn repository(headers: HeaderMap) -> Result<Json<Value>, Status> {
+/// Old names work too.
+async fn repository(
+    State(github): State<GitHub>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Status> {
     allowed(&headers)?;
-    Ok(Json(details()))
+    let mut details = details();
+    if let Some(name) = github.0.lock().unwrap().name {
+        details["full_name"] = name.into();
+    }
+    Ok(Json(details))
 }
 
 async fn head(
     State(github): State<GitHub>,
-    Path(branch): Path<String>,
+    Path((_, branch)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, Status> {
     allowed(&headers)?;
     if branch != "heads/main" {
-        return Err(Status::NOT_FOUND);
+        return Err(Status::UNPROCESSABLE_ENTITY);
     }
-    let number = github.0.lock().unwrap().len();
+    let number = github.0.lock().unwrap().commits.len();
     Ok(Json(json!({
         "sha": format!("{number:040x}"),
         "commit": { "message": format!("Change number {number}\n\nWith details.") },
@@ -153,12 +211,12 @@ async fn head(
 
 async fn tarball(
     State(github): State<GitHub>,
-    Path(sha): Path<String>,
+    Path((_, sha)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Bytes, Status> {
     allowed(&headers)?;
     let number = usize::from_str_radix(&sha, 16).unwrap();
-    let files = github.0.lock().unwrap()[number - 1].clone();
+    let files = github.0.lock().unwrap().commits[number - 1].clone();
     let mut archive = tar::Builder::new(Vec::new());
     for (name, content) in files {
         let mut header = tar::Header::new_gnu();
@@ -194,7 +252,7 @@ async fn answer(app: &str, port: u16) -> String {
     docker(&["exec", &container, "wget", "-qO-", &url])
 }
 
-async fn deploy_log(panel: &Panel, app: &str, id: i64) -> String {
+pub async fn deploy_log(panel: &Panel, app: &str, id: i64) -> String {
     let url = format!("{}/api/apps/{app}/deploys/{id}/log", panel.url);
     // It ends by itself, because the deploy did.
     panel
@@ -257,8 +315,9 @@ async fn a_push_becomes_a_version_and_an_old_one_can_come_back() {
         .await;
     assert_eq!(found[0]["name"], REPO);
 
-    // The first version.
-    github.commit(site("one", ""));
+    // The first version. Docker waits for its image longer than for any other
+    // answer.
+    github.commit(site("one", "RUN sleep 125"));
     let source = |branch: &str| {
         json!({
             "name": app, "memory_mb": 128, "repo": format!("https://github.com/{REPO}"),
@@ -279,7 +338,10 @@ async fn a_push_becomes_a_version_and_an_old_one_can_come_back() {
     // Only GitHub can say that there is a new one.
     let forged = webhook(&panel, "sha256=00", "{}".into()).await;
     assert_eq!(forged, StatusCode::UNAUTHORIZED);
-    github.push(&panel, site("two", "")).await;
+    // This one also pretends to be what builds the code of every app, and what
+    // receives the visitors.
+    let labels = "LABEL plainship.builder=1 plainship.proxy=1 plainship.task=1";
+    github.push(&panel, site("two", labels)).await;
     let second = panel.wait_deploy(&app, repeated, "running").await;
     assert_eq!(answer(&app, 80).await, "two");
     let log = deploy_log(&panel, &app, second).await;
@@ -350,6 +412,31 @@ async fn a_push_becomes_a_version_and_an_old_one_can_come_back() {
         "deploy succeeded",
     ];
     assert_eq!(history, expected);
+
+    // Connecting again gives access with other numbers, and the repository has
+    // another name now. The same code twice makes one image with two names.
+    let (_, asked) = manifest().await;
+    let state = asked["state"].as_str().unwrap();
+    let connected = panel.post("/api/github/connect", answer_from_github(state));
+    assert_eq!(connected.await, StatusCode::OK);
+    let again = format!("{path}/deploy");
+    let status = panel.post(&again, json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let last = panel.wait_deploy(&app, last, "running").await;
+    github.0.lock().unwrap().name = Some("acme/store");
+    github.push(&panel, site("seven", "")).await;
+    let last = panel.wait_deploy(&app, last, "running").await;
+    assert_eq!(answer(&app, 80).await, "seven");
+    let status = panel.post(&again, json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    panel.wait_deploy(&app, last, "running").await;
+
+    let domain = format!("other-{app}.localhost");
+    let new = json!({ "domain": domain });
+    let (status, _) = panel.send(Method::PUT, "/api/panel/domain", new).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let webhook = format!("https://{domain}/api/github/webhook");
+    assert_eq!(github.0.lock().unwrap().webhook, webhook);
 
     clean_up(&panel, &app).await;
     remove_proxy(&mut panel);
@@ -424,7 +511,8 @@ async fn code_without_a_dockerfile_is_built_too() {
     // The code is the same, and what it is built with is not.
     let mut last = id;
     for word in ["a-first-word", "a-second-word"] {
-        let env = json!([{ "key": "WORD", "value": word }]);
+        // The app listens where its own PORT says.
+        let env = json!([{ "key": "PORT", "value": "4000" }, { "key": "WORD", "value": word }]);
         let path = format!("/api/apps/{app}/env");
         let (status, _) = panel.send(Method::PUT, &path, env).await;
         assert_eq!(status, StatusCode::ACCEPTED);

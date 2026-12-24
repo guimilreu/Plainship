@@ -6,7 +6,10 @@
 
 use std::{
     env, fs, io,
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread::sleep,
@@ -15,6 +18,7 @@ use std::{
 
 use flate2::read::GzDecoder;
 use reqwest::Client;
+use tokio::signal::unix::{SignalKind, signal};
 
 use crate::{auth, db};
 
@@ -51,6 +55,12 @@ impl Previous {
         fs::copy(UNIT, &self.unit)?;
         remove(&self.state)?;
         db::copy(&state(), &self.state).await
+    }
+
+    fn is_whole(&self) -> bool {
+        [&self.binary, &self.unit, &self.state]
+            .into_iter()
+            .all(|file| file.metadata().is_ok_and(|file| file.len() > 0))
     }
 
     fn forget(&self) -> io::Result<()> {
@@ -95,6 +105,8 @@ pub async fn install() -> io::Result<()> {
     }
     if is_upgrade && let Err(err) = previous.keep().await {
         run("systemctl", &["start", "plainship"])?;
+        // Half of one version and half of another is nothing to go back to.
+        previous.forget()?;
         return Err(err);
     }
 
@@ -143,6 +155,8 @@ pub async fn upgrade(version: Option<&str>) -> io::Result<()> {
 
     let client = Client::builder()
         .user_agent("plainship")
+        // Not even when the answer is to look somewhere else.
+        .https_only(base.starts_with("https://"))
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(600))
         .build()
@@ -181,28 +195,37 @@ pub async fn upgrade(version: Option<&str>) -> io::Result<()> {
 pub async fn revert() -> io::Result<()> {
     let _lock = prepare()?;
     let previous = Previous::new();
-    let Some(version) = version_of(&previous.binary) else {
+    let version = version_of(&previous.binary).filter(|_| previous.is_whole());
+    let Some(version) = version else {
         return Err(io::Error::other(
             "There is no earlier version to go back to.",
         ));
     };
-    run("systemctl", &["stop", "plainship"])?;
-    go_back(&previous).await?;
+    if let Err(err) = go_back(&previous).await {
+        // Whichever version is there now is better than none.
+        succeeds("systemctl", &["start", "plainship"]);
+        return Err(err);
+    }
     println!("Plainship {version} is running again.");
     Ok(())
 }
 
 async fn go_back(previous: &Previous) -> io::Result<()> {
+    let before = db::version(&previous.state).await?;
     // Fails when it is not running, which is fine.
     succeeds("systemctl", &["stop", "plainship"]);
-    // An earlier version does not know how to read newer data.
-    if db::version(&state()).await? != db::version(&previous.state).await? {
+    // An earlier version does not know how to read newer data, and nobody can
+    // read what is damaged.
+    if db::version(&state()).await.ok() != Some(before) {
+        // Whole before anything is moved, because the disk can be full.
+        let next = Path::new(DATA).join("plainship.db.next");
+        fs::copy(&previous.state, &next)?;
         let newer = Path::new(DATA).join("plainship.db.newer");
         fs::rename(state(), &newer)?;
         for ending in ["-wal", "-shm"] {
             remove(&Path::new(DATA).join(format!("plainship.db{ending}")))?;
         }
-        fs::copy(&previous.state, state())?;
+        fs::rename(&next, state())?;
         own_data()?;
         println!(
             "The apps and settings of the panel are as they were before the upgrade. The newer ones are in {}.",
@@ -210,7 +233,9 @@ async fn go_back(previous: &Previous) -> io::Result<()> {
         );
     }
     replace(&previous.binary, BINARY)?;
-    fs::copy(&previous.unit, UNIT)?;
+    let next = format!("{UNIT}.next");
+    fs::copy(&previous.unit, &next)?;
+    fs::rename(next, UNIT)?;
     start()?;
     previous.forget()
 }
@@ -229,6 +254,9 @@ fn prepare() -> io::Result<fs::File> {
     let lock = fs::File::create("/run/plainship-install.lock")?;
     lock.try_lock()
         .map_err(|_| io::Error::other("Another install or upgrade is running."))?;
+    // Losing the connection to the server must not leave this halfway. Asking
+    // to hear about it is enough for the program to go on.
+    let _ = signal(SignalKind::hangup())?;
     Ok(lock)
 }
 
@@ -271,7 +299,8 @@ fn greet() {
         link
     });
     println!("It only listens on this server. From your computer, run:\n");
-    println!("  ssh -L 4600:127.0.0.1:4600 root@<address of this server>\n");
+    let user = env::var("SUDO_USER").unwrap_or_else(|_| "root".into());
+    println!("  ssh -L 4600:127.0.0.1:4600 {user}@<address of this server>\n");
     match link {
         Some(link) => println!("Then create your account at:\n\n  {link}\n"),
         None => println!("Then open http://127.0.0.1:4600\n"),
@@ -330,7 +359,8 @@ fn version_of(binary: &Path) -> Option<String> {
 }
 
 fn run(program: &str, args: &[&str]) -> io::Result<()> {
-    let output = Command::new(program).args(args).output()?;
+    // In a group of its own, which the terminal does not end.
+    let output = Command::new(program).args(args).process_group(0).output()?;
     if output.status.success() {
         return Ok(());
     }
@@ -342,6 +372,7 @@ fn succeeds(program: &str, args: &[&str]) -> bool {
     let mut command = Command::new(program);
     command
         .args(args)
+        .process_group(0)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     command.status().is_ok_and(|status| status.success())

@@ -91,19 +91,19 @@ To move to a newer version of PostgreSQL:
 
 ## Folders
 
-A new version of an app starts from its image, so whatever the app wrote is gone. In the settings of the app, add the folders that must stay, such as `/app/uploads`.
+A new version of an app starts from its image, so whatever the app wrote is gone. In the settings of the app, add the folders that must stay, such as `/app/uploads`. What the running version already has there is copied.
 
 An app with folders stops for a moment on every deploy, because two versions must not write to the same files. If the new version does not start, the old one comes back.
 
 ## Backups
 
-Backups go to a storage outside of your server. Create a bucket at any S3-compatible provider with a key that can only use that bucket, and enter both in **Settings**. Plainship writes, reads, and deletes a file to check them.
+Backups go to a storage outside of your server. Create a bucket at any S3-compatible provider with a key that can only use that bucket, and enter both in **Settings**. Plainship writes, reads, and deletes a file to check them. A bucket with Object Lock does not work.
 
 From then on, databases and folders are backed up every day, and the last 14 are kept. Change that on the **Backups** page of each one.
 
 - **Tested.** The backup of a database is loaded into an empty copy, at least once a day, and what is in there is counted. The backup of a folder is read to its end, and its files are counted.
 - **Pause.** An app with folders is paused while they are copied, so that no file changes halfway. With a lot of files, that can take minutes. Choose a quiet hour, or turn the pause off, on its **Backups** page.
-- **Restore.** The backup is loaded next to the current data, and only then takes its place. The replaced data stays for 3 days, and one button switches back.
+- **Restore.** The backup is loaded next to the current data, and only then takes its place. The replaced data stays for 3 days, and one button switches back. A folder that you added after the backup stays as it is.
 - **Without Plainship.** The files are a compressed `pg_dumpall`, a Redis snapshot, or a tar. For example: `gunzip -c file.postgres.sql.gz | psql -U postgres`.
 
 ## Alerts

@@ -22,7 +22,10 @@ pub async fn open(dir: &Path) -> io::Result<SqlitePool> {
     // The directory may have existed already, with wider permissions.
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
 
-    let pool = connect(options(dir, "plainship.db"), 4).await?;
+    // What it says must still be true after a power failure. A deploy that it
+    // forgot, for example, would leave data that nobody knows about.
+    let options = options(dir, "plainship.db").synchronous(SqliteSynchronous::Full);
+    let pool = connect(options, 4).await?;
     migrate(&pool).await?;
     Ok(pool)
 }

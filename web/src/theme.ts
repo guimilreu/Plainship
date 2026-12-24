@@ -1,11 +1,8 @@
 import { useEffect, useState } from 'react'
 
+// `theme.js` reads it too.
 const KEY = 'plainship-theme'
 const system = matchMedia('(prefers-color-scheme: dark)')
-
-const apply = (theme: string | null) => {
-  document.documentElement.style.colorScheme = theme ?? ''
-}
 
 /** Follows the system until someone chooses. */
 export function useTheme(): [dark: boolean, setDark: (dark: boolean) => void] {
@@ -21,11 +18,8 @@ export function useTheme(): [dark: boolean, setDark: (dark: boolean) => void] {
   const setDark = (dark: boolean) => {
     const next = dark ? 'dark' : 'light'
     localStorage.setItem(KEY, next)
-    apply(next)
+    document.documentElement.style.colorScheme = next
     setTheme(next)
   }
   return [theme ? theme === 'dark' : systemDark, setDark]
 }
-
-/** Runs before the first paint, so that the page never flashes. */
-export const applySavedTheme = () => apply(localStorage.getItem(KEY))

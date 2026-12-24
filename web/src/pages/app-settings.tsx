@@ -1,9 +1,10 @@
 import { ArrowSquareOutIcon, PlusIcon, TrashIcon } from '@phosphor-icons/react'
-import { type ClipboardEvent, type FormEvent, useEffect, useState } from 'react'
+import { type ChangeEvent, type ClipboardEvent, type FormEvent, useEffect, useState } from 'react'
 import { useLocation } from 'wouter'
 import { type AppDetails, type AppStatus, type Source, type Variable, api } from '../api'
 import { toDomain } from '../domain'
-import { ErrorText, Field, verbatim } from '../form'
+import { parseEnv } from '../env'
+import { Confirm, ErrorText, Field, verbatim } from '../form'
 import { useAction } from '../hooks'
 import { Folders } from './app-data'
 
@@ -68,15 +69,15 @@ export function Domains({ app, details, refresh }: Props) {
                   <ArrowSquareOutIcon weight="bold" />
                 </a>
               )}
-              <button
+              <Confirm
+                label={<TrashIcon weight="bold" />}
                 className="pill icon"
+                name={`Remove ${name}`}
+                question={`Remove ${name}? It stops opening ${app.name} at once.`}
+                yes="Yes, remove it"
                 disabled={busy}
-                onClick={() => remove(name)}
-                aria-label={`Remove ${name}`}
-                title={`Remove ${name}`}
-              >
-                <TrashIcon weight="bold" />
-              </button>
+                onConfirm={() => remove(name)}
+              />
             </li>
           ))}
         </ul>
@@ -101,20 +102,29 @@ export function Domains({ app, details, refresh }: Props) {
   )
 }
 
-/** Reads the lines of a `.env` file. */
-export function parseEnv(text: string): Variable[] {
-  return text.split(/\r?\n/).flatMap((line) => {
-    const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line)
-    if (!match) return []
-    const [, key, raw] = match as unknown as [string, string, string]
-    const quoted = /^(["'])(.*)\1$/.exec(raw)
-    return [{ key, value: quoted ? quoted[2]! : raw.replace(/\s+#.*$/, '') }]
-  })
+interface Draft {
+  /** What the server had when it was started. */
+  saved: Variable[]
+  variables: Variable[]
 }
+
+/** What was typed and not saved, while someone looks at another page. */
+const drafts = new Map<string, Draft>()
+export const forgetDrafts = () => drafts.clear()
+
+/** Goes on with a draft, and keeps what was added somewhere else since then. */
+function resume(draft: Draft | undefined, env: Variable[]): Variable[] {
+  if (!draft) return env
+  const known = new Set([...draft.saved, ...draft.variables].map(({ key }) => key))
+  return [...draft.variables, ...env.filter(({ key }) => !known.has(key))]
+}
+
+const EMPTY: Variable = { key: '', value: '' }
 
 export function Environment({ app }: { app: AppStatus }) {
   const [saved, setSaved] = useState<Variable[] | null>(null)
   const [variables, setVariables] = useState<Variable[]>([])
+  const [ignored, setIgnored] = useState<string[]>([])
   const [revealed, setRevealed] = useState(false)
   const { busy, error, run } = useAction()
 
@@ -122,24 +132,39 @@ export function Environment({ app }: { app: AppStatus }) {
     run(async () => {
       const env = await api.env(app.name)
       setSaved(env)
-      setVariables(env.length > 0 ? env : [{ key: '', value: '' }])
+      setVariables(resume(drafts.get(app.name), env))
     })
   }, [app.name, run])
 
-  const change = (index: number, part: Partial<Variable>) =>
-    setVariables(variables.map((v, i) => (i === index ? { ...v, ...part } : v)))
-
-  const paste = (event: ClipboardEvent, index: number) => {
-    const pasted = parseEnv(event.clipboardData.getData('text'))
-    if (pasted.length === 0) return
-    event.preventDefault()
-    const keys = new Set(pasted.map(({ key }) => key))
-    const kept = variables.filter(({ key }, i) => i !== index && key && !keys.has(key))
-    setVariables([...kept, ...pasted])
-  }
-
   const wanted = variables.filter(({ key, value }) => key || value)
   const changed = saved !== null && JSON.stringify(wanted) !== JSON.stringify(saved)
+  useEffect(() => {
+    if (changed) drafts.set(app.name, { saved, variables })
+    else if (saved) drafts.delete(app.name)
+  }, [app.name, changed, saved, variables])
+
+  const rows = variables.length > 0 ? variables : [EMPTY]
+  const change = (index: number, part: Partial<Variable>) =>
+    setVariables(rows.map((v, i) => (i === index ? { ...v, ...part } : v)))
+
+  const pasteName = (event: ClipboardEvent) => {
+    const pasted = parseEnv(event.clipboardData.getData('text'))
+    if (pasted.variables.length === 0) return
+    event.preventDefault()
+    // The last one wins, as in a file.
+    const added = new Map(pasted.variables.map(({ key, value }) => [key, value]))
+    const kept = wanted.filter(({ key }) => !added.has(key))
+    setVariables([...kept, ...Array.from(added, ([key, value]) => ({ key, value }))])
+    setIgnored(pasted.ignored)
+  }
+  // A field with one line would join them.
+  const pasteValue = (event: ClipboardEvent, index: number) => {
+    const text = event.clipboardData.getData('text').trimEnd()
+    if (!text.includes('\n')) return
+    event.preventDefault()
+    change(index, { value: text })
+  }
+
   const save = async (event: FormEvent) => {
     event.preventDefault()
     if (await run(() => api.setEnv(app.name, wanted))) setSaved(wanted)
@@ -159,49 +184,69 @@ export function Environment({ app }: { app: AppStatus }) {
         {app.repo && ' If your build uses them too, deploy again after saving.'}
       </p>
       <ul className="variables">
-        {variables.map(({ key, value }, index) => (
-          <li key={index}>
-            <input
-              className="code"
-              value={key}
-              onChange={(event) => change(index, { key: event.target.value })}
-              onPaste={(event) => paste(event, index)}
-              placeholder="NAME"
-              aria-label={`Name of variable ${index + 1}`}
-              autoCapitalize="none"
-              autoComplete="off"
-              spellCheck={false}
-            />
-            <input
-              className="code"
-              type={revealed ? 'text' : 'password'}
-              value={value}
-              onChange={(event) => change(index, { value: event.target.value })}
-              placeholder="value"
-              aria-label={`Value of ${key || `variable ${index + 1}`}`}
-              autoComplete="off"
-              spellCheck={false}
-            />
-            <button
-              type="button"
-              className="pill icon"
-              onClick={() => setVariables(variables.filter((_, i) => i !== index))}
-              aria-label={`Remove ${key || `variable ${index + 1}`}`}
-              title="Remove"
-            >
-              <TrashIcon weight="bold" />
-            </button>
-          </li>
-        ))}
+        {rows.map(({ key, value }, index) => {
+          const isLong = value.includes('\n')
+          const field = {
+            className: 'code',
+            value,
+            placeholder: 'value',
+            'aria-label': `Value of ${key || `variable ${index + 1}`}`,
+            onPaste: (event: ClipboardEvent) => pasteValue(event, index),
+            onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
+              change(index, { value: event.target.value }),
+            ...verbatim,
+          }
+          return (
+            <li key={index}>
+              <input
+                className="code"
+                value={key}
+                onChange={(event) => change(index, { key: event.target.value })}
+                onPaste={pasteName}
+                placeholder="NAME"
+                aria-label={`Name of variable ${index + 1}`}
+                {...verbatim}
+              />
+              {isLong && revealed ? (
+                <textarea rows={Math.min(8, value.split('\n').length)} {...field} />
+              ) : (
+                <input
+                  {...field}
+                  type={revealed ? 'text' : 'password'}
+                  readOnly={isLong}
+                  title={isLong ? 'It has more than one line. Show values to change it.' : undefined}
+                />
+              )}
+              <button
+                type="button"
+                className="pill icon"
+                onClick={() => setVariables(rows.filter((_, i) => i !== index))}
+                aria-label={`Remove ${key || `variable ${index + 1}`}`}
+                title="Remove"
+              >
+                <TrashIcon weight="bold" />
+              </button>
+            </li>
+          )
+        })}
       </ul>
-      <button
-        type="button"
-        className="pill"
-        onClick={() => setVariables([...variables, { key: '', value: '' }])}
-      >
-        <PlusIcon weight="bold" />
-        Add variable
-      </button>
+      {ignored.length > 0 && (
+        <p role="status">
+          Left out {ignored.join(', ')}, because a name can only have letters, numbers, and
+          underscores.
+        </p>
+      )}
+      <div className="row">
+        <button type="button" className="pill" onClick={() => setVariables([...rows, EMPTY])}>
+          <PlusIcon weight="bold" />
+          Add variable
+        </button>
+        {changed && (
+          <button type="button" className="pill" onClick={() => setVariables(saved)}>
+            Undo changes
+          </button>
+        )}
+      </div>
       <ErrorText text={error} />
       <SaveRow app={app} disabled={busy || !changed || app.state === 'deploying'} />
     </form>
@@ -215,7 +260,7 @@ export function Settings({ app, details, refresh }: Props) {
       {!details.source && app.kind === 'app' && <Image app={app} />}
       <Resources app={app} details={details} refresh={refresh} />
       {app.kind === 'app' && <Folders app={app} details={details} refresh={refresh} />}
-      <Removal app={app} />
+      <Removal app={app} details={details} />
     </div>
   )
 }
@@ -258,8 +303,10 @@ interface CodeProps {
 
 function Code({ app, source, refresh }: CodeProps) {
   const { busy, error, run } = useAction()
+  const [done, setDone] = useState(false)
   const save = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    setDone(false)
     const form = new FormData(event.currentTarget)
     const text = (name: string) => String(form.get(name)).trim()
     const deploy = (event.nativeEvent as SubmitEvent).submitter?.id === 'deploy'
@@ -274,10 +321,12 @@ function Code({ app, source, refresh }: CodeProps) {
       })
       if (deploy) await api.deploy(app.name)
     })
-    if (saved) refresh()
+    if (!saved) return
+    setDone(!deploy)
+    refresh()
   }
   return (
-    <form className="card" onSubmit={save}>
+    <form className="card" onSubmit={save} onChange={() => setDone(false)}>
       <div className="card-head">
         <h2>Code</h2>
         <a
@@ -309,19 +358,25 @@ function Code({ app, source, refresh }: CodeProps) {
         />
         <label className="check">
           <input type="checkbox" name="auto" defaultChecked={source.auto_deploy} />
-          {source.installation_id === null
-            ? 'Deploy on every push, once GitHub is connected'
-            : 'Deploy on every push'}
+          Deploy on every push
         </label>
       </div>
+      {source.installation_id === null && (
+        <p>
+          Pushes only arrive from repositories that Plainship can read through GitHub, which you
+          connect in Settings.
+        </p>
+      )}
       <ErrorText text={error} />
-      <div className="row">
-        <button id="deploy" className="pill dark" disabled={busy || app.state === 'deploying'}>
+      <div className="save">
+        {/* First, because it is the one that Enter uses. */}
+        <button className="pill dark" disabled={busy}>
+          Save
+        </button>
+        <button id="deploy" className="pill" disabled={busy || app.state === 'deploying'}>
           Save and deploy
         </button>
-        <button className="pill" disabled={busy}>
-          Only save
-        </button>
+        <small role="status">{done && 'Saved. The next deploy uses it.'}</small>
       </div>
     </form>
   )
@@ -368,7 +423,7 @@ function Resources({ app, details, refresh }: Props) {
           type="number"
           inputMode="decimal"
           min={0.1}
-          step={0.1}
+          step={0.01}
           defaultValue={settings.cpu_millis === null ? '' : settings.cpu_millis / 1000}
           placeholder="No limit"
         />
@@ -404,22 +459,31 @@ function Resources({ app, details, refresh }: Props) {
   )
 }
 
-function Removal({ app }: { app: AppStatus }) {
+function Removal({ app, details }: { app: AppStatus; details: AppDetails }) {
   const [, navigate] = useLocation()
   const { busy, error, run } = useAction()
   const [confirming, setConfirming] = useState(false)
   const [typed, setTyped] = useState('')
-  const hasData = app.folders.length > 0
+  const { has_data: hasData, has_backups: hasBackups } = details
   const remove = async () => {
-    if (await run(() => api.remove(app.name))) navigate('/')
+    const removed = await run(() => api.remove(app.name))
+    if (!removed) return
+    drafts.delete(app.name)
+    // It takes a while, and someone may be somewhere else by then.
+    if (location.pathname.startsWith(`/apps/${app.name}/`)) navigate('/')
+  }
+  const cancel = () => {
+    setConfirming(false)
+    setTyped('')
   }
   return (
     <section className="card">
       <h2>Delete {app.name}</h2>
       <p>
         {hasData
-          ? 'This stops it and deletes all of its data and logs. It cannot be undone. Backups stay in your storage.'
+          ? 'This stops it and deletes all of its data, logs, domains, and variables. It cannot be undone.'
           : 'This stops the app and removes it, together with its logs, domains, and variables. It cannot be undone.'}
+        {hasBackups && ' Its backups stay in your storage.'}
       </p>
       {confirming && hasData && (
         <Field
@@ -441,7 +505,7 @@ function Removal({ app }: { app: AppStatus }) {
             >
               Yes, delete {app.name}
             </button>
-            <button className="pill" onClick={() => setConfirming(false)} autoFocus={!hasData}>
+            <button className="pill" onClick={cancel} autoFocus={!hasData}>
               Keep it
             </button>
           </>

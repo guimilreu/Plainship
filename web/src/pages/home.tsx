@@ -9,7 +9,6 @@ import {
   StateLabel,
   about,
   headline,
-  memory,
   needsAttention,
   poseOf,
 } from '../status'
@@ -52,17 +51,13 @@ function Tile({ app }: { app: AppStatus }) {
   return (
     <Link href={`/apps/${app.name}`} className="tile">
       <AppIcon app={app} />
-      <span className="names">
+      <span>
         <strong>{app.name}</strong>
         <small>{app.domains[0] ?? app.repo ?? about(app)}</small>
       </span>
       <span className="facts">
         <StateLabel state={app.state} />
-        {app.usage ? (
-          <span title="Memory in use">{bytes(app.usage.memory)}</span>
-        ) : (
-          <span title="Memory limit">{memory(app.memory_mb)}</span>
-        )}
+        {app.usage && <span title="Memory in use">{bytes(app.usage.memory)}</span>}
       </span>
     </Link>
   )

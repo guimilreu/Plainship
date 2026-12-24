@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { AxeBuilder } from '@axe-core/playwright'
 import { type Page, expect, test } from '@playwright/test'
+import { parseEnv } from '../src/env'
 import { type FakeGitHub, startGitHub } from './github'
 
 const IMAGE = 'nginx:1.29-alpine'
@@ -114,6 +115,41 @@ async function review(page: Page) {
   await page.setViewportSize({ width: 1280, height: 800 })
 }
 
+test('a pasted .env keeps every value, and says what it leaves out', () => {
+  const file = [
+    '# comment',
+    'PLAIN=a #b',
+    'export MODE=fast # why',
+    'TOKEN="a b" # note',
+    'EMPTY=',
+    'NOTHING= # later',
+    "SINGLE='a#b\\n'",
+    'URL=postgres://u:p#1@h/db',
+    'LINES="one\\ntwo"',
+    'JSON={"a":"b"}',
+    'KEY="-----BEGIN KEY-----',
+    'abcDEF123==',
+    '-----END KEY-----"',
+    'MY-NAME=1',
+    'LAST=1',
+  ].join('\r\n')
+  const { variables, ignored } = parseEnv(file)
+  expect(Object.fromEntries(variables.map(({ key, value }) => [key, value]))).toEqual({
+    PLAIN: 'a',
+    MODE: 'fast',
+    TOKEN: 'a b',
+    EMPTY: '',
+    NOTHING: '',
+    SINGLE: 'a#b\\n',
+    URL: 'postgres://u:p#1@h/db',
+    LINES: 'one\ntwo',
+    JSON: '{"a":"b"}',
+    KEY: '-----BEGIN KEY-----\nabcDEF123==\n-----END KEY-----',
+    LAST: '1',
+  })
+  expect(ignored).toEqual(['MY-NAME'])
+})
+
 test('from the setup link to a running app, and back to nothing', async ({ page }) => {
   await page.goto(setupUrl)
   await review(page)
@@ -187,6 +223,10 @@ test('from the setup link to a running app, and back to nothing', async ({ page 
   await expect(page.getByLabel('Value of TOKEN')).toHaveValue('a b')
   await expect(page.getByLabel('Value of MODE')).toHaveValue('fast')
   await review(page)
+  // What was not saved is still there after a look at something else.
+  await page.getByRole('link', { name: 'Domains' }).click()
+  await page.getByRole('link', { name: 'Environment' }).click()
+  await expect(page.getByLabel('Value of TOKEN')).toHaveValue('a b')
   await page.getByRole('button', { name: 'Save' }).click()
   await expect(page.getByRole('heading', { name: `Deploying ${NAME}` })).toBeVisible()
   await expect(page.getByRole('heading', { name: `${NAME} is running` })).toBeVisible({
@@ -194,6 +234,29 @@ test('from the setup link to a running app, and back to nothing', async ({ page 
   })
   await page.reload()
   await expect(page.getByLabel('Value of MODE')).toHaveValue('fast')
+
+  // One that fails leaves the app as it was, and is what comes back with Try again.
+  const missing = { data: { image: 'plainship.invalid/nothing:1' } }
+  const failing = await page.request.post(`${PANEL}/api/apps/${NAME}/deploy`, missing)
+  expect(failing.ok()).toBe(true)
+  await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible({ timeout: 60_000 })
+  await expect(page.getByRole('link', { name: 'Visit' })).toBeVisible()
+  await review(page)
+  await page.getByRole('button', { name: 'Try again' }).click()
+  await expect(page.getByRole('heading', { name: `Deploying ${NAME}` })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible({ timeout: 60_000 })
+  const { deploys } = await (await page.request.get(`${PANEL}/api/apps/${NAME}`)).json()
+  expect(deploys[0].image).toBe(deploys[1].image)
+  await page.getByRole('button', { name: 'Restart' }).click()
+  await expect(page.getByRole('heading', { name: `${NAME} is running` })).toBeVisible({
+    timeout: 60_000,
+  })
+
+  await page.getByRole('link', { name: 'Domains' }).click()
+  await page.getByRole('button', { name: `Remove ${NAME}.localhost` }).click()
+  await review(page)
+  await page.getByRole('button', { name: 'Yes, remove it' }).click()
+  await expect(page.getByRole('heading', { name: 'Give it a domain' })).toBeVisible()
 
   await page.getByRole('button', { name: 'Stop' }).click()
   await expect(page.getByRole('heading', { name: `${NAME} is stopped` })).toBeVisible({
@@ -231,9 +294,10 @@ test('from the setup link to a running app, and back to nothing', async ({ page 
   await review(page)
   await page.getByRole('button', { name: 'Save and send a test' }).click()
   await expect(page.getByText(/a test is on its way|did not work/)).toBeVisible()
+  await expect(page.getByLabel('Webhook')).toHaveValue(`${new URL(github.url).origin}/…`)
   await page.getByLabel('Days to keep').fill('30')
   await page.getByRole('button', { name: 'Save', exact: true }).last().click()
-  await expect(page.getByLabel('Days to keep')).toBeEnabled()
+  await expect(page.getByText('Saved.', { exact: true })).toBeVisible()
   await page.getByLabel('Current password').fill('not this one')
   await page.getByLabel('New password').fill('another long password')
   await page.keyboard.press('Enter')
@@ -245,8 +309,13 @@ test('from the setup link to a running app, and back to nothing', async ({ page 
   await expect(page.getByLabel('Memory above')).toHaveValue('80')
   await expect(page.getByLabel('Days to keep')).toHaveValue('30')
 
+  // Every tab closes with it.
+  const other = await page.context().newPage()
+  await other.goto(`${PANEL}/settings`)
+  await expect(other.getByRole('heading', { name: 'Address of this panel' })).toBeVisible()
   await page.getByRole('button', { name: 'Sign out' }).click()
   await expect(page.getByRole('heading', { name: 'Welcome back' })).toBeVisible()
+  await expect(other.getByRole('heading', { name: 'Welcome back' })).toBeVisible()
 })
 
 /** Starts a real S3 server, and gives its address. */
@@ -375,7 +444,7 @@ test('from an empty database to a restored one, and back', async ({ page }) => {
   await review(page)
   await page.getByRole('button', { name: 'Yes, restore it' }).click()
   await expect(page.getByRole('heading', { name: `Restoring ${database}` })).toBeVisible()
-  const switchBack = page.getByRole('button', { name: 'Switch to the replaced data' })
+  const switchBack = page.getByRole('button', { name: /^Switch to it, in use until/ })
   await expect(switchBack).toBeEnabled({ timeout: 60_000 })
   await review(page)
   await switchBack.click()

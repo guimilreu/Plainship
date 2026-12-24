@@ -97,15 +97,16 @@ pub struct NewPassword {
 pub async fn change_password(
     State(panel): State<Arc<Panel>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    proxied: Option<Extension<BehindProxy>>,
     Session(session): Session,
     Json(password): Json<NewPassword>,
-) -> Result<StatusCode> {
+) -> Result<Response> {
     let session = session.unwrap_or_default();
-    panel
+    let session = panel
         .auth
         .change_password(peer.ip(), &session, &password.current, &password.new)
         .await?;
-    Ok(StatusCode::NO_CONTENT)
+    with_cookie(&session, SESSION_SECONDS, proxied.is_some())
 }
 
 #[derive(Deserialize)]
@@ -116,7 +117,7 @@ pub struct PanelDomain {
 pub async fn panel(State(panel): State<Arc<Panel>>) -> Result<Json<Value>> {
     let domain = match panel.apps.panel_domain().await? {
         Some(name) => Some(Domain {
-            ready: panel.apps.proxy.secured().await?.contains(&name),
+            ready: panel.apps.proxy.secured().await.contains(&name),
             name,
         }),
         None => None,

@@ -35,6 +35,10 @@ const WORK: &str = "/work";
 const PLAN: &str = "plan";
 const TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const DISK_IS_FULL: &str = "The build failed because the disk of this server is full.";
+/// More than any Dockerfile that someone wrote.
+const MAX_DOCKERFILE: &str = "1048576";
+/// A line that never ends is cut here.
+const MAX_LINE: usize = 64 * 1024;
 /// BuildKit uses memory even when it has nothing to do.
 const IDLE: Duration = Duration::from_secs(10 * 60);
 
@@ -61,23 +65,31 @@ pub struct Source<'a> {
 /// Ends the build if the deploy that wanted it is gone, and lets the next one
 /// start only after that.
 struct Running {
-    engine: Engine,
+    builder: Builder,
     container: String,
     turn: Option<OwnedSemaphorePermit>,
+    /// How many builds there were, with this one.
+    number: u64,
     finished: bool,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
-        let (engine, container) = (self.engine.clone(), std::mem::take(&mut self.container));
-        let turn = self.turn.take();
+        let (builder, container) = (self.builder.clone(), std::mem::take(&mut self.container));
+        let (turn, number, finished) = (self.turn.take(), self.number, self.finished);
         tokio::spawn(async move {
-            let _ = engine.exec(&container, &["pkill", "buildctl"]).await;
-            let _ = engine.clean_up(Some(PLAN)).await;
+            if !finished {
+                let engine = &builder.engine;
+                // The next build uses the same directory, so this one has to be
+                // over before that.
+                let end = "pkill buildctl; for _ in $(seq 50); do \
+                           pgrep buildctl > /dev/null || exit; sleep 0.1; done; \
+                           pkill -9 buildctl";
+                let _ = engine.exec(&container, &["sh", "-c", end]).await;
+                let _ = engine.clean_up(Some(PLAN)).await;
+            }
             drop(turn);
+            builder.stop_when_idle(&container, number).await;
         });
     }
 }
@@ -106,12 +118,13 @@ impl Builder {
         archive: impl Stream<Item = io::Result<Bytes>> + Send + 'static,
         journal: &Journal,
     ) -> Result<()> {
-        let builds = self.builds.fetch_add(1, Ordering::Relaxed) + 1;
+        let number = self.builds.fetch_add(1, Ordering::Relaxed) + 1;
         let container = self.engine.builder(IMAGE).await?;
         let mut running = Running {
-            engine: self.engine.clone(),
+            builder: self.clone(),
             container: container.clone(),
             turn: Some(turn),
+            number,
             finished: false,
         };
         let result = timeout(TIMEOUT, self.run(&container, source, archive, journal))
@@ -122,7 +135,6 @@ impl Builder {
                 ))
             });
         running.finished = result.is_ok();
-        self.stop_when_idle(container, builds);
         result
     }
 
@@ -154,14 +166,18 @@ impl Builder {
             )));
         }
         // A link in the repository can point to anywhere in this container.
-        let (_, real) = engine.exec(container, &["realpath", &dir]).await?;
-        let dir = real.trim_end().to_owned();
-        if dir != top && !dir.starts_with(&format!("{top}/")) {
-            return Err(Error::Invalid(format!(
-                "{} is a link that leaves the repository.",
-                source.root_dir
-            )));
-        }
+        let inside = async |path: &str, name: &str| {
+            let (_, real) = engine.exec(container, &["realpath", path]).await?;
+            let real = real.trim_end();
+            if real == top || real.starts_with(&format!("{top}/")) {
+                Ok(real.to_owned())
+            } else {
+                Err(Error::Invalid(format!(
+                    "{name} is a link that leaves the repository."
+                )))
+            }
+        };
+        let dir = inside(&dir, source.root_dir).await?;
 
         let dockerfile = source.dockerfile.unwrap_or("Dockerfile");
         let has_dockerfile = engine
@@ -190,8 +206,20 @@ impl Builder {
             arg("--opt", cache);
             // Other users of the server can see the arguments of a program, so
             // only what the Dockerfile asks for goes there.
-            let path = format!("{dir}/{dockerfile}");
-            let (_, text) = engine.exec(container, &["cat", &path]).await?;
+            let path = inside(&format!("{dir}/{dockerfile}"), dockerfile).await?;
+            let read = ["head", "-c", MAX_DOCKERFILE, &path];
+            let (_, text) = engine.exec(container, &read).await?;
+            // BuildKit reuses a step of another app that runs the same command,
+            // also when that one used a secret. The name of the machine is part
+            // of what it compares. It never sees the secrets themselves, so
+            // their hash is there too, or a new value would change nothing.
+            let hostname = if uses_secrets(&text) {
+                let hash = self.hash(source.env);
+                format!("{}-{}", source.app, &hash[..16])
+            } else {
+                source.app.to_owned()
+            };
+            arg("--opt", format!("hostname={hostname}"));
             let wanted = declared(&text);
             for Variable { key, value } in source.env {
                 if wanted.contains(key.as_str()) {
@@ -207,14 +235,19 @@ impl Builder {
             arg("--opt", "filename=railpack-plan.json".into());
             arg("--opt", format!("build-arg:cache-key={}", source.app));
             // Without this, a new value would get the result of the old one.
-            let values = [&[self.salt.to_string()][..], &pairs(source.env)].concat();
-            let hash = auth::digest(values.join("\0").as_bytes());
+            let hash = self.hash(source.env);
             arg("--opt", format!("build-arg:secrets-hash={hash}"));
         }
         for Variable { key, .. } in source.env {
             arg("--secret", format!("id={key},env={key}"));
         }
         self.load(container, &command, source.env, journal).await
+    }
+
+    /// Changes with the variables, and says nothing about them.
+    fn hash(&self, env: &[Variable]) -> String {
+        let values = [&[self.salt.to_string()][..], &pairs(env)].concat();
+        auth::digest(values.join("\0").as_bytes())
     }
 
     /// Finds out how to build the code. This reads files that can say anything,
@@ -260,14 +293,18 @@ impl Builder {
         env.push("NO_COLOR=1".into());
         let (exec, mut output) = engine.stream(&container, &command, &env).await?;
         let mut disk_is_full = false;
-        while let Some(chunk) = output.try_next().await? {
-            let text = String::from_utf8_lossy(&chunk.into_bytes()).into_owned();
-            disk_is_full |= is_about_a_full_disk(&text);
-            let lines = text.lines().map(without_colors);
-            for line in lines.filter(|line| !line.trim().is_empty()) {
+        let mut write = |line: &str| {
+            disk_is_full |= is_about_a_full_disk(line);
+            let line = without_colors(line);
+            if !line.trim().is_empty() {
                 journal.write(&line);
             }
+        };
+        let mut partial = String::new();
+        while let Some(chunk) = output.try_next().await? {
+            whole_lines(&mut partial, &chunk.into_bytes(), &mut write);
         }
+        write(&partial);
         if engine.exit_code(&exec).await? != 0 {
             if disk_is_full {
                 return Err(Error::Internal(DISK_IS_FULL.into()));
@@ -301,36 +338,43 @@ impl Builder {
             Some((Ok(receiver.recv().await?), receiver))
         });
         let engine = self.engine.clone();
-        let mut loading = Some(tokio::spawn(async move { engine.load_image(image).await }));
+        let loading = tokio::spawn(async move { engine.load_image(image).await });
         let mut partial = String::new();
         let mut disk_is_full = false;
+        let mut refused = false;
         let read = async {
             while let Some(chunk) = output.try_next().await? {
                 match chunk {
                     LogOutput::StdOut { message } => {
                         if sender.send(message).await.is_err() {
+                            refused = true;
                             break;
                         }
                     }
-                    other => {
-                        partial.push_str(&String::from_utf8_lossy(&other.into_bytes()));
-                        while let Some((line, rest)) = partial.split_once('\n') {
-                            disk_is_full |= is_about_a_full_disk(line);
-                            if let Some(line) = readable(line) {
-                                journal.write(line);
-                            }
-                            partial = rest.to_owned();
+                    other => whole_lines(&mut partial, &other.into_bytes(), |line| {
+                        disk_is_full |= is_about_a_full_disk(line);
+                        if let Some(line) = readable(line) {
+                            journal.write(line);
                         }
-                    }
+                    }),
                 }
             }
             Ok::<_, Error>(())
         }
         .await;
         drop(sender);
-        let loaded = loading.take().expect("it was just started").await;
+        let loaded = loading
+            .await
+            .map_err(|err| Error::Internal(err.to_string()))?;
         read?;
-        if self.engine.exit_code(&exec).await? != 0 {
+        if let Err(err) = &loaded {
+            disk_is_full |= is_about_a_full_disk(&err.to_string());
+            // The build had no problem until Docker stopped taking its image.
+            if refused && !disk_is_full {
+                return loaded;
+            }
+        }
+        if refused || self.engine.exit_code(&exec).await? != 0 {
             return Err(Error::Internal(
                 if disk_is_full {
                     DISK_IS_FULL
@@ -340,21 +384,36 @@ impl Builder {
                 .into(),
             ));
         }
-        loaded.map_err(|err| Error::Internal(err.to_string()))?
+        match loaded {
+            Err(_) if disk_is_full => Err(Error::Internal(DISK_IS_FULL.into())),
+            loaded => loaded,
+        }
     }
 
-    fn stop_when_idle(&self, container: String, builds: u64) {
-        let builder = self.clone();
-        tokio::spawn(async move {
-            sleep(IDLE).await;
-            // Taking the turn keeps a build from starting halfway through.
-            let Ok(_turn) = builder.turn.try_acquire() else {
-                return;
-            };
-            if builder.builds.load(Ordering::Relaxed) == builds {
-                let _ = builder.engine.stop(&container).await;
-            }
-        });
+    /// `number` is the last build that there was.
+    async fn stop_when_idle(&self, container: &str, number: u64) {
+        sleep(IDLE).await;
+        // Taking the turn keeps a build from starting halfway through.
+        let Ok(_turn) = self.turn.try_acquire() else {
+            return;
+        };
+        if self.builds.load(Ordering::Relaxed) == number {
+            let _ = self.engine.stop(container).await;
+        }
+    }
+}
+
+/// Calls `each` with the lines that `chunk` completes. What comes after them
+/// waits in `partial`, so that a secret is never seen in two halves.
+fn whole_lines(partial: &mut String, chunk: &[u8], mut each: impl FnMut(&str)) {
+    partial.push_str(&String::from_utf8_lossy(chunk));
+    if let Some(end) = partial.rfind('\n') {
+        partial[..end].split('\n').for_each(&mut each);
+        partial.drain(..=end);
+    }
+    if partial.len() > MAX_LINE {
+        each(partial);
+        partial.clear();
     }
 }
 
@@ -365,6 +424,13 @@ fn is_about_a_full_disk(text: &str) -> bool {
 fn pairs(env: &[Variable]) -> Vec<String> {
     let pair = |Variable { key, value }: &Variable| format!("{key}={value}");
     env.iter().map(pair).collect()
+}
+
+/// Whether a Dockerfile may give secrets to a step. It is fine to be wrong when
+/// it does not, because then the step only runs more often.
+fn uses_secrets(dockerfile: &str) -> bool {
+    let plain = dockerfile.replace(|c: char| !c.is_ascii_alphanumeric(), "");
+    plain.to_lowercase().contains("secret")
 }
 
 /// The names that a Dockerfile declares with ARG.
@@ -390,11 +456,19 @@ fn readable(line: &str) -> Option<&str> {
     (!line.is_empty() && !progress).then_some(line)
 }
 
-fn without_colors(line: &str) -> String {
+/// Leaves out what only a terminal understands, like colors.
+pub fn without_colors(line: &str) -> String {
     let mut parts = line.split('\x1b');
     let mut text = parts.next().unwrap_or_default().to_owned();
     for part in parts {
-        text.push_str(part.split_once('m').map_or("", |(_, rest)| rest));
+        let rest = match part.strip_prefix('[') {
+            // Numbers, and then the letter that says what to do with them.
+            Some(code) => code
+                .find(|c: char| ('@'..='~').contains(&c))
+                .map_or("", |end| &code[end + 1..]),
+            None => part.get(1..).unwrap_or_default(),
+        };
+        text.push_str(rest);
     }
     text
 }
@@ -415,6 +489,30 @@ mod tests {
     }
 
     #[test]
+    fn a_step_with_a_secret_is_noticed_however_it_is_written() {
+        for text in [
+            "RUN --mount=type=secret,id=KEY ./install",
+            "RUN --mount=\"type=SECRET\",id=KEY ./install",
+            "RUN --mount=type=sec\\\nret,id=KEY ./install",
+        ] {
+            assert!(uses_secrets(text), "{text}");
+        }
+        assert!(!uses_secrets("FROM node\nRUN npm ci"));
+    }
+
+    #[test]
+    fn lines_come_whole_however_they_are_sent() {
+        let (mut partial, mut lines) = (String::new(), Vec::new());
+        for chunk in ["one\ntw", "o", "\n\nthree"] {
+            whole_lines(&mut partial, chunk.as_bytes(), |line| {
+                lines.push(line.to_owned());
+            });
+        }
+        assert_eq!(lines, ["one", "two", ""]);
+        assert_eq!(partial, "three");
+    }
+
+    #[test]
     fn the_build_log_keeps_what_a_person_would_read() {
         assert_eq!(
             readable("#7 0.512 added 3 packages  "),
@@ -424,5 +522,6 @@ mod tests {
         assert_eq!(readable("#2 sha256:16d8 8.31MB / 8.31MB 1.0s done"), None);
         assert_eq!(readable(""), None);
         assert_eq!(without_colors("\x1b[1;32mNode\x1b[0m 26"), "Node 26");
+        assert_eq!(without_colors("\x1b[2K\x1b[1Gsome mode"), "some mode");
     }
 }

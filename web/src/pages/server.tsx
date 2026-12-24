@@ -9,13 +9,14 @@ import {
   api,
 } from '../api'
 import { toDomain } from '../domain'
-import { ErrorText, Field, verbatim } from '../form'
+import { Confirm, ErrorText, Field, verbatim } from '../form'
 import { useAction, useTitle } from '../hooks'
 import { bytes } from '../usage'
 
 export function Server() {
   const [info, setInfo] = useState<PanelInfo | null>(null)
   const { busy, error, run } = useAction()
+  const [done, setDone] = useState<string | null>(null)
   useTitle('Settings')
 
   const refresh = useCallback(() => run(async () => setInfo(await api.panel())), [run])
@@ -30,16 +31,18 @@ export function Server() {
     return () => clearInterval(timer)
   }, [waiting])
 
-  if (!info) return error ? <p className="empty sheet">{error}</p> : <div aria-busy="true" />
-  const { domain, version } = info
-
-  const save = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    const text = String(new FormData(event.currentTarget).get('domain')).trim()
+  const domain = info?.domain
+  const setDomain = (name: string | null) => {
+    setDone(null)
     run(async () => {
-      await api.setPanelDomain(text ? toDomain(text) : null)
+      await api.setPanelDomain(name)
+      setDone(name ? 'Saved.' : 'The panel is only reachable from the server now.')
       setInfo(await api.panel())
     })
+  }
+  const save = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setDomain(toDomain(String(new FormData(event.currentTarget).get('domain'))))
   }
 
   return (
@@ -49,10 +52,12 @@ export function Server() {
         <h2>Address of this panel</h2>
         <Field
           label="Domain"
-          hint="Opens the panel on the internet, over HTTPS and behind your password. Leave it empty to keep it reachable only from the server."
+          hint="Opens the panel on the internet, over HTTPS and behind your password. Without one, it is only reachable from the server."
           name="domain"
-          defaultValue={domain?.name ?? ''}
+          key={domain?.name}
+          defaultValue={domain?.name}
           placeholder="panel.example.com"
+          required
           {...verbatim}
         />
         {domain && (
@@ -67,21 +72,49 @@ export function Server() {
           </p>
         )}
         <ErrorText text={error} />
-        <button className="pill dark" disabled={busy}>
-          Save
-        </button>
+        <div className="save">
+          <button className="pill dark" disabled={busy || !info}>
+            Save
+          </button>
+          {domain && (
+            <Confirm
+              label="Stop using it"
+              question={`Close ${domain.name}? The panel is then only reachable from the server, and pushes on GitHub do not deploy anymore.`}
+              yes="Yes, close it"
+              disabled={busy}
+              onConfirm={() => setDomain(null)}
+            />
+          )}
+          <small role="status">{done}</small>
+        </div>
       </form>
-      <Code reachable={domain?.ready === true} />
+      <Code reachable={info ? domain?.ready === true : null} />
       <Backups />
       <Alerts />
       <Logs />
       <Password />
-      <p className="fine">Plainship {version}</p>
+      {info && <p className="fine">Plainship {info.version}</p>}
     </div>
   )
 }
 
-function Code({ reachable }: { reachable: boolean }) {
+/** Takes the place of a card whose settings did not arrive. */
+function Missing({ title, error, retry }: { title: string; error: string | null; retry: () => void }) {
+  return (
+    error && (
+      <section className="card">
+        <h2>{title}</h2>
+        <ErrorText text={error} />
+        <button className="pill" onClick={retry}>
+          Try again
+        </button>
+      </section>
+    )
+  )
+}
+
+/** `reachable` is null until it is known. */
+function Code({ reachable }: { reachable: boolean | null }) {
   const [app, setApp] = useState<GitHubApp | null>()
   const { busy, error, run } = useAction()
   useEffect(() => {
@@ -126,9 +159,13 @@ function Code({ reachable }: { reachable: boolean }) {
           <a className="pill dark" href={`${app.url}/installations/new`}>
             Choose repositories
           </a>
-          <button className="pill" onClick={disconnect} disabled={busy}>
-            Disconnect
-          </button>
+          <Confirm
+            label="Disconnect"
+            question="Disconnect GitHub? Pushes stop deploying, and apps from private repositories cannot be deployed until you connect it again."
+            yes="Yes, disconnect it"
+            disabled={busy}
+            onConfirm={disconnect}
+          />
         </div>
       </section>
     )
@@ -153,7 +190,7 @@ function Code({ reachable }: { reachable: boolean }) {
           <GithubLogoIcon weight="fill" />
           Connect GitHub
         </button>
-        {!reachable && (
+        {reachable === false && (
           <small>
             The panel needs a working domain first, because that is where GitHub sends pushes.
           </small>
@@ -174,6 +211,7 @@ function Backups() {
 
   const save = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    const secret = event.currentTarget.elements.namedItem('secret_key') as HTMLInputElement
     const form = new FormData(event.currentTarget)
     const text = (name: string) => String(form.get(name)).trim()
     setDone(null)
@@ -186,6 +224,7 @@ function Backups() {
         access_key: text('access_key'),
         secret_key: text('secret_key') || null,
       })
+      secret.value = ''
       await load()
       setDone('Saved. Plainship wrote a file there, read it, and deleted it.')
     })
@@ -197,7 +236,9 @@ function Backups() {
       setDone('Scheduled backups are off. The ones you have stay in the storage.')
     })
 
-  if (saved === undefined) return null
+  if (saved === undefined) {
+    return <Missing title="Backups" error={error} retry={() => run(load)} />
+  }
   return (
     <form className="card" onSubmit={save} key={saved ? 'saved' : 'new'}>
       <h2>Backups</h2>
@@ -254,9 +295,13 @@ function Backups() {
           {busy ? 'Trying it' : 'Save'}
         </button>
         {saved && (
-          <button type="button" className="pill" onClick={forget} disabled={busy}>
-            Stop using it
-          </button>
+          <Confirm
+            label="Stop using it"
+            question="Stop using this storage? Nothing is backed up anymore. The backups you have stay there."
+            yes="Yes, stop using it"
+            disabled={busy}
+            onConfirm={forget}
+          />
         )}
         <small role="status">{done}</small>
       </div>
@@ -275,6 +320,9 @@ function Alerts() {
   const [saved, setSaved] = useState<AlertSettings | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [done, setDone] = useState<string | null>(null)
+  const [refusal, setRefusal] = useState<string | null>(null)
+  /** Fields with secrets start again after each time, without them. */
+  const [saves, setSaves] = useState(0)
   const { busy, error, run } = useAction()
 
   const load = useCallback(async () => {
@@ -293,6 +341,12 @@ function Alerts() {
     const number = (name: string) => Number(form.get(name))
     const to = text('to')
     const user = text('user')
+    setDone(null)
+    if (!to && text('host')) {
+      setRefusal('Write who gets the emails, or clear the server that sends them.')
+      return
+    }
+    setRefusal(null)
     const settings: AlertSettings = {
       email: to
         ? {
@@ -314,16 +368,17 @@ function Alerts() {
       thresholds: { cpu: number('cpu'), memory: number('memory'), disk: number('disk') },
     }
     const test = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'test'
-    setDone(null)
     run(async () => {
       await api.setAlerts(settings)
+      await load()
+      setSaves((saves) => saves + 1)
       setFailure(null)
       if (test) await api.testAlerts()
       setDone(test ? 'Saved, and a test is on its way.' : 'Saved.')
     })
   }
 
-  if (!saved) return null
+  if (!saved) return <Missing title="Alerts" error={error} retry={() => run(load)} />
   const { email, webhook, rules, thresholds } = saved
   return (
     <form className="card" onSubmit={save}>
@@ -357,8 +412,13 @@ function Alerts() {
           {...verbatim}
         />
         <Field
+          key={saves}
           label="Webhook"
-          hint="Slack, Discord, or any address that takes JSON."
+          hint={
+            webhook
+              ? 'The rest is hidden, because whoever has it can write there. Leave it like this to keep it.'
+              : 'Slack, Discord, or any address that takes JSON.'
+          }
           name="webhook"
           defaultValue={webhook ?? ''}
           placeholder="https://hooks.slack.com/services/…"
@@ -385,6 +445,7 @@ function Alerts() {
           />
           <Field label="User" name="user" defaultValue={email?.user} {...verbatim} />
           <Field
+            key={saves}
             label="Password"
             name="password"
             type="password"
@@ -401,7 +462,7 @@ function Alerts() {
           />
         </div>
       </details>
-      <ErrorText text={error ?? (failure && `The last alert did not arrive. ${failure}`)} />
+      <ErrorText text={error ?? refusal ?? (failure && `The last alert did not arrive. ${failure}`)} />
       <div className="save">
         <button className="pill dark" disabled={busy}>
           Save
@@ -476,22 +537,26 @@ function Password() {
 
 function Logs() {
   const [kept, setKept] = useState<(Retention & { size: number }) | null>(null)
+  const [done, setDone] = useState(false)
   const { busy, error, run } = useAction()
+  const load = useCallback(async () => setKept(await api.retention()), [])
   useEffect(() => {
-    run(async () => setKept(await api.retention()))
-  }, [run])
+    run(load)
+  }, [run, load])
 
   const save = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
     const [days, megabytes] = [Number(form.get('days')), Number(form.get('megabytes'))]
+    setDone(false)
     run(async () => {
       await api.setRetention({ days, megabytes })
-      setKept(await api.retention())
+      await load()
+      setDone(true)
     })
   }
 
-  if (!kept) return null
+  if (!kept) return <Missing title="Logs" error={error} retry={() => run(load)} />
   return (
     <form className="card" onSubmit={save}>
       <h2>Logs</h2>
@@ -520,9 +585,12 @@ function Logs() {
         />
       </div>
       <ErrorText text={error} />
-      <button className="pill dark" disabled={busy}>
-        Save
-      </button>
+      <div className="save">
+        <button className="pill dark" disabled={busy}>
+          Save
+        </button>
+        <small role="status">{done && 'Saved.'}</small>
+      </div>
     </form>
   )
 }

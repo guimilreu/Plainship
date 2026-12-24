@@ -12,7 +12,7 @@ use tokio::{
     time::sleep,
 };
 
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Opens the socket through which the proxy reaches the panel. Nobody else can,
 /// because it is inside the data directory.

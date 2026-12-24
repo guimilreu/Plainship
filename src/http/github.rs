@@ -1,17 +1,25 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
     Json,
     body::{Body, to_bytes},
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{HeaderMap, StatusCode},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    time::timeout,
+};
 
 use super::Panel;
 use crate::{
+    auth::network,
     error::{Error, Result},
     github::{Connection, Manifest, Push, Repository},
 };
@@ -19,8 +27,36 @@ use crate::{
 /// A push with many commits makes a long message.
 const MAX_WEBHOOK: usize = 5 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
-/// Anyone can send one, so only so many are in memory at once.
-static READING: Semaphore = Semaphore::const_new(32);
+/// Anyone can send one, so only so many are in memory at once, and nobody can
+/// take the place of all the others.
+static READING: Semaphore = Semaphore::const_new(16);
+const READING_EACH: usize = 4;
+static SENDERS: Mutex<Vec<IpAddr>> = Mutex::new(Vec::new());
+
+/// A place among the messages that are being read.
+struct Reading(IpAddr, #[expect(dead_code)] SemaphorePermit<'static>);
+
+impl Reading {
+    fn start(sender: IpAddr) -> Result<Self> {
+        let permit = READING.try_acquire().map_err(|_| Error::TooManyAttempts)?;
+        let sender = network(sender);
+        let mut senders = SENDERS.lock().unwrap();
+        if senders.iter().filter(|&&other| other == sender).count() >= READING_EACH {
+            return Err(Error::TooManyAttempts);
+        }
+        senders.push(sender);
+        Ok(Self(sender, permit))
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let mut senders = SENDERS.lock().unwrap();
+        if let Some(index) = senders.iter().position(|&sender| sender == self.0) {
+            senders.swap_remove(index);
+        }
+    }
+}
 
 #[derive(Deserialize)]
 pub struct Answer {
@@ -67,6 +103,7 @@ pub async fn repositories(State(panel): State<Arc<Panel>>) -> Result<Json<Vec<Re
 /// GitHub, because anyone can call it.
 pub async fn webhook(
     State(panel): State<Arc<Panel>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<StatusCode> {
@@ -76,9 +113,7 @@ pub async fn webhook(
     if panel.apps.github.connection().await?.is_none() {
         return Err(wrong());
     }
-    let Ok(_reading) = READING.try_acquire() else {
-        return Err(Error::TooManyAttempts);
-    };
+    let _reading = Reading::start(peer.ip())?;
     let body = timeout(READ_TIMEOUT, to_bytes(body, MAX_WEBHOOK))
         .await
         .map_err(|_| Error::Invalid("The message took too long.".into()))?

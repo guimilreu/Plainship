@@ -6,7 +6,10 @@ use std::{collections::HashMap, time::Duration};
 use axum::body::Bytes;
 use futures_util::{Stream, TryStreamExt, future::BoxFuture, stream};
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, sleep};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, sleep},
+};
 
 use super::{App, Apps, Deploy, MIN_MEMORY_MB, env_context, taken, valid_memory, valid_name};
 use crate::{
@@ -15,7 +18,7 @@ use crate::{
     docker::{Folder, Helper},
     error::{Error, Result},
     journal::Journal,
-    storage::{Storage, decompress},
+    storage::{Storage, decompress, read_tar},
 };
 
 /// How long data that was replaced can still come back.
@@ -91,6 +94,31 @@ pub struct Target<'a> {
     pub folders: &'a [Folder],
     /// The password that the database gets, whatever it was before.
     pub password: &'a str,
+}
+
+/// Data that an app used before a restore, and can use again.
+#[derive(Serialize)]
+pub struct Replaced {
+    /// When something else took its place, which also says which one it is.
+    at: i64,
+    until: i64,
+}
+
+/// What loading a backup found out.
+pub struct Loaded {
+    /// What is inside, when it can tell.
+    pub contents: Option<String>,
+    /// The folders that the backup says nothing about.
+    missing: Vec<String>,
+}
+
+impl Loaded {
+    fn whole(contents: Option<String>) -> Self {
+        Self {
+            contents,
+            missing: Vec::new(),
+        }
+    }
 }
 
 impl Apps {
@@ -186,6 +214,31 @@ impl Apps {
         Ok(folders.bind(app_id).fetch_all(&self.db).await?)
     }
 
+    /// Where the image of an app keeps data that goes away with the container.
+    pub async fn lost_folders(&self, app: &App) -> Result<Vec<String>> {
+        let current = self.current_deploys().await?.remove(&app.id);
+        let Some(image) = current.and_then(|deploy| deploy.image_id) else {
+            return Ok(Vec::new());
+        };
+        // It is only advice, so it can be missing.
+        let mut lost = self.engine.image_folders(&image).await.unwrap_or_default();
+        let kept = self.folders(app.id).await?;
+        lost.retain(|path| {
+            let path = path.trim_end_matches('/');
+            !kept.iter().any(|kept| {
+                path.strip_prefix(&kept.path)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        });
+        Ok(lost)
+    }
+
+    /// Whether there is a volume of the app on this server, used or not.
+    pub async fn has_data(&self, app_id: i64) -> Result<bool> {
+        let found = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM volumes WHERE app_id = ?)");
+        Ok(found.bind(app_id).fetch_one(&self.db).await?)
+    }
+
     /// The folders of every app that has any.
     pub async fn all_folders(&self) -> Result<HashMap<i64, Vec<String>>> {
         let rows: Vec<(i64, String)> = sqlx::query_as(
@@ -209,9 +262,33 @@ impl Apps {
         }
         let paths = normalize_folders(paths)?;
         let guard = self.lock(app).await?;
-        self.refuse_during_backup(app).await?;
+        let app = self.get(&app.name).await?;
+        let current = self.folders(app.id).await?;
+        let ran = self.current_deploys().await?.remove(&app.id);
+        if let Some(ran) = ran.filter(|_| !app.stopped) {
+            return self.deploy_folders(guard, &app, ran, paths).await;
+        }
+        let mut wanted = Vec::new();
+        for path in &paths {
+            let known = current.iter().find(|folder| folder.path == *path);
+            let name = match known {
+                Some(folder) => folder.name.clone(),
+                None => match self.last_retired(&app, path).await? {
+                    Some(name) => name,
+                    // Its files are still in the container of its last version.
+                    None if app.stopped => {
+                        return Err(Error::Conflict(format!(
+                            "Start {} first, so that the files that it already has in {path} can \
+                             be copied.",
+                            app.name
+                        )));
+                    }
+                    None => self.new_volume(&app)?,
+                },
+            };
+            wanted.push((name, path));
+        }
         let mut tx = self.db.begin().await?;
-        let current: Vec<Folder> = self.folders(app.id).await?;
         for folder in current.iter().filter(|f| !paths.contains(&f.path)) {
             sqlx::query("UPDATE volumes SET retired_at = ? WHERE name = ?")
                 .bind(now())
@@ -219,43 +296,157 @@ impl Apps {
                 .execute(&mut *tx)
                 .await?;
         }
-        for path in paths {
-            if current.iter().any(|folder| folder.path == path) {
-                continue;
-            }
-            let found = sqlx::query(
-                "UPDATE volumes SET retired_at = NULL WHERE name =
-                 (SELECT name FROM volumes WHERE app_id = ? AND path = ? AND retired_at IS NOT NULL
-                  ORDER BY retired_at DESC LIMIT 1)",
+        for (name, path) in wanted {
+            sqlx::query(
+                "INSERT INTO volumes (name, app_id, path) VALUES (?, ?, ?)
+                 ON CONFLICT (name) DO UPDATE SET retired_at = NULL",
             )
+            .bind(name)
             .bind(app.id)
-            .bind(&path)
+            .bind(path)
             .execute(&mut *tx)
             .await?;
-            if found.rows_affected() == 0 {
-                sqlx::query("INSERT INTO volumes (name, app_id, path) VALUES (?, ?, ?)")
-                    .bind(self.new_volume(app)?)
-                    .bind(app.id)
-                    .bind(&path)
-                    .execute(&mut *tx)
-                    .await?;
-            }
         }
         tx.commit().await?;
-        self.apply(guard, app).await
+        self.apply(guard, &app).await
     }
 
-    /// Until when the data from before the last restore can come back.
-    pub async fn undo_until(&self, app: &App) -> Result<Option<i64>> {
-        let retired: Option<i64> = sqlx::query_scalar(
-            "SELECT max(old.retired_at) FROM volumes AS old JOIN volumes AS used
+    async fn last_retired(&self, app: &App, path: &str) -> Result<Option<String>> {
+        let found = sqlx::query_scalar(
+            "SELECT name FROM volumes WHERE app_id = ? AND path = ? AND retired_at IS NOT NULL
+             ORDER BY retired_at DESC LIMIT 1",
+        );
+        Ok(found
+            .bind(app.id)
+            .bind(path)
+            .fetch_optional(&self.db)
+            .await?)
+    }
+
+    /// The folders for a deploy that changes which ones there are, and the new
+    /// ones among them, which are empty. Nothing changes until it works.
+    pub(super) async fn change_folders(
+        &self,
+        app: &App,
+        deploy: &Deploy,
+        paths: Vec<String>,
+    ) -> Result<(Vec<Folder>, Vec<Folder>)> {
+        let current = self.folders(app.id).await?;
+        let (mut folders, mut new) = (Vec::new(), Vec::new());
+        for path in paths {
+            if let Some(known) = current.iter().find(|folder| folder.path == path) {
+                folders.push(known.clone());
+                continue;
+            }
+            let folder = match self.last_retired(app, &path).await? {
+                Some(name) => {
+                    sqlx::query("UPDATE volumes SET deploy_id = ? WHERE name = ?")
+                        .bind(deploy.id)
+                        .bind(&name)
+                        .execute(&self.db)
+                        .await?;
+                    Folder { name, path }
+                }
+                None => {
+                    let folder = self.volume_for(app, deploy, path).await?;
+                    new.push(folder.clone());
+                    folder
+                }
+            };
+            folders.push(folder);
+        }
+        Ok((folders, new))
+    }
+
+    /// An empty volume that goes away with the deploy if it does not work.
+    async fn volume_for(&self, app: &App, deploy: &Deploy, path: String) -> Result<Folder> {
+        let name = self.new_volume(app)?;
+        // Written down first, so that it is never forgotten.
+        sqlx::query("INSERT INTO volumes (name, app_id, path, deploy_id) VALUES (?, ?, ?, ?)")
+            .bind(&name)
+            .bind(app.id)
+            .bind(&path)
+            .bind(deploy.id)
+            .execute(&self.db)
+            .await?;
+        self.engine.create_volume(&name, None).await?;
+        Ok(Folder { name, path })
+    }
+
+    /// Fills new folders with what the last version has there, which would go
+    /// away with its container.
+    pub(super) async fn copy_files(
+        &self,
+        app: &App,
+        deploy: &Deploy,
+        image: &str,
+        new: &[Folder],
+        journal: &Journal,
+    ) -> Result<()> {
+        let Some(container) = self.container(app.id).await?.filter(|_| !new.is_empty()) else {
+            return Ok(());
+        };
+        let task = task(deploy);
+        let folders = copied(new);
+        let helper = self.helper(app, image, &task, &folders).await?;
+        for (folder, copy) in new.iter().zip(&folders) {
+            let files = self
+                .engine
+                .archive_if_there(&container.id, &folder.path)
+                .await?;
+            let Some(files) = files else { continue };
+            journal.write(&format!("Copying what it already has in {}", folder.path));
+            // The tar starts with the folder itself, which has an owner too.
+            let above = copy.path.rsplit_once('/').map_or("/", |(above, _)| above);
+            let files = whole_tar(files).map_err(std::io::Error::other);
+            self.engine.unpack(&helper, above, files).await?;
+        }
+        self.engine.clean_up(Some(&task)).await
+    }
+
+    /// Docker creates a volume that is missing, with nothing in it, and then
+    /// an app that lost its data looks like it works.
+    pub(super) async fn refuse_without_data(&self, app: &App, folders: &[Folder]) -> Result<()> {
+        if !self.current_deploys().await?.contains_key(&app.id) {
+            return Ok(());
+        }
+        for Folder { name, path } in folders {
+            if !self.engine.has_volume(name).await? {
+                return Err(Error::Internal(format!(
+                    "The data in {path} is missing, so nothing was changed. Docker does not have \
+                     the volume {name}."
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The data from before each restore, from the newest, while it can come
+    /// back.
+    pub async fn replaced(&self, app: &App) -> Result<Vec<Replaced>> {
+        let times: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT old.retired_at FROM volumes AS old JOIN volumes AS used
              ON used.app_id = old.app_id AND used.path = old.path
-             AND used.deploy_id IS NULL AND used.retired_at IS NULL WHERE old.app_id = ?",
+             AND used.deploy_id IS NULL AND used.retired_at IS NULL
+             WHERE old.app_id = ? AND old.retired_at IS NOT NULL ORDER BY old.retired_at DESC",
         )
         .bind(app.id)
-        .fetch_one(&self.db)
+        .fetch_all(&self.db)
         .await?;
-        Ok(retired.map(|at| at + KEPT_SECONDS))
+        let replaced = |at| Replaced {
+            at,
+            until: at + KEPT_SECONDS,
+        };
+        Ok(times.into_iter().map(replaced).collect())
+    }
+
+    /// Whether something of the app would stay in the storage without it.
+    pub async fn has_backups(&self, app_id: i64) -> Result<bool> {
+        let found = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM backups
+             WHERE app_id = ? AND status = 'succeeded' AND key IS NOT NULL)",
+        );
+        Ok(found.bind(app_id).fetch_one(&self.db).await?)
     }
 
     pub(super) async fn refuse_during_backup(&self, app: &App) -> Result<()> {
@@ -294,7 +485,31 @@ impl Apps {
             };
             (app_id, text)
         };
-        Ok(rows.into_iter().map(describe).collect())
+        let mut problems: HashMap<_, _> = rows.into_iter().map(describe).collect();
+        // Ones that were canceled, or could not even start, say nothing.
+        let late: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT apps.id, max(backups.started_at) AS last FROM apps
+             JOIN backups ON backups.app_id = apps.id
+             AND backups.status = 'succeeded' AND backups.test_error IS NULL
+             LEFT JOIN backup_schedules AS schedule ON schedule.app_id = apps.id
+             WHERE apps.stopped = 0 AND ifnull(schedule.every_hours, 24) > 0
+             GROUP BY apps.id
+             HAVING last < ?1 - 2 * 3600 * ifnull(schedule.every_hours, 24) - 3600",
+        )
+        .bind(now())
+        .fetch_all(&self.db)
+        .await?;
+        for (app_id, last) in late {
+            let days = (now() - last) / 86_400;
+            let age = match days {
+                0 => format!("{} hours", (now() - last) / 3600),
+                1 => "a day".to_owned(),
+                days => format!("{days} days"),
+            };
+            let text = format!("The last good backup is more than {age} old.");
+            problems.entry(app_id).or_insert(text);
+        }
+        Ok(problems)
     }
 
     /// Fills new folders for a deploy that brings data back. The ones in use
@@ -307,19 +522,10 @@ impl Apps {
         backup: &Backup,
         journal: &Journal,
     ) -> Result<Vec<Folder>> {
+        let current = self.folders(app.id).await?;
         let mut folders = Vec::new();
-        for Folder { path, .. } in self.folders(app.id).await? {
-            let name = self.new_volume(app)?;
-            // Written down first, so that it is never forgotten.
-            sqlx::query("INSERT INTO volumes (name, app_id, path, deploy_id) VALUES (?, ?, ?, ?)")
-                .bind(&name)
-                .bind(app.id)
-                .bind(&path)
-                .bind(deploy.id)
-                .execute(&self.db)
-                .await?;
-            self.engine.create_volume(&name, None).await?;
-            folders.push(Folder { name, path });
+        for Folder { path, .. } in &current {
+            folders.push(self.volume_for(app, deploy, path.clone()).await?);
         }
         journal.write(&format!("Bringing back {}", backup.key));
         let target = Target {
@@ -331,25 +537,51 @@ impl Apps {
             password: &self.password(app).await?,
         };
         let content = backup.storage.download(&backup.key).await?;
-        if let Some(found) = self.load(&target, content).await? {
+        let loaded = self.load(&target, content).await?;
+        if let Some(found) = loaded.contents {
             journal.write(&format!("It has {found}"));
+        }
+        if loaded.missing.len() == folders.len() {
+            return Err(Error::Invalid(
+                "The backup has none of the folders of this app.".into(),
+            ));
+        }
+        // The app got this folder after the backup, which cannot say what it
+        // had. Nothing in it must not mean that it was empty.
+        for path in loaded.missing {
+            journal.write(&format!(
+                "The backup is from before {path}, so what is there stays"
+            ));
+            for folder in folders.iter_mut().filter(|folder| folder.path == path) {
+                self.forget_volumes(vec![folder.name.clone()]).await?;
+                folder.name = current
+                    .iter()
+                    .find(|known| known.path == path)
+                    .map(|known| known.name.clone())
+                    .unwrap_or_default();
+            }
         }
         Ok(folders)
     }
 
-    /// The data that the last restore replaced, for a deploy that wants it.
-    pub(super) async fn take_retired(&self, app: &App, deploy: &Deploy) -> Result<Vec<Folder>> {
+    /// The data that was replaced at a moment, for a deploy that wants it.
+    pub(super) async fn take_retired(
+        &self,
+        app: &App,
+        deploy: &Deploy,
+        retired_at: i64,
+    ) -> Result<Vec<Folder>> {
         let mut folders = self.folders(app.id).await?;
         let mut found = false;
         for folder in &mut folders {
             let old: Option<String> = sqlx::query_scalar(
-                "UPDATE volumes SET deploy_id = ?1 WHERE name =
-                 (SELECT name FROM volumes WHERE app_id = ?2 AND path = ?3
-                  AND retired_at IS NOT NULL ORDER BY retired_at DESC LIMIT 1) RETURNING name",
+                "UPDATE volumes SET deploy_id = ? WHERE app_id = ? AND path = ?
+                 AND retired_at = ? RETURNING name",
             )
             .bind(deploy.id)
             .bind(app.id)
             .bind(&folder.path)
+            .bind(retired_at)
             .fetch_optional(&self.db)
             .await?;
             if let Some(old) = old {
@@ -393,15 +625,20 @@ impl Apps {
         self.forget_volumes(old).await
     }
 
+    /// One that cannot go now does not keep the others here.
     pub(super) async fn forget_volumes(&self, names: Vec<String>) -> Result<()> {
+        let mut result = Ok(());
         for name in names {
-            self.engine.remove_volume(&name).await?;
+            if let Err(err) = self.engine.remove_volume(&name).await {
+                result = Err(err);
+                continue;
+            }
             sqlx::query("DELETE FROM volumes WHERE name = ?")
                 .bind(name)
                 .execute(&self.db)
                 .await?;
         }
-        Ok(())
+        result
     }
 
     /// Whether a database takes connections. Always true for an app.
@@ -432,7 +669,12 @@ impl Apps {
         Ok(match app.kind {
             // All databases and users, because an app can create more of both.
             Kind::Postgres => {
-                let command = ["pg_dumpall", "--username=postgres"];
+                let command = [
+                    "pg_dumpall",
+                    "--username=postgres",
+                    // Otherwise something that never ends would keep it waiting.
+                    "--lock-wait-timeout=5min",
+                ];
                 Box::new(self.engine.output(container, &command).await?)
             }
             Kind::Redis => {
@@ -496,12 +738,12 @@ impl Apps {
         }
     }
 
-    /// Loads a backup, and says what it found inside when it can tell.
+    /// Loads a backup into folders with nothing in them.
     pub async fn load(
         &self,
         to: &Target<'_>,
         backup: impl Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
-    ) -> Result<Option<String>> {
+    ) -> Result<Loaded> {
         let loaded: BoxFuture<'_, _> = match to.kind {
             Kind::App => Box::pin(self.load_files(to, backup)),
             Kind::Postgres => Box::pin(self.load_postgres(to, backup)),
@@ -516,13 +758,35 @@ impl Apps {
         &self,
         to: &Target<'_>,
         backup: impl Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
-    ) -> Result<Option<String>> {
+    ) -> Result<Loaded> {
         let folders = copied(to.folders);
         let id = self
             .start_helper(to, &folders, Vec::new(), Some(&["true"]), false)
             .await?;
-        let backup = decompress(backup).map_err(std::io::Error::other);
+        // Docker does not say what was in there, so this reads it too.
+        let (sender, receiver) = mpsc::channel::<Bytes>(4);
+        let seen = Box::pin(stream::unfold(receiver, |mut receiver| async move {
+            Some((Ok(receiver.recv().await?), receiver))
+        }));
+        let paths: Vec<String> = to.folders.iter().map(|f| f.path.clone()).collect();
+        let looked = tokio::spawn(read_tar(seen, paths, |missing, kind, name| {
+            if kind.is_dir() {
+                let name = String::from_utf8_lossy(name);
+                missing.retain(|path| format!("{COPIED}{path}")[1..] != *name.trim_matches('/'));
+            }
+        }));
+        let backup = decompress(backup).and_then(move |chunk| {
+            let sender = sender.clone();
+            async move {
+                let _ = sender.send(chunk.clone()).await;
+                Ok(chunk)
+            }
+        });
+        let backup = backup.map_err(std::io::Error::other);
         self.engine.unpack(&id, "/", backup).await?;
+        let missing = looked
+            .await
+            .map_err(|err| Error::Internal(err.to_string()))??;
         // Anything outside of the folders would be lost with this container.
         let added = self.engine.added_files(&id).await?;
         if let Some(path) = outside(&added, &folders) {
@@ -530,22 +794,21 @@ impl Apps {
                 "The backup also has files in {path}. Add that folder in Settings first."
             )));
         }
-        Ok(None)
+        Ok(Loaded {
+            contents: None,
+            missing,
+        })
     }
 
     async fn load_postgres(
         &self,
         to: &Target<'_>,
         backup: impl Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
-    ) -> Result<Option<String>> {
+    ) -> Result<Loaded> {
         // Without POSTGRES_DB, because the backup creates its own databases.
         let env = vec![format!("POSTGRES_PASSWORD={}", to.password)];
         let id = self.start_helper(to, to.folders, env, None, true).await?;
         self.wait_for_database(to.kind, &id).await?;
-        let password = to.password.replace('\'', "''");
-        let password = format!("\nALTER ROLE postgres WITH PASSWORD '{password}';\n");
-        let script = without_first_role(decompress(backup));
-        let last = stream::iter([Ok(Bytes::from(password))]);
         let command = [
             "psql",
             "--username=postgres",
@@ -555,11 +818,23 @@ impl Apps {
             "--output=/dev/null",
             "--set=ON_ERROR_STOP=1",
         ];
-        use futures_util::StreamExt;
-        self.engine
-            .feed(&id, &command, Box::pin(script.chain(last)))
-            .await?;
-        let databases = "SELECT datname FROM pg_database WHERE NOT datistemplate";
+        let script = without_first_role(decompress(backup));
+        self.engine.feed(&id, &command, script).await?;
+        // The backup brought the password of its time. This comes on its own,
+        // because a backup can end before its last line.
+        let password = to.password.replace('\'', "''");
+        let password = format!("ALTER ROLE postgres WITH PASSWORD '{password}';\n");
+        let password = stream::iter([Ok(Bytes::from(password))]);
+        let changed = self.engine.feed(&id, &command, password).await;
+        // The reason could repeat the password.
+        changed.map_err(|_| {
+            Error::Internal("The restored database did not take its password.".into())
+        })?;
+        // Any app can create a database, with any name.
+        let databases = r"SELECT 'dbname=''' ||
+            replace(replace(datname, '\', '\\'), '''', '\''') || ''''
+            FROM pg_database
+            WHERE NOT datistemplate AND datallowconn AND datname !~ '[\n\r]'";
         let mut tables = 0;
         for database in self.query(&id, "postgres", databases).await?.lines() {
             let count = "SELECT count(*) FROM pg_stat_user_tables";
@@ -571,14 +846,14 @@ impl Apps {
         }
         // Otherwise it would have to repair the data when it starts again.
         self.engine.stop(&id).await?;
-        Ok(Some(count(tables, "table")))
+        Ok(Loaded::whole(Some(count(tables, "table"))))
     }
 
     async fn load_redis(
         &self,
         to: &Target<'_>,
         backup: impl Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
-    ) -> Result<Option<String>> {
+    ) -> Result<Loaded> {
         let id = self
             .start_helper(
                 to,
@@ -631,7 +906,7 @@ impl Apps {
             sleep(Duration::from_millis(300)).await;
         }
         cli(&["shutdown"]).await?;
-        Ok(Some(count(keys(&keyspace), "key")))
+        Ok(Loaded::whole(Some(count(keys(&keyspace), "key"))))
     }
 
     async fn start_helper(
