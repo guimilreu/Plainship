@@ -9,6 +9,12 @@ import { type FakeGitHub, startGitHub } from './github'
 
 const IMAGE = 'nginx:1.29-alpine'
 const NAME = `web-${process.pid}`
+const STORAGE = `plainship-${NAME}-storage`
+const STORAGE_IMAGE = 'rustfs/rustfs:1.0.7'
+const STORAGE_KEYS = [
+  '--env=RUSTFS_ACCESS_KEY=plainship-test',
+  '--env=RUSTFS_SECRET_KEY=only-for-this-test',
+]
 const data = mkdtempSync(join(tmpdir(), 'plainship-'))
 const PANEL = 'http://127.0.0.1:4611'
 let github: FakeGitHub
@@ -45,7 +51,7 @@ test.afterAll(async () => {
     const container = line.split(' ')[0]!
     const isProxy = line.includes(basename(data))
     if (isProxy || container.startsWith(`plainship-${NAME}-`)) {
-      execFileSync('docker', ['rm', '-f', container])
+      execFileSync('docker', ['rm', '-fv', container])
     }
     if (isProxy) {
       const instance = container.replace('plainship-proxy-', '')
@@ -169,7 +175,8 @@ test('from the setup link to a running app, and back to nothing', async ({ page 
 
   await page.getByRole('link', { name: 'Settings' }).last().click()
   await page.getByLabel('CPU cores').fill('0.5')
-  await page.getByRole('button', { name: 'Save' }).click()
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('button', { name: 'Save' }).first()).toBeEnabled()
   await page.reload()
   await expect(page.getByLabel('CPU cores')).toHaveValue('0.5')
   await page.getByRole('button', { name: 'Delete app' }).click()
@@ -197,6 +204,15 @@ test('from the setup link to a running app, and back to nothing', async ({ page 
   await page.getByRole('button', { name: 'Sign out' }).click()
   await expect(page.getByRole('heading', { name: 'Welcome back' })).toBeVisible()
 })
+
+/** Starts a real S3 server, and gives its address. */
+function startStorage(): string {
+  const docker = (...args: string[]) => execFileSync('docker', args, { encoding: 'utf8' }).trim()
+  docker('run', '-d', '--name', STORAGE, '-p', '127.0.0.1::9000', ...STORAGE_KEYS, STORAGE_IMAGE)
+  // It keeps each bucket in a folder.
+  docker('exec', STORAGE, 'mkdir', '-p', '/data/backups')
+  return `http://${docker('port', STORAGE, '9000/tcp')}`
+}
 
 async function signIn(page: Page) {
   await page.goto(PANEL)
@@ -252,6 +268,97 @@ test('from a repository to two versions, and back to the first', async ({ page }
   await page.goto(`${PANEL}/settings`)
   await expect(page.getByText('Connected as plainship-test')).toBeVisible()
   await review(page)
+  expect((await page.request.delete(`${PANEL}/api/apps/${app}`)).ok()).toBe(true)
+})
+
+test('from an empty database to a restored one, and back', async ({ page }) => {
+  test.setTimeout(180_000)
+  const [app, database] = [`${NAME}-site`, `${NAME}-db`]
+  const endpoint = startStorage()
+  await signIn(page)
+  const image = { data: { name: app, image: IMAGE, memory_mb: 64 } }
+  expect((await page.request.post(`${PANEL}/api/apps`, image)).ok()).toBe(true)
+
+  await page.goto(`${PANEL}/new`)
+  await page.getByText('Database').click()
+  await review(page)
+  await page.getByRole('button', { name: 'PostgreSQL' }).click()
+  await page.getByLabel('Give it a name').fill(database)
+  await expect(page.getByLabel('18')).toBeChecked()
+  await review(page)
+  await page.getByRole('button', { name: 'Launch' }).click()
+  await page.getByRole('link', { name: `Open ${database}` }).click({ timeout: 90_000 })
+
+  // The app gets the address, and what it already has is not replaced.
+  const address = page.getByLabel('Address with the password')
+  await expect(address).toHaveValue(new RegExp(`^postgres://postgres:.+@${database}:5432/app$`))
+  await expect(address).toHaveAttribute('type', 'password')
+  await page.getByLabel('App', { exact: true }).selectOption(app)
+  await review(page)
+  await page.getByRole('button', { name: 'Connect', exact: true }).click()
+  await expect(page.getByText(`${app} knows how to reach`)).toBeVisible()
+  const env = await (await page.request.get(`${PANEL}/api/apps/${app}/env`)).json()
+  expect(env).toEqual([{ key: 'DATABASE_URL', value: await address.inputValue() }])
+
+  await page.getByRole('link', { name: 'Backups' }).click()
+  await expect(page.getByText('Choose where backups go')).toBeVisible()
+  await review(page)
+  await page.getByRole('link', { name: 'Open settings' }).click()
+  await page.getByLabel('Endpoint').fill(endpoint)
+  await page.getByLabel('Bucket').fill('backups')
+  await page.getByLabel('Access key').fill('plainship-test')
+  await page.getByLabel('Secret key').fill('not this one')
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('alert')).toBeVisible()
+  await page.getByLabel('Secret key').fill('only-for-this-test')
+  await page.keyboard.press('Enter')
+  await expect(page.getByText('Plainship wrote a file there')).toBeVisible()
+  await expect(page.getByLabel('Secret key')).toHaveValue('')
+  await review(page)
+
+  await page.goto(`${PANEL}/apps/${database}/backups`)
+  await page.getByLabel('Keep the last').fill('5')
+  await page.getByLabel('At', { exact: true }).fill('04:30')
+  await page.getByRole('button', { name: 'Save' }).click()
+  await expect(page.getByText('Saved.')).toBeVisible()
+  await page.getByRole('button', { name: 'Back up now' }).click()
+  await expect(page.getByRole('heading', { name: 'Backing up' })).toBeVisible()
+  await expect(page.getByText('restored in a test')).toBeVisible({ timeout: 60_000 })
+  await page.reload()
+  await expect(page.getByLabel('Keep the last')).toHaveValue('5')
+  await expect(page.getByLabel('At', { exact: true })).toHaveValue('04:30')
+  await page.getByRole('button', { name: /^Restore / }).click()
+  await review(page)
+  await page.getByRole('button', { name: 'Yes, restore it' }).click()
+  await expect(page.getByRole('heading', { name: `Restoring ${database}` })).toBeVisible()
+  const switchBack = page.getByRole('button', { name: 'Switch to the replaced data' })
+  await expect(switchBack).toBeEnabled({ timeout: 60_000 })
+  await review(page)
+  await switchBack.click()
+  await expect(page.getByRole('heading', { name: `Deploying ${database}` })).toBeVisible()
+  await expect(page.getByRole('heading', { name: `${database} is running` })).toBeVisible({
+    timeout: 60_000,
+  })
+
+  // Folders make the same possible for an app.
+  await page.goto(`${PANEL}/apps/${app}/settings`)
+  await page.getByRole('button', { name: 'Add folder' }).click()
+  await page.getByRole('textbox', { name: 'Folder 1' }).fill('/usr/share/nginx/html')
+  await review(page)
+  await page.locator('form', { hasText: 'Folders to keep' }).getByText('Save').click()
+  await expect(page.getByRole('link', { name: 'Backups' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: `${app} is running` })).toBeVisible({
+    timeout: 60_000,
+  })
+
+  await page.goto(`${PANEL}/apps/${database}/settings`)
+  await page.getByRole('button', { name: 'Delete database' }).click()
+  await expect(page.getByRole('button', { name: 'Yes, delete' })).toBeDisabled()
+  await review(page)
+  await page.getByLabel(`Type ${database} to confirm`).fill(database)
+  await page.getByRole('button', { name: 'Yes, delete' }).click()
+  await expect(page.getByRole('link', { name: app })).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByRole('link', { name: database })).toBeHidden()
   expect((await page.request.delete(`${PANEL}/api/apps/${app}`)).ok()).toBe(true)
 })
 

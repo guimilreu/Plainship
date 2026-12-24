@@ -1,9 +1,12 @@
 export type State = 'running' | 'high_usage' | 'deploying' | 'deploy_failed' | 'crashed' | 'stopped'
-export type Step = 'queued' | 'downloading' | 'building' | 'starting' | 'checking'
+export type Step = 'queued' | 'downloading' | 'building' | 'restoring' | 'starting' | 'checking'
+
+/** Databases are apps that Plainship takes care of. */
+export type Kind = 'app' | 'postgres' | 'redis'
 
 export interface Deploy {
   id: number
-  kind: 'deploy' | 'restart' | 'rollback'
+  kind: 'deploy' | 'restart' | 'rollback' | 'restore' | 'undo'
   image: string
   /** Null once the image was removed to free space. */
   image_id: string | null
@@ -33,6 +36,7 @@ export interface Usage {
 
 export interface AppStatus {
   name: string
+  kind: Kind
   image: string
   /** `owner/name` on GitHub, when it is built from code. */
   repo: string | null
@@ -46,6 +50,9 @@ export interface AppStatus {
   last_crash: { at: number; reason: string } | null
   deploy: Deploy | null
   domains: string[]
+  /** The folders that outlive its versions. */
+  folders: string[]
+  backup_problem: string | null
   created_at: number
 }
 
@@ -100,6 +107,60 @@ export interface AppDetails {
   port: number | null
   domains: Domain[]
   deploys: Deploy[]
+  folders: string[]
+  /** The address of a database, with its password. */
+  connection: string | null
+}
+
+export interface Backup {
+  id: number
+  scheduled: boolean
+  status: Deploy['status']
+  /** Null until all of it is in the storage. */
+  key: string | null
+  size: number | null
+  /** What a test found in it, like "12 tables". */
+  contents: string | null
+  tested_at: number | null
+  test_error: string | null
+  error: string | null
+  started_at: number
+  finished_at: number | null
+}
+
+export interface OtherBackup {
+  key: string
+  app: string
+  at: string
+  size: number
+}
+
+export interface Schedule {
+  /** 0 means never. */
+  every_hours: number
+  /** Minutes after midnight, in UTC. */
+  at_minute: number
+  keep: number
+  pause: boolean
+}
+
+export interface AppBackups {
+  /** Whether there is a place for them. */
+  ready: boolean
+  schedule: Schedule
+  records: Backup[]
+  /** Until when the data that a restore replaced can come back. */
+  undo_until: number | null
+}
+
+export interface Destination {
+  endpoint: string
+  region: string
+  bucket: string
+  folder: string
+  access_key: string
+  /** Never comes from the server. Null keeps the saved one. */
+  secret_key: string | null
 }
 
 export interface Variable {
@@ -137,7 +198,7 @@ export interface Mail {
 export interface Alerts {
   email: Mail | null
   webhook: string | null
-  rules: { crashes: boolean; deploys: boolean; usage: boolean }
+  rules: { crashes: boolean; deploys: boolean; usage: boolean; backups: boolean }
   thresholds: { cpu: number; memory: number; disk: number }
 }
 
@@ -206,13 +267,30 @@ export const api = {
   signIn: (email: string, password: string) =>
     request<void>('POST', '/sign-in', { email, password }),
   signOut: () => request<void>('POST', '/sign-out'),
-  create: (name: string, memory_mb: number, from: { image: string } | Partial<Source>) =>
+  create: (
+    name: string,
+    memory_mb: number,
+    from: { image: string } | { database: Kind; version: string } | Partial<Source>,
+  ) =>
     request<void>('POST', '/apps', { name, memory_mb, ...from }),
   show: (name: string) => request<AppDetails>('GET', app(name)),
   configure: (name: string, settings: AppSettings) =>
     request<void>('PUT', app(name, '/settings'), settings),
   env: (name: string) => request<Variable[]>('GET', app(name, '/env')),
   setEnv: (name: string, env: Variable[]) => request<void>('PUT', app(name, '/env'), env),
+  setFolders: (name: string, paths: string[]) =>
+    request<void>('PUT', app(name, '/folders'), paths),
+  backups: (name: string) => request<AppBackups>('GET', app(name, '/backups')),
+  backUp: (name: string) => request<void>('POST', app(name, '/backups')),
+  cancelBackup: (name: string) => request<void>('POST', app(name, '/backups/cancel')),
+  setSchedule: (name: string, schedule: Schedule) =>
+    request<void>('PUT', app(name, '/backups'), schedule),
+  otherBackups: (name: string) => request<OtherBackup[]>('GET', app(name, '/backups/others')),
+  restore: (name: string, key: string) => request<void>('POST', app(name, '/restore'), { key }),
+  undoRestore: (name: string) => request<void>('POST', app(name, '/restore/undo')),
+  destination: () => request<Destination | undefined>('GET', '/backups'),
+  setDestination: (destination: Destination) => request<void>('PUT', '/backups', destination),
+  forgetDestination: () => request<void>('DELETE', '/backups'),
   addDomain: (name: string, domain: string) =>
     request<void>('POST', app(name, '/domains'), { domain }),
   removeDomain: (name: string, domain: string) =>

@@ -26,17 +26,34 @@ import {
 import { ErrorText } from '../form'
 import { useAction, useDeployLog, useLive, useLogs, useSettled, useTitle } from '../hooks'
 import { Panel } from '../panel'
+import { Backups, Connect } from './app-data'
 import { Domains, Environment, Settings } from './app-settings'
-import { STEPS, StateLabel, ago, headline, poseOf, shortImage, versionOf } from '../status'
+import { STEPS, StateLabel, about, ago, headline, poseOf, versionOf } from '../status'
 import { day, duration, moment, useTime } from '../time'
 import { UsagePanel } from '../usage'
 
-const TABS = ['logs', 'history', 'deploys', 'domains', 'environment', 'settings'] as const
-type Tab = (typeof TABS)[number]
+type Tab =
+  | 'connect'
+  | 'logs'
+  | 'history'
+  | 'backups'
+  | 'deploys'
+  | 'domains'
+  | 'environment'
+  | 'settings'
 /** What is known about the past. The others show how things are now. */
-const PAST_TABS: readonly Tab[] = ['logs', 'history', 'deploys']
+const PAST_TABS: Tab[] = ['logs', 'history', 'deploys']
 
-export function AppPage({ name, tab = 'logs' }: { name: string; tab?: string }) {
+/** The first one is what people come for. */
+function tabsOf(app: AppStatus | undefined): Tab[] {
+  if (app && app.kind !== 'app') {
+    return ['connect', 'logs', 'history', 'backups', 'deploys', 'settings']
+  }
+  const backups: Tab[] = app?.folders.length ? ['backups'] : []
+  return ['logs', 'history', ...backups, 'deploys', 'domains', 'environment', 'settings']
+}
+
+export function AppPage({ name, tab }: { name: string; tab?: string }) {
   const { overview } = useLive()
   const { at } = useTime()
   useTitle(name)
@@ -57,8 +74,8 @@ export function AppPage({ name, tab = 'logs' }: { name: string; tab?: string }) 
     )
   }
 
-  const tabs = at === null ? TABS : PAST_TABS
-  const current: Tab = tabs.find((t) => t === tab) ?? 'logs'
+  const tabs = at === null ? tabsOf(app) : PAST_TABS
+  const current = tabs.find((t) => t === tab) ?? tabs[0]!
   return (
     <>
       <Link href="/" className="pill back">
@@ -84,7 +101,7 @@ export function AppPage({ name, tab = 'logs' }: { name: string; tab?: string }) 
             {tabs.map((t) => (
               <Link
                 key={t}
-                href={t === 'logs' ? `/apps/${name}` : `/apps/${name}/${t}`}
+                href={t === tabsOf(app)[0] ? `/apps/${name}` : `/apps/${name}/${t}`}
                 replace
                 aria-current={t === current ? 'page' : undefined}
               >
@@ -96,7 +113,11 @@ export function AppPage({ name, tab = 'logs' }: { name: string; tab?: string }) 
             {current === 'logs' && <Logs app={app} />}
             {current === 'environment' && <Environment app={app} />}
             {current === 'history' && <History app={app} />}
-            {(current === 'deploys' || current === 'domains' || current === 'settings') && (
+            {current === 'backups' && <Backups app={app} />}
+            {(current === 'connect' ||
+              current === 'deploys' ||
+              current === 'domains' ||
+              current === 'settings') && (
               <WithDetails app={app} tab={current} />
             )}
           </div>
@@ -111,7 +132,7 @@ function PastSituation({ app }: { app: AppStatus }) {
     <>
       <h1 data-clear>{headline(app)}</h1>
       <p data-clear>
-        {app.reason ?? (app.deploy ? versionOf(app.deploy) : shortImage(app.image))}
+        {app.reason ?? (app.deploy?.commit_sha ? versionOf(app.deploy) : about(app))}
       </p>
     </>
   )
@@ -140,16 +161,23 @@ function Situation({ app }: { app: AppStatus }) {
     case 'running':
       if (app.state === 'high_usage') {
         text = app.reason ?? ''
+      } else if (app.backup_problem) {
+        text = app.backup_problem
       } else if (app.last_crash) {
         text = `It recovered from a crash ${moment(app.last_crash.at)}. ${app.last_crash.reason}`
       } else {
-        text = app.repo && app.deploy ? versionOf(app.deploy) : shortImage(app.image)
+        text = app.repo && app.deploy ? versionOf(app.deploy) : about(app)
       }
       actions = (
         <>
           {app.state === 'high_usage' && (
             <Link href={`/apps/${name}/settings`} className="pill hot">
               Change its limits
+            </Link>
+          )}
+          {app.state === 'running' && app.backup_problem && (
+            <Link href={`/apps/${name}/backups`} className="pill hot">
+              Open backups
             </Link>
           )}
           {app.domains[0] && (
@@ -208,7 +236,11 @@ function Situation({ app }: { app: AppStatus }) {
       break
     case 'deploy_failed':
       text = app.reason ?? ''
-      actions = (
+      actions = app.deploy?.kind === 'restore' ? (
+        <Link href={`/apps/${name}/backups`} className="pill hot">
+          Open backups
+        </Link>
+      ) : (
         <button className="pill hot" disabled={busy} onClick={() => run(() => api.deploy(name))}>
           Try again
         </button>
@@ -391,7 +423,7 @@ function Highlight({ text, query }: { text: string; query: string }) {
   )
 }
 
-function WithDetails({ app, tab }: { app: AppStatus; tab: 'deploys' | 'domains' | 'settings' }) {
+function WithDetails({ app, tab }: { app: AppStatus; tab: Tab }) {
   const [details, setDetails] = useState<AppDetails | null>(null)
   const { error, run } = useAction()
   const { name } = app
@@ -404,6 +436,7 @@ function WithDetails({ app, tab }: { app: AppStatus; tab: 'deploys' | 'domains' 
 
   if (!details) return error ? <p className="empty">{error}</p> : <div aria-busy="true" />
   const props = { app, details, refresh }
+  if (tab === 'connect') return <Connect {...props} />
   if (tab === 'domains') return <Domains {...props} />
   if (tab === 'settings') return <Settings {...props} />
   return <Deploys app={app} details={details} />
@@ -448,6 +481,7 @@ function Deploys({ app, details }: { app: AppStatus; details: AppDetails }) {
             </div>
             <div className="row end">
               {at === null &&
+                app.kind === 'app' &&
                 deploy.status === 'succeeded' &&
                 deploy !== current &&
                 (deploy.image_id || deploy.commit_sha) && (
@@ -488,7 +522,13 @@ const RESULTS = {
   failed: 'Failed',
   canceled: 'Canceled',
 }
-const KINDS = { deploy: 'deployed', restart: 'restarted', rollback: 'brought back' }
+const KINDS = {
+  deploy: 'deployed',
+  restart: 'restarted',
+  rollback: 'brought back',
+  restore: 'restored from a backup',
+  undo: 'switched to the replaced data',
+}
 
 function DeployLog({ name, deploy }: { name: string; deploy: Deploy }) {
   const lines = useDeployLog(name, deploy.id)

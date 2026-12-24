@@ -7,11 +7,11 @@ import {
   AppIcon,
   STEPS,
   StateLabel,
+  about,
   headline,
   memory,
   needsAttention,
   poseOf,
-  shortImage,
 } from '../status'
 import { useTime } from '../time'
 import { UsagePanel, bytes } from '../usage'
@@ -54,7 +54,7 @@ function Tile({ app }: { app: AppStatus }) {
       <AppIcon app={app} />
       <span className="names">
         <strong>{app.name}</strong>
-        <small>{app.domains[0] ?? app.repo ?? shortImage(app.image)}</small>
+        <small>{app.domains[0] ?? app.repo ?? about(app)}</small>
       </span>
       <span className="facts">
         <StateLabel state={app.state} />
@@ -129,7 +129,7 @@ function Summary({ overview }: { overview: Overview }) {
         <p data-clear>
           {troubled.length > 1
             ? `${troubled.map(({ name }) => name).join(', ')}.${others}`
-            : `${app.reason ?? ''}${others}`}
+            : `${app.reason ?? app.backup_problem ?? ''}${others}`}
         </p>
         <div className="row">
           <Link href={`/apps/${app.name}`} className="pill hot">

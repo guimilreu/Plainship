@@ -22,13 +22,17 @@ export const STEPS: Record<Step, string> = {
   queued: 'Waiting for another build to finish',
   downloading: 'Downloading it',
   building: 'Building it',
+  restoring: 'Loading the backup into a new place',
   starting: 'Starting it',
   checking: 'Checking that it stays up',
 }
 
 /** Someone should look at it. */
-export const needsAttention = ({ state }: AppStatus) =>
-  state === 'crashed' || state === 'deploy_failed' || state === 'high_usage'
+export const needsAttention = ({ state, backup_problem }: AppStatus) =>
+  state === 'crashed' ||
+  state === 'deploy_failed' ||
+  state === 'high_usage' ||
+  backup_problem !== null
 
 /** Its first version never worked, so there is nothing running. */
 export const neverLaunched = (app: AppStatus) => app.state === 'deploy_failed' && !app.up
@@ -39,6 +43,8 @@ export const poseOf = (app: AppStatus): Pose =>
 /** `shop crashed`, as a title. */
 export function headline(app: AppStatus): string {
   if (neverLaunched(app)) return `${app.name} did not launch`
+  if (app.state === 'running' && app.backup_problem) return `${app.name} has no good backup`
+  if (app.state === 'deploying' && app.deploy?.kind === 'restore') return `Restoring ${app.name}`
   return {
     running: `${app.name} is running`,
     high_usage: `${app.name} is close to its limit`,
@@ -84,6 +90,13 @@ export const memory = (mb: number) => (mb >= 1024 ? `${+(mb / 1024).toFixed(1)} 
 /** `nginx:latest` says nothing more than `nginx`. */
 export const shortImage = (image: string) =>
   image.replace(/:latest$/, '').replace(/@sha256:(.{12}).*$/, '@$1')
+
+/** `PostgreSQL 18`, or the image of an app. */
+export function about({ kind, image }: AppStatus): string {
+  if (kind === 'app') return shortImage(image)
+  const version = /:(\d+)/.exec(image)?.[1] ?? ''
+  return `${{ postgres: 'PostgreSQL', redis: 'Redis' }[kind]} ${version}`
+}
 
 /** What a version is, for a person: its commit, or its image. */
 export const versionOf = (deploy: Deploy) =>

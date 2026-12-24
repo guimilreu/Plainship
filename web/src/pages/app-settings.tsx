@@ -5,6 +5,7 @@ import { type AppDetails, type AppStatus, type Source, type Variable, api } from
 import { toDomain } from '../domain'
 import { ErrorText, Field, verbatim } from '../form'
 import { useAction } from '../hooks'
+import { Folders } from './app-data'
 
 interface Props {
   app: AppStatus
@@ -13,10 +14,11 @@ interface Props {
 }
 
 /** What happens to the running app when something is saved. */
-const applied = (app: AppStatus) =>
-  app.state === 'stopped'
-    ? 'It takes effect when you start the app.'
-    : 'Saving replaces the running version, without downtime if it has a domain.'
+function applied(app: AppStatus): string {
+  if (app.state === 'stopped') return 'It takes effect when you start it.'
+  if (app.folders.length > 0) return `Saving restarts ${app.name}, which takes a few seconds.`
+  return 'Saving replaces the running version, without downtime if it has a domain.'
+}
 
 export function Domains({ app, details, refresh }: Props) {
   const { busy, error, run } = useAction()
@@ -209,12 +211,10 @@ export function Environment({ app }: { app: AppStatus }) {
 export function Settings({ app, details, refresh }: Props) {
   return (
     <div className="settings">
-      {details.source ? (
-        <Code app={app} source={details.source} refresh={refresh} />
-      ) : (
-        <Image app={app} />
-      )}
+      {details.source && <Code app={app} source={details.source} refresh={refresh} />}
+      {!details.source && app.kind === 'app' && <Image app={app} />}
       <Resources app={app} details={details} refresh={refresh} />
+      {app.kind === 'app' && <Folders app={app} details={details} refresh={refresh} />}
       <Removal app={app} />
     </div>
   )
@@ -326,6 +326,7 @@ function Code({ app, source, refresh }: CodeProps) {
 function Resources({ app, details, refresh }: Props) {
   const { busy, error, run } = useAction()
   const { settings, port } = details
+  const isApp = app.kind === 'app'
   const save = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
@@ -335,19 +336,19 @@ function Resources({ app, details, refresh }: Props) {
       api.configure(app.name, {
         memory_mb: Number(text('memory')),
         cpu_millis: cpu ? Math.round(Number(cpu) * 1000) : null,
-        port: text('port') ? Number(text('port')) : null,
-        health_path: text('health') || null,
+        port: isApp ? Number(text('port')) || null : settings.port,
+        health_path: isApp ? text('health') || null : settings.health_path,
       }),
     )
     if (saved) refresh()
   }
   return (
     <form className="card" onSubmit={save}>
-      <h2>Limits and health</h2>
+      <h2>{isApp ? 'Limits and health' : 'Limits'}</h2>
       <div className="fields">
         <Field
           label="Memory, in MB"
-          hint="If the app needs more, it is restarted."
+          hint="If it needs more, it is restarted."
           name="memory"
           type="number"
           inputMode="numeric"
@@ -367,27 +368,31 @@ function Resources({ app, details, refresh }: Props) {
           defaultValue={settings.cpu_millis === null ? '' : settings.cpu_millis / 1000}
           placeholder="No limit"
         />
-        <Field
-          label="Port"
-          hint="Where the app listens. It also gets this as PORT."
-          name="port"
-          type="number"
-          inputMode="numeric"
-          min={1}
-          max={65535}
-          defaultValue={settings.port ?? ''}
-          placeholder={port === null ? 'Not known' : `${port}, found automatically`}
-        />
-        <Field
-          label="Health check path"
-          hint="A new version only goes live after this answers."
-          name="health"
-          defaultValue={settings.health_path ?? ''}
-          placeholder="/health"
-          pattern="/.*"
-          title="Start with a slash, like /health"
-          {...verbatim}
-        />
+        {isApp && (
+          <>
+            <Field
+              label="Port"
+              hint="Where the app listens. It also gets this as PORT."
+              name="port"
+              type="number"
+              inputMode="numeric"
+              min={1}
+              max={65535}
+              defaultValue={settings.port ?? ''}
+              placeholder={port === null ? 'Not known' : `${port}, found automatically`}
+            />
+            <Field
+              label="Health check path"
+              hint="A new version only goes live after this answers."
+              name="health"
+              defaultValue={settings.health_path ?? ''}
+              placeholder="/health"
+              pattern="/.*"
+              title="Start with a slash, like /health"
+              {...verbatim}
+            />
+          </>
+        )}
       </div>
       <ErrorText text={error} />
       <SaveRow app={app} disabled={busy || app.state === 'deploying'} />
@@ -399,6 +404,8 @@ function Removal({ app }: { app: AppStatus }) {
   const [, navigate] = useLocation()
   const { busy, error, run } = useAction()
   const [confirming, setConfirming] = useState(false)
+  const [typed, setTyped] = useState('')
+  const hasData = app.folders.length > 0
   const remove = async () => {
     if (await run(() => api.remove(app.name))) navigate('/')
   }
@@ -406,17 +413,31 @@ function Removal({ app }: { app: AppStatus }) {
     <section className="card">
       <h2>Delete {app.name}</h2>
       <p>
-        This stops the app and removes it, together with its logs, domains, and variables. It cannot
-        be undone.
+        {hasData
+          ? 'This stops it and deletes all of its data and logs. It cannot be undone. Backups stay in your storage.'
+          : 'This stops the app and removes it, together with its logs, domains, and variables. It cannot be undone.'}
       </p>
+      {confirming && hasData && (
+        <Field
+          label={`Type ${app.name} to confirm`}
+          value={typed}
+          onChange={(event) => setTyped(event.target.value)}
+          autoFocus
+          {...verbatim}
+        />
+      )}
       <ErrorText text={error} />
       <div className="row">
         {confirming ? (
           <>
-            <button className="pill danger" onClick={remove} disabled={busy}>
+            <button
+              className="pill danger"
+              onClick={remove}
+              disabled={busy || (hasData && typed.trim() !== app.name)}
+            >
               Yes, delete {app.name}
             </button>
-            <button className="pill" onClick={() => setConfirming(false)} autoFocus>
+            <button className="pill" onClick={() => setConfirming(false)} autoFocus={!hasData}>
               Keep it
             </button>
           </>
@@ -426,7 +447,7 @@ function Removal({ app }: { app: AppStatus }) {
             onClick={() => setConfirming(true)}
             disabled={app.state === 'deploying'}
           >
-            Delete app
+            {app.kind === 'app' ? 'Delete app' : 'Delete database'}
           </button>
         )}
       </div>

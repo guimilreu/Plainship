@@ -1,7 +1,7 @@
-import { RocketLaunchIcon } from '@phosphor-icons/react'
+import { DatabaseIcon, RocketLaunchIcon, StackIcon } from '@phosphor-icons/react'
 import { type FormEvent, useCallback, useEffect, useState } from 'react'
 import { Link } from 'wouter'
-import { type Repository, api } from '../api'
+import { type Kind as AppKind, type Repository, api } from '../api'
 import { verbatim } from '../form'
 import { useAction, useDeployLog, useLive, useTitle } from '../hooks'
 import { Panel, type Pose } from '../panel'
@@ -19,7 +19,13 @@ const suggestName = (from: string) =>
     .slice(0, 32)
 
 type Stage = 'what' | 'name' | 'launching' | 'launched'
-type Kind = 'repository' | 'image'
+type Kind = 'repository' | 'image' | 'database'
+
+const DATABASES = {
+  postgres: { label: 'PostgreSQL', icon: DatabaseIcon, versions: ['18', '17', '16', '15', '14'] },
+  redis: { label: 'Redis', icon: StackIcon, versions: ['8', '7'] },
+} satisfies Partial<Record<AppKind, unknown>>
+type Database = keyof typeof DATABASES
 
 export function NewApp() {
   const { overview } = useLive()
@@ -29,6 +35,8 @@ export function NewApp() {
   const [from, setFrom] = useState('')
   const [branch, setBranch] = useState('')
   const [directory, setDirectory] = useState('')
+  const [database, setDatabase] = useState<Database>('postgres')
+  const [version, setVersion] = useState('')
   const repositories = useRepositories()
   const [name, setName] = useState('')
   const [memoryMb, setMemoryMb] = useState(512)
@@ -46,10 +54,16 @@ export function NewApp() {
   const launch = async (event: FormEvent) => {
     event.preventDefault()
     const known = repositories?.find(({ name }) => name === from)
-    const source =
-      kind === 'image'
-        ? { image: from }
-        : { repo: from, branch, root_dir: directory, installation_id: known?.installation_id }
+    const source = {
+      repository: {
+        repo: from,
+        branch,
+        root_dir: directory,
+        installation_id: known?.installation_id,
+      },
+      image: { image: from },
+      database: { database, version },
+    }[kind]
     if (await run(() => api.create(name, memoryMb, source))) setStage('launching')
   }
   const launched = useCallback(() => setStage('launched'), [])
@@ -69,11 +83,15 @@ export function NewApp() {
           }}
         >
           <h1 data-clear>
-            <label htmlFor="from">What are we launching?</label>
+            {kind === 'database' ? (
+              'What are we launching?'
+            ) : (
+              <label htmlFor="from">What are we launching?</label>
+            )}
           </h1>
           <fieldset className="segments">
             <legend className="visually-hidden">Where it comes from</legend>
-            {(['repository', 'image'] as const).map((k) => (
+            {(['repository', 'image', 'database'] as const).map((k) => (
               <label key={k}>
                 <input
                   type="radio"
@@ -84,27 +102,54 @@ export function NewApp() {
                     setFrom('')
                   }}
                 />
-                {{ repository: 'GitHub', image: 'Docker image' }[k]}
+                {{ repository: 'GitHub', image: 'Docker image', database: 'Database' }[k]}
               </label>
             ))}
           </fieldset>
-          <input
-            id="from"
-            key={kind}
-            className="entry"
-            value={from}
-            onChange={(event) => setFrom(event.target.value)}
-            aria-describedby="from-hint"
-            placeholder={{ repository: 'owner/name', image: 'nginx or ghcr.io/user/app:1.2' }[kind]}
-            required
-            autoFocus
-            {...verbatim}
-          />
+          {kind === 'database' ? (
+            <div className="row" role="group" aria-label="Databases">
+              {(Object.keys(DATABASES) as Database[]).map((key) => {
+                const { label, icon: Icon, versions } = DATABASES[key]
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    className="pill ghost big"
+                    onClick={() => {
+                      setDatabase(key)
+                      setVersion(versions[0]!)
+                      choose(key)
+                    }}
+                  >
+                    <Icon weight="fill" />
+                    {label}
+                  </button>
+                )
+              })}
+            </div>
+          ) : (
+            <input
+              id="from"
+              key={kind}
+              className="entry"
+              value={from}
+              onChange={(event) => setFrom(event.target.value)}
+              aria-describedby="from-hint"
+              placeholder={
+                { repository: 'owner/name', image: 'nginx or ghcr.io/user/app:1.2' }[kind]
+              }
+              required
+              autoFocus
+              {...verbatim}
+            />
+          )}
           {kind === 'repository' && repositories ? (
             <Choices repositories={repositories} query={from} onChoose={choose} />
           ) : (
             <p data-clear id="from-hint">
-              {kind === 'image' ? (
+              {kind === 'database' ? (
+                'It gets its own password, and backups that are tested.'
+              ) : kind === 'image' ? (
                 'Enter the name of a public Docker image.'
               ) : (
                 <>
@@ -121,7 +166,7 @@ export function NewApp() {
             <Link href="/" className="pill ghost">
               Cancel
             </Link>
-            <button className="pill hot">Continue</button>
+            {kind !== 'database' && <button className="pill hot">Continue</button>}
           </div>
         </form>
       )}
@@ -161,6 +206,23 @@ export function NewApp() {
               </label>
             ))}
           </fieldset>
+          {kind === 'database' && (
+            <fieldset className="segments">
+              <legend className="visually-hidden">Version of {DATABASES[database].label}</legend>
+              <span aria-hidden="true">Version</span>
+              {DATABASES[database].versions.map((v) => (
+                <label key={v}>
+                  <input
+                    type="radio"
+                    name="version"
+                    checked={version === v}
+                    onChange={() => setVersion(v)}
+                  />
+                  {v}
+                </label>
+              ))}
+            </fieldset>
+          )}
           {kind === 'repository' && (
             <div className="row">
               <input
@@ -211,9 +273,11 @@ export function NewApp() {
                 See the log
               </Link>
             )}
-            <Link href={`/apps/${name}/settings`} className="pill ghost">
-              {app.repo ? 'Settings' : 'Change the image'}
-            </Link>
+            {app.kind === 'app' && (
+              <Link href={`/apps/${name}/settings`} className="pill ghost">
+                {app.repo ? 'Settings' : 'Change the image'}
+              </Link>
+            )}
             <button className="pill hot" disabled={busy} onClick={() => run(() => api.deploy(name))}>
               Try again
             </button>
