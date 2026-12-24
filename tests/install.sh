@@ -26,7 +26,7 @@ api() {
   method="$1"
   path="$2"
   shift 2
-  curl -fsS -b cookies -c cookies -X "$method" -H 'content-type: application/json' "$@" "$PANEL/api$path"
+  curl --fail-with-body -sS -b cookies -c cookies -X "$method" -H 'content-type: application/json' "$@" "$PANEL/api$path"
 }
 
 wait_for() {
