@@ -24,6 +24,19 @@ export function ramp(value: number): string {
 export const prefersCalm = () => matchMedia('(prefers-reduced-motion: reduce)').matches
 
 const KEEP_CLEAR = '[data-clear], .pill, .entry, .segments'
+/** The part of the height that a full chart uses. */
+const CHART_HEIGHT = 0.44
+/** Where the ship flies when it shows what is happening now. */
+const ROOM_FOR_SHIP = 3
+
+export interface Line {
+  /** From 0 to 1 for each column, or null where nothing is known. */
+  heights: (number | null)[]
+  /** How hot the top of the chart is, from 0 to 1. */
+  heat: number
+  /** Columns where something went wrong. */
+  marks: Set<number>
+}
 
 export class Field {
   width = 0
@@ -39,6 +52,10 @@ export class Field {
   private heat = new Float32Array()
   private clear: DOMRect[] = []
   private frame = 0
+  private line: Line | null = null
+  /** What is drawn now, on its way to `line`. */
+  private drawn: number[] = []
+  private pointed: number | null = null
 
   constructor(private canvas: HTMLCanvasElement) {
     this.context = canvas.getContext('2d')!
@@ -59,6 +76,33 @@ export class Field {
       if (near > 0) this.heat[i] = Math.max(this.heat[i]!, near * strength)
     }
     this.wake()
+  }
+
+  /** How many columns the chart has, without the ones that the ship needs. */
+  get lineColumns() {
+    return Math.max(0, this.columns - ROOM_FOR_SHIP)
+  }
+
+  setLine(line: Line | null) {
+    this.line = line
+    this.wake()
+  }
+
+  /** Shows which column someone is pointing at. */
+  point(column: number | null) {
+    this.pointed = column
+    this.wake()
+  }
+
+  /** The place right above a column of the chart. */
+  top(column: number): [number, number] {
+    const height = this.line?.heights[column] ?? 0
+    const dots = Math.ceil(Math.min(1, height) * this.lineRows)
+    return [(column + 1) * this.gapX, (this.rows - dots) * this.gapY]
+  }
+
+  private get lineRows() {
+    return Math.floor(this.rows * CHART_HEIGHT)
   }
 
   /** Draws again, after the text over the dots may have moved. */
@@ -112,6 +156,14 @@ export class Field {
     const scale = this.width < 600 ? 0.8 : 1
     let moving = false
     context.clearRect(0, 0, this.width, this.height)
+    const line = this.line
+    for (let column = 0; line && column < this.lineColumns; column++) {
+      const target = line.heights[column] ?? 0
+      const difference = target - (this.drawn[column] ?? 0)
+      const near = prefersCalm() || Math.abs(difference) < 0.004
+      this.drawn[column] = near ? target : (this.drawn[column] ?? 0) + difference * 0.16
+      moving ||= !near
+    }
     for (let i = 0; i < this.heat.length; i++) {
       const column = i % columns
       const row = Math.floor(i / columns)
@@ -122,10 +174,32 @@ export class Field {
       if (corner) continue
       const [x, y] = this.position(i)
       if (this.clear.some((r) => x > r.left && x < r.right && y > r.top && y < r.bottom)) continue
-      const lit = heat > 0.06
-      context.fillStyle = lit ? ramp(0.25 + heat * 0.75) : '#ffffff30'
+      const up = rows - 1 - row
+      let radius = 1.5
+      let color = line && up < this.lineRows ? '#ffffff48' : '#ffffff30'
+      const known = line?.heights[column] != null && column < this.lineColumns
+      if (line && known) {
+        // The first dot is always there, to tell nothing from no data.
+        const reached = this.drawn[column]! * this.lineRows - up
+        const fill = Math.min(1, up === 0 ? Math.max(0.35, reached) : reached)
+        if (fill > 0) {
+          radius = 1.7 + 3.7 * fill
+          color = ramp((up / this.lineRows) * line.heat)
+        }
+        if (up === 0 && line.marks.has(column)) {
+          radius = 5.4
+          color = '#ff4d4f'
+        } else if (fill > 0 && column === this.pointed) {
+          color = '#fff'
+        }
+      }
+      if (heat > 0.06) {
+        radius = Math.max(radius, 1.7 + heat * 7)
+        color = ramp(0.25 + heat * 0.75)
+      }
+      context.fillStyle = color
       context.beginPath()
-      context.arc(x, y, (lit ? 1.7 + heat * 7 : 1.5) * scale, 0, Math.PI * 2)
+      context.arc(x, y, radius * scale, 0, Math.PI * 2)
       context.fill()
     }
     return moving

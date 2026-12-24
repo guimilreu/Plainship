@@ -68,6 +68,7 @@ pub fn router(panel: Arc<Panel>) -> Router {
         .route("/api/apps/{name}/history", get(telemetry::history))
         .route("/api/usage", get(telemetry::server_usage))
         .route("/api/past", get(telemetry::past))
+        .route("/api/troubles", get(telemetry::troubles))
         .route(
             "/api/alerts",
             get(telemetry::alerts).put(telemetry::set_alerts),

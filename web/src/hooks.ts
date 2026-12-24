@@ -41,26 +41,62 @@ export function useLiveSource(): Live {
   return live
 }
 
-const KEPT_LINES = 2000
+const KEPT_LINES = 5000
+/** How many lines the server sends at a time. */
+const PAGE = 500
 
-/** `version` changes when a new container replaces the one being followed. */
-export const useLogs = (name: string, version: number | undefined) =>
-  useLines(version === undefined ? null : api.logsUrl(name), version)
+/** What an app wrote until a moment, or until now and what comes next. */
+export function useLogs(name: string, query: string, until: number | null) {
+  const [lines, setLines] = useState<LogLine[] | null>(null)
+  const [hasEarlier, setHasEarlier] = useState(false)
+  const { error, run } = useAction()
+  const search = { query, until: until ?? undefined }
+
+  useEffect(() => {
+    let closed = false
+    let source: EventSource | undefined
+    const wanted = query.toLowerCase()
+    run(async () => {
+      const page = await api.logs(name, { query, until: until ?? undefined })
+      if (closed) return
+      setLines(page)
+      setHasEarlier(page.length === PAGE)
+      if (until !== null) return
+      const newest = Math.max(0, ...page.map(({ id }) => id))
+      source = new EventSource(api.liveLogsUrl(name, newest))
+      source.onmessage = (event) => {
+        const added: LogLine[] = JSON.parse(event.data)
+        const matching = added.filter(({ text }) => text.toLowerCase().includes(wanted))
+        if (matching.length === 0) return
+        setLines((lines) => [...(lines ?? []), ...matching].slice(-KEPT_LINES))
+      }
+    })
+    return () => {
+      closed = true
+      source?.close()
+    }
+  }, [name, query, until, run])
+
+  const showEarlier = () =>
+    run(async () => {
+      const page = await api.logs(name, { ...search, before: lines?.[0]?.id })
+      setLines((lines) => [...page, ...(lines ?? [])])
+      setHasEarlier(page.length === PAGE)
+    })
+  return { lines, error, showEarlier: hasEarlier ? showEarlier : null }
+}
 
 /** What happened during a deploy, followed while it is in progress. */
-export const useDeployLog = (name: string, id: number | undefined) =>
-  useLines(id === undefined ? null : api.deployLogUrl(name, id), id)
-
-function useLines(url: string | null, version: number | undefined) {
+export function useDeployLog(name: string, id: number | undefined) {
   const [lines, setLines] = useState<LogLine[]>([])
   useEffect(() => {
     setLines([])
-    if (url === null) return
-    // A busy app can write thousands of lines a second. Painting them together
+    if (id === undefined) return
+    // A build can write thousands of lines a second. Painting them together
     // keeps the page responsive.
     let pending: LogLine[] = []
     let frame = 0
-    const source = new EventSource(url)
+    const source = new EventSource(api.deployLogUrl(name, id))
     source.onopen = () => {
       pending = []
       setLines([])
@@ -68,7 +104,8 @@ function useLines(url: string | null, version: number | undefined) {
     // Without this the browser would ask for the finished log again and again.
     source.addEventListener('end', () => source.close())
     source.onmessage = (event) => {
-      pending.push(JSON.parse(event.data))
+      const { at, text, error } = JSON.parse(event.data)
+      pending.push({ at: Number(at) * 1000, text, error })
       frame ||= requestAnimationFrame(() => {
         const added = pending
         pending = []
@@ -80,8 +117,18 @@ function useLines(url: string | null, version: number | undefined) {
       cancelAnimationFrame(frame)
       source.close()
     }
-  }, [url, version])
+  }, [name, id])
   return lines
+}
+
+/** Follows a value that changes while someone types, once they pause. */
+export function useSettled<T>(value: T, delay: number) {
+  const [settled, setSettled] = useState(value)
+  useEffect(() => {
+    const timer = setTimeout(() => setSettled(value), delay)
+    return () => clearTimeout(timer)
+  }, [value, delay])
+  return settled
 }
 
 /** Runs a request and keeps what the screen needs to show about it. */

@@ -172,6 +172,10 @@ async fn a_crash_can_be_understood_later() {
     let then = find(&past, &app).unwrap();
     assert_eq!(then["state"], "running");
     assert!(then["usage"]["memory"].as_i64() > Some(0));
+    let troubles = panel
+        .get(&format!("/api/troubles?from={before}&to={}", crash + 1))
+        .await;
+    assert_eq!(troubles[0]["app"], app);
     let (from, to) = (before - 600, before + 600);
     let series = format!("{path}/usage?from={from}&to={to}&points=20");
     let series = panel.get(&series).await;

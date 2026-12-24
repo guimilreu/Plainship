@@ -9,6 +9,7 @@ import { GitHub } from './pages/github'
 import { Home } from './pages/home'
 import { NewApp } from './pages/new-app'
 import { Server } from './pages/server'
+import { TimeMachine } from './time'
 
 export function App() {
   const [session, setSession] = useState<Session | null>(null)
@@ -48,20 +49,22 @@ function SignedIn({ onSignedOut }: { onSignedOut: () => void }) {
   const live = useLiveSource()
   return (
     <LiveContext value={live}>
-      <Layout onSignedOut={onSignedOut}>
-        <Switch>
-          <Route path="/" component={Home} />
-          <Route path="/new" component={NewApp} />
-          <Route path="/github" component={GitHub} />
-          <Route path="/settings" component={Server} />
-          <Route path="/apps/:name/:tab?">
-            {({ name, tab }) => <AppPage key={name} name={name} tab={tab} />}
-          </Route>
-          <Route>
-            <Redirect to="/" replace />
-          </Route>
-        </Switch>
-      </Layout>
+      <TimeMachine>
+        <Layout onSignedOut={onSignedOut}>
+          <Switch>
+            <Route path="/" component={Home} />
+            <Route path="/new" component={NewApp} />
+            <Route path="/github" component={GitHub} />
+            <Route path="/settings" component={Server} />
+            <Route path="/apps/:name/:tab?">
+              {({ name, tab }) => <AppPage key={name} name={name} tab={tab} />}
+            </Route>
+            <Route>
+              <Redirect to="/" replace />
+            </Route>
+          </Switch>
+        </Layout>
+      </TimeMachine>
     </LiveContext>
   )
 }

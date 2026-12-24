@@ -1,6 +1,6 @@
 //! What happened: usage, states, logs, and who hears about it.
 
-use std::{convert::Infallible, sync::Arc};
+use std::{collections::HashMap, convert::Infallible, sync::Arc};
 
 use axum::{
     Json,
@@ -29,6 +29,19 @@ pub struct Period {
     from: i64,
     to: i64,
     points: i64,
+}
+
+#[derive(Deserialize)]
+pub struct Range {
+    from: i64,
+    to: i64,
+}
+
+#[derive(Serialize)]
+pub struct Trouble {
+    app: String,
+    #[serde(flatten)]
+    event: history::Event,
 }
 
 #[derive(Deserialize)]
@@ -105,6 +118,21 @@ pub async fn history(
     let app = panel.apps.get(&name).await?;
     let until = until.unwrap_or(i64::MAX);
     Ok(Json(panel.monitor.history.events(app.id, until).await?))
+}
+
+/// When apps crashed or were not updated, to mark it on a chart.
+pub async fn troubles(
+    State(panel): State<Arc<Panel>>,
+    Query(Range { from, to }): Query<Range>,
+) -> Result<Json<Vec<Trouble>>> {
+    let apps = panel.apps.list().await?;
+    let names: HashMap<_, _> = apps.into_iter().map(|app| (app.id, app.name)).collect();
+    let events = panel.monitor.history.troubles(from, to).await?;
+    let troubles = events.into_iter().filter_map(|event| {
+        let app = names.get(&event.app_id)?.clone();
+        Some(Trouble { app, event })
+    });
+    Ok(Json(troubles.collect()))
 }
 
 pub async fn logs(

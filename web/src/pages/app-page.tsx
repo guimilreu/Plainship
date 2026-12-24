@@ -4,6 +4,7 @@ import {
   ArrowCounterClockwiseIcon,
   ArrowSquareOutIcon,
   CheckIcon,
+  ClockCounterClockwiseIcon,
   HourglassIcon,
   MagnifyingGlassIcon,
   PlayIcon,
@@ -12,24 +13,37 @@ import {
   StopIcon,
   XIcon,
 } from '@phosphor-icons/react'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Link } from 'wouter'
-import { type AppDetails, type AppStatus, type Deploy, type LogLine, api } from '../api'
-import { useAction, useDeployLog, useLive, useLogs, useTitle } from '../hooks'
+import {
+  type AppDetails,
+  type AppStatus,
+  type Deploy,
+  type LogLine,
+  type StateEvent,
+  api,
+} from '../api'
+import { ErrorText } from '../form'
+import { useAction, useDeployLog, useLive, useLogs, useSettled, useTitle } from '../hooks'
 import { Panel } from '../panel'
 import { Domains, Environment, Settings } from './app-settings'
-import { STEPS, ago, headline, poseOf, shortImage, time, versionOf } from '../status'
+import { STEPS, StateLabel, ago, headline, poseOf, shortImage, versionOf } from '../status'
+import { day, duration, moment, useTime } from '../time'
+import { UsagePanel } from '../usage'
 
-const TABS = ['logs', 'deploys', 'domains', 'environment', 'settings'] as const
+const TABS = ['logs', 'history', 'deploys', 'domains', 'environment', 'settings'] as const
 type Tab = (typeof TABS)[number]
+/** What is known about the past. The others show how things are now. */
+const PAST_TABS: readonly Tab[] = ['logs', 'history', 'deploys']
 
 export function AppPage({ name, tab = 'logs' }: { name: string; tab?: string }) {
   const { overview } = useLive()
+  const { at } = useTime()
   useTitle(name)
   if (!overview) return <div aria-busy="true" />
 
   const app = overview.apps.find((app) => app.name === name)
-  if (!app) {
+  if (!app && at === null) {
     return (
       <Panel pose="parked">
         <h1 data-clear>There is no {name} here</h1>
@@ -43,35 +57,62 @@ export function AppPage({ name, tab = 'logs' }: { name: string; tab?: string }) 
     )
   }
 
-  const current: Tab = TABS.find((t) => t === tab) ?? 'logs'
+  const tabs = at === null ? TABS : PAST_TABS
+  const current: Tab = tabs.find((t) => t === tab) ?? 'logs'
   return (
     <>
       <Link href="/" className="pill back">
         <ArrowLeftIcon weight="bold" />
         All apps
       </Link>
-      <Panel pose={poseOf(app)}>
-        <Situation app={app} />
-      </Panel>
-      <div className="below">
-        <nav className="tabs" aria-label={name}>
-          {TABS.map((t) => (
-            <Link
-              key={t}
-              href={t === 'logs' ? `/apps/${name}` : `/apps/${name}/${t}`}
-              replace
-              aria-current={t === current ? 'page' : undefined}
-            >
-              {t[0]!.toUpperCase() + t.slice(1)}
-            </Link>
-          ))}
-        </nav>
-        <div className="sheet">
-          {current === 'logs' && <Logs app={app} />}
-          {current === 'environment' && <Environment app={app} />}
-          {current !== 'logs' && current !== 'environment' && <WithDetails app={app} tab={current} />}
+      {/* One panel for every moment, so that the keyboard stays on its slider. */}
+      <UsagePanel app={name} usage={app?.usage ?? null} pose={app ? poseOf(app) : 'parked'}>
+        {!app ? (
+          <>
+            <h1 data-clear>{name} was not here yet</h1>
+            <p data-clear>Choose a later moment to see it.</p>
+          </>
+        ) : at === null ? (
+          <Situation app={app} />
+        ) : (
+          <PastSituation app={app} />
+        )}
+      </UsagePanel>
+      {app && (
+        <div className="below">
+          <nav className="tabs" aria-label={name}>
+            {tabs.map((t) => (
+              <Link
+                key={t}
+                href={t === 'logs' ? `/apps/${name}` : `/apps/${name}/${t}`}
+                replace
+                aria-current={t === current ? 'page' : undefined}
+              >
+                {t[0]!.toUpperCase() + t.slice(1)}
+              </Link>
+            ))}
+          </nav>
+          <div className="sheet">
+            {current === 'logs' && <Logs app={app} />}
+            {current === 'environment' && <Environment app={app} />}
+            {current === 'history' && <History app={app} />}
+            {(current === 'deploys' || current === 'domains' || current === 'settings') && (
+              <WithDetails app={app} tab={current} />
+            )}
+          </div>
         </div>
-      </div>
+      )}
+    </>
+  )
+}
+
+function PastSituation({ app }: { app: AppStatus }) {
+  return (
+    <>
+      <h1 data-clear>{headline(app)}</h1>
+      <p data-clear>
+        {app.reason ?? (app.deploy ? versionOf(app.deploy) : shortImage(app.image))}
+      </p>
     </>
   )
 }
@@ -95,17 +136,25 @@ function Situation({ app }: { app: AppStatus }) {
   let text: string
   let actions: React.ReactNode
   switch (app.state) {
+    case 'high_usage':
     case 'running':
-      text = app.last_crash
-        ? `It recovered from a crash at ${time(app.last_crash.at)}. ${app.last_crash.reason}`
-        : app.repo && app.deploy
-          ? versionOf(app.deploy)
-          : shortImage(app.image)
+      if (app.state === 'high_usage') {
+        text = app.reason ?? ''
+      } else if (app.last_crash) {
+        text = `It recovered from a crash ${moment(app.last_crash.at)}. ${app.last_crash.reason}`
+      } else {
+        text = app.repo && app.deploy ? versionOf(app.deploy) : shortImage(app.image)
+      }
       actions = (
         <>
+          {app.state === 'high_usage' && (
+            <Link href={`/apps/${name}/settings`} className="pill hot">
+              Change its limits
+            </Link>
+          )}
           {app.domains[0] && (
             <a
-              className="pill hot"
+              className={app.state === 'high_usage' ? 'pill ghost' : 'pill hot'}
               href={`https://${app.domains[0]}`}
               target="_blank"
               rel="noreferrer"
@@ -180,47 +229,74 @@ function Situation({ app }: { app: AppStatus }) {
 }
 
 function Logs({ app }: { app: AppStatus }) {
+  const { at } = useTime()
   const [query, setQuery] = useState('')
-  const lines = useLogs(app.name, app.deploy?.id)
-  const wanted = query.trim().toLowerCase()
-  const shown = wanted ? lines.filter(({ text }) => text.toLowerCase().includes(wanted)) : lines
+  const wanted = useSettled(query.trim(), 250)
+  const { lines, error, showEarlier } = useLogs(app.name, wanted, at)
 
   return (
     <>
       <div className="find">
         <label>
           <MagnifyingGlassIcon weight="bold" />
-          <span className="visually-hidden">Search in these lines</span>
+          <span className="visually-hidden">Search in the logs</span>
           <input
             type="search"
-            placeholder="Search in these lines"
+            placeholder="Search in the logs"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />
         </label>
       </div>
-      {shown.length === 0 ? (
+      <ErrorText text={error} />
+      {lines === null ? (
+        <div aria-busy={!error} />
+      ) : lines.length === 0 ? (
         <p className="empty">
           {wanted
-            ? `Nothing here matches “${query.trim()}”.`
-            : `${app.name} has not written anything yet.`}
+            ? `Nothing in the logs matches “${wanted}”.`
+            : at === null
+              ? `${app.name} has not written anything yet.`
+              : `${app.name} had not written anything until then.`}
         </p>
       ) : (
-        <Lines lines={shown} query={wanted} label={`Logs of ${app.name}`} />
+        <Lines
+          lines={lines}
+          query={wanted.toLowerCase()}
+          label={`Logs of ${app.name}`}
+          showEarlier={showEarlier}
+        />
       )}
     </>
   )
 }
 
-function Lines({ lines, query = '', label }: { lines: LogLine[]; query?: string; label: string }) {
+interface LinesProps {
+  lines: LogLine[]
+  query?: string
+  label: string
+  showEarlier?: (() => void) | null
+}
+
+function Lines({ lines, query = '', label, showEarlier }: LinesProps) {
   const box = useRef<HTMLOListElement>(null)
   const atEnd = useRef(true)
+  const before = useRef({ first: lines[0], height: 0 })
 
-  // Follows new lines, unless someone scrolled up to read.
+  // Follows new lines, unless someone scrolled up to read. Earlier lines come
+  // in above the ones they are reading, which stay in their place.
   useLayoutEffect(() => {
-    if (atEnd.current) box.current?.scrollTo({ top: box.current.scrollHeight })
+    const element = box.current!
+    const { first, height } = before.current
+    if (atEnd.current) {
+      element.scrollTop = element.scrollHeight
+    } else if (first !== lines[0] && lines.includes(first!)) {
+      element.scrollTop += element.scrollHeight - height
+    }
+    before.current = { first: lines[0], height: element.scrollHeight }
   }, [lines])
 
+  let previous = 'today'
   return (
     <ol
       className="log"
@@ -231,21 +307,76 @@ function Lines({ lines, query = '', label }: { lines: LogLine[]; query?: string;
         atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
       }}
     >
-      {lines.map((line, index) => (
-        <li key={`${line.at} ${index}`} className={line.error ? 'stderr' : undefined}>
-          <time>{clock(line.at)}</time>
-          <span>
-            <Highlight text={line.text} query={query} />
-          </span>
+      {showEarlier && (
+        <li className="more">
+          <button className="pill" onClick={showEarlier}>
+            Show earlier lines
+          </button>
+        </li>
+      )}
+      {lines.map((line, index) => {
+        const today = day(line.at / 1000)
+        const isNewDay = today !== previous
+        previous = today
+        return (
+          <Fragment key={line.id ?? index}>
+            {isNewDay && <li className="day">{today}</li>}
+            <li className={line.error ? 'stderr' : undefined}>
+              <time>{exactTime(line.at)}</time>
+              <span>
+                <Highlight text={line.text} query={query} />
+              </span>
+            </li>
+          </Fragment>
+        )
+      })}
+    </ol>
+  )
+}
+
+const exactTime = (at: number) => new Date(at).toLocaleTimeString('en', { hour12: false })
+
+/** Every change of state, and the way back to each one. */
+function History({ app }: { app: AppStatus }) {
+  const { at, rewind } = useTime()
+  const [events, setEvents] = useState<StateEvent[] | null>(null)
+  const { error, run } = useAction()
+  useEffect(() => {
+    run(async () => setEvents(await api.history(app.name, at)))
+  }, [app.name, app.state, at, run])
+
+  if (!events) return error ? <p className="empty">{error}</p> : <div aria-busy="true" />
+  if (events.length === 0) return <p className="empty">Nothing was recorded until then.</p>
+  return (
+    <ol className="list">
+      {events.map((event, index) => (
+        <li key={event.at}>
+          <div>
+            <strong>
+              <StateLabel state={event.state} />
+            </strong>
+            <small>
+              {moment(event.at)}
+              {(index > 0 || at === null) &&
+                `, for ${duration((events[index - 1]?.at ?? Date.now() / 1000) - event.at)}`}
+              {event.reason && `. ${event.reason}`}
+            </small>
+          </div>
+          <button
+            className="pill"
+            onClick={() => {
+              rewind(event.at)
+              scrollTo({ top: 0, behavior: 'smooth' })
+            }}
+          >
+            <ClockCounterClockwiseIcon weight="bold" />
+            See this moment
+          </button>
         </li>
       ))}
     </ol>
   )
 }
-
-/** Docker writes times as text, and deploys as seconds. */
-const clock = (at: string) =>
-  at && new Date(/^\d+$/.test(at) ? Number(at) * 1000 : at).toLocaleTimeString([], { hour12: false })
 
 function Highlight({ text, query }: { text: string; query: string }) {
   const start = query ? text.toLowerCase().indexOf(query) : -1
@@ -278,7 +409,9 @@ function WithDetails({ app, tab }: { app: AppStatus; tab: 'deploys' | 'domains' 
   return <Deploys app={app} details={details} />
 }
 
-function Deploys({ app, details: { deploys } }: { app: AppStatus; details: AppDetails }) {
+function Deploys({ app, details }: { app: AppStatus; details: AppDetails }) {
+  const { at } = useTime()
+  const deploys = details.deploys.filter(({ started_at }) => at === null || started_at <= at)
   const { busy, error, run } = useAction()
   const [newest] = deploys
   const current = deploys.find((deploy) => deploy.status === 'succeeded')
@@ -314,7 +447,8 @@ function Deploys({ app, details: { deploys } }: { app: AppStatus; details: AppDe
               </small>
             </div>
             <div className="row end">
-              {deploy.status === 'succeeded' &&
+              {at === null &&
+                deploy.status === 'succeeded' &&
                 deploy !== current &&
                 (deploy.image_id || deploy.commit_sha) && (
                   <button

@@ -1,9 +1,16 @@
 import { GithubLogoIcon } from '@phosphor-icons/react'
 import { type FormEvent, useCallback, useEffect, useState } from 'react'
-import { type GitHubApp, type PanelInfo, api } from '../api'
+import {
+  type Alerts as AlertSettings,
+  type GitHubApp,
+  type PanelInfo,
+  type Retention,
+  api,
+} from '../api'
 import { toDomain } from '../domain'
 import { ErrorText, Field, verbatim } from '../form'
 import { useAction, useTitle } from '../hooks'
+import { bytes } from '../usage'
 
 export function Server() {
   const [info, setInfo] = useState<PanelInfo | null>(null)
@@ -64,6 +71,8 @@ export function Server() {
         </button>
       </form>
       <Code reachable={domain?.ready === true} />
+      <Alerts />
+      <Logs />
       <p className="fine">Plainship {version}</p>
     </div>
   )
@@ -147,6 +156,222 @@ function Code({ reachable }: { reachable: boolean }) {
           </small>
         )}
       </div>
+    </form>
+  )
+}
+
+const RULES = {
+  crashes: 'An app crashes',
+  deploys: 'A deploy fails',
+  usage: 'Memory, CPU, or disk is running out',
+}
+
+function Alerts() {
+  const [saved, setSaved] = useState<AlertSettings | null>(null)
+  const [failure, setFailure] = useState<string | null>(null)
+  const [done, setDone] = useState<string | null>(null)
+  const { busy, error, run } = useAction()
+
+  const load = useCallback(async () => {
+    const { failure, ...settings } = await api.alerts()
+    setSaved(settings)
+    setFailure(failure)
+  }, [])
+  useEffect(() => {
+    run(load)
+  }, [run, load])
+
+  const save = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const text = (name: string) => String(form.get(name) ?? '').trim()
+    const number = (name: string) => Number(form.get(name))
+    const to = text('to')
+    const user = text('user')
+    const settings: AlertSettings = {
+      email: to
+        ? {
+            to,
+            from: text('from') || (user.includes('@') ? user : to.split(',')[0]!),
+            host: text('host'),
+            port: number('port'),
+            user,
+            password: String(form.get('password')) || null,
+          }
+        : null,
+      webhook: text('webhook') || null,
+      rules: {
+        crashes: form.has('crashes'),
+        deploys: form.has('deploys'),
+        usage: form.has('usage'),
+      },
+      thresholds: { cpu: number('cpu'), memory: number('memory'), disk: number('disk') },
+    }
+    const test = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'test'
+    setDone(null)
+    run(async () => {
+      await api.setAlerts(settings)
+      setFailure(null)
+      if (test) await api.testAlerts()
+      setDone(test ? 'Saved, and a test is on its way.' : 'Saved.')
+    })
+  }
+
+  if (!saved) return null
+  const { email, webhook, rules, thresholds } = saved
+  return (
+    <form className="card" onSubmit={save}>
+      <h2>Alerts</h2>
+      <p>Hear about a problem once when it starts, and once when it is over.</p>
+      <fieldset className="checks">
+        <legend>Tell me when</legend>
+        {Object.entries(RULES).map(([name, label]) => (
+          <label key={name} className="check">
+            <input
+              type="checkbox"
+              name={name}
+              defaultChecked={rules[name as keyof typeof RULES]}
+            />
+            {label}
+          </label>
+        ))}
+      </fieldset>
+      <div className="fields thirds">
+        <Percent label="Memory above" name="memory" value={thresholds.memory} />
+        <Percent label="CPU above" name="cpu" value={thresholds.cpu} />
+        <Percent label="Disk above" name="disk" value={thresholds.disk} />
+      </div>
+      <div className="fields">
+        <Field
+          label="Email to"
+          hint="Separate more than one with commas."
+          name="to"
+          defaultValue={email?.to}
+          placeholder="you@example.com"
+          {...verbatim}
+        />
+        <Field
+          label="Webhook"
+          hint="Slack, Discord, or any address that takes JSON."
+          name="webhook"
+          defaultValue={webhook ?? ''}
+          placeholder="https://hooks.slack.com/services/…"
+          {...verbatim}
+        />
+      </div>
+      <details open={email !== null}>
+        <summary>Server that sends the email</summary>
+        <div className="fields">
+          <Field
+            label="Server"
+            name="host"
+            defaultValue={email?.host}
+            placeholder="smtp.example.com"
+            {...verbatim}
+          />
+          <Field
+            label="Port"
+            name="port"
+            type="number"
+            min={1}
+            max={65535}
+            defaultValue={email?.port ?? 587}
+          />
+          <Field label="User" name="user" defaultValue={email?.user} {...verbatim} />
+          <Field
+            label="Password"
+            name="password"
+            type="password"
+            placeholder={email?.user ? 'Saved' : ''}
+            autoComplete="new-password"
+          />
+          <Field
+            label="From"
+            hint="The user, when it is empty."
+            name="from"
+            defaultValue={email?.from}
+            placeholder="Plainship <panel@example.com>"
+            {...verbatim}
+          />
+        </div>
+      </details>
+      <ErrorText text={error ?? (failure && `The last alert did not arrive. ${failure}`)} />
+      <div className="save">
+        <button className="pill dark" disabled={busy}>
+          Save
+        </button>
+        <button className="pill" value="test" disabled={busy}>
+          Save and send a test
+        </button>
+        <small role="status">{done}</small>
+      </div>
+    </form>
+  )
+}
+
+function Percent({ label, name, value }: { label: string; name: string; value: number }) {
+  return (
+    <Field
+      label={`${label} (%)`}
+      name={name}
+      type="number"
+      min={10}
+      max={100}
+      defaultValue={value}
+      required
+    />
+  )
+}
+
+function Logs() {
+  const [kept, setKept] = useState<(Retention & { size: number }) | null>(null)
+  const { busy, error, run } = useAction()
+  useEffect(() => {
+    run(async () => setKept(await api.retention()))
+  }, [run])
+
+  const save = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const [days, megabytes] = [Number(form.get('days')), Number(form.get('megabytes'))]
+    run(async () => {
+      await api.setRetention({ days, megabytes })
+      setKept(await api.retention())
+    })
+  }
+
+  if (!kept) return null
+  return (
+    <form className="card" onSubmit={save}>
+      <h2>Logs</h2>
+      <p>
+        They use {bytes(kept.size)} now. The oldest lines go first, starting with the app that writes
+        the most.
+      </p>
+      <div className="fields">
+        <Field
+          label="Days to keep"
+          name="days"
+          type="number"
+          min={1}
+          max={365}
+          defaultValue={kept.days}
+          required
+        />
+        <Field
+          label="Space to use (MB)"
+          name="megabytes"
+          type="number"
+          min={50}
+          max={100000}
+          defaultValue={kept.megabytes}
+          required
+        />
+      </div>
+      <ErrorText text={error} />
+      <button className="pill dark" disabled={busy}>
+        Save
+      </button>
     </form>
   )
 }

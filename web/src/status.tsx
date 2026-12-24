@@ -11,6 +11,7 @@ import type { Pose } from './panel'
 
 const STATES: Record<State, { label: string; color: string; pose: Pose }> = {
   running: { label: 'Running', color: 'var(--run)', pose: 'flying' },
+  high_usage: { label: 'High usage', color: 'var(--warn)', pose: 'flying' },
   deploying: { label: 'Deploying', color: 'var(--go)', pose: 'warming' },
   deploy_failed: { label: 'Deploy failed', color: 'var(--bad)', pose: 'flying' },
   crashed: { label: 'Crashed', color: 'var(--bad)', pose: 'crashed' },
@@ -25,6 +26,10 @@ export const STEPS: Record<Step, string> = {
   checking: 'Checking that it stays up',
 }
 
+/** Someone should look at it. */
+export const needsAttention = ({ state }: AppStatus) =>
+  state === 'crashed' || state === 'deploy_failed' || state === 'high_usage'
+
 /** Its first version never worked, so there is nothing running. */
 export const neverLaunched = (app: AppStatus) => app.state === 'deploy_failed' && !app.up
 
@@ -36,6 +41,7 @@ export function headline(app: AppStatus): string {
   if (neverLaunched(app)) return `${app.name} did not launch`
   return {
     running: `${app.name} is running`,
+    high_usage: `${app.name} is close to its limit`,
     deploying: `Deploying ${app.name}`,
     deploy_failed: `${app.name} was not updated`,
     crashed: `${app.name} crashed`,
@@ -93,6 +99,3 @@ export function ago(seconds: number): string {
   if (elapsed < 86400) return format.format(-Math.floor(elapsed / 3600), 'hour')
   return format.format(-Math.floor(elapsed / 86400), 'day')
 }
-
-export const time = (seconds: number) =>
-  new Date(seconds * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })

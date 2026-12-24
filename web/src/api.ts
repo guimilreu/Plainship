@@ -1,4 +1,4 @@
-export type State = 'running' | 'deploying' | 'deploy_failed' | 'crashed' | 'stopped'
+export type State = 'running' | 'high_usage' | 'deploying' | 'deploy_failed' | 'crashed' | 'stopped'
 export type Step = 'queued' | 'downloading' | 'building' | 'starting' | 'checking'
 
 export interface Deploy {
@@ -15,6 +15,22 @@ export interface Deploy {
   finished_at: number | null
 }
 
+export interface Usage {
+  /** Thousandths of a CPU core. */
+  cpu: number
+  cpu_limit: number
+  /** Bytes. */
+  memory: number
+  memory_limit: number
+  disk: number
+  disk_limit: number
+  /** Bytes per second. */
+  received: number
+  sent: number
+  read: number
+  written: number
+}
+
 export interface AppStatus {
   name: string
   image: string
@@ -26,6 +42,7 @@ export interface AppStatus {
   up: boolean
   reason: string | null
   step: Step | null
+  usage: Usage | null
   last_crash: { at: number; reason: string } | null
   deploy: Deploy | null
   domains: string[]
@@ -36,6 +53,9 @@ export interface Overview {
   docker_error: string | null
   /** Set when domains are not being served. */
   proxy_error: string | null
+  /** Set when the server is running out of something. */
+  server_problem: string | null
+  usage: Usage | null
   apps: AppStatus[]
 }
 
@@ -92,8 +112,45 @@ export interface PanelInfo {
   domain: Domain | null
 }
 
+/** When an app changed state. */
+export interface StateEvent {
+  at: number
+  state: State
+  up: boolean
+  reason: string | null
+}
+
+export interface Trouble extends StateEvent {
+  app: string
+}
+
+export interface Mail {
+  to: string
+  from: string
+  host: string
+  port: number
+  user: string
+  /** Never comes from the server. Null keeps the saved one. */
+  password: string | null
+}
+
+export interface Alerts {
+  email: Mail | null
+  webhook: string | null
+  rules: { crashes: boolean; deploys: boolean; usage: boolean }
+  thresholds: { cpu: number; memory: number; disk: number }
+}
+
+export interface Retention {
+  days: number
+  megabytes: number
+}
+
 export interface LogLine {
-  at: string
+  /** Only lines from an app have one. */
+  id?: number
+  /** Milliseconds since the Unix epoch. */
+  at: number
   text: string
   error: boolean
 }
@@ -135,6 +192,11 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return data as T
 }
 
+function params(values: Record<string, string | number | undefined>) {
+  const set = Object.entries(values).filter(([, value]) => value !== undefined && value !== '')
+  return new URLSearchParams(set.map(([key, value]) => [key, String(value)]))
+}
+
 const app = (name: string, action = '') => `/apps/${encodeURIComponent(name)}${action}`
 
 export const api = {
@@ -172,6 +234,22 @@ export const api = {
   start: (name: string) => request<void>('POST', app(name, '/start')),
   stop: (name: string) => request<void>('POST', app(name, '/stop')),
   remove: (name: string) => request<void>('DELETE', app(name)),
-  logsUrl: (name: string) => `/api${app(name, '/logs')}`,
+  logs: (name: string, search: { query?: string; before?: number; until?: number }) =>
+    request<Required<LogLine>[]>('GET', app(name, `/logs?${params(search)}`)),
+  liveLogsUrl: (name: string, after: number) => `/api${app(name, `/logs/live?after=${after}`)}`,
+  usage: (name: string | null, from: number, to: number, points: number) => {
+    const path = `/usage?${params({ from, to, points })}`
+    return request<(Usage | null)[]>('GET', name === null ? path : app(name, path))
+  },
+  history: (name: string, until: number | null) =>
+    request<StateEvent[]>('GET', app(name, `/history?${params({ until: until ?? undefined })}`)),
+  troubles: (from: number, to: number) =>
+    request<Trouble[]>('GET', `/troubles?${params({ from, to })}`),
+  past: (at: number) => request<Overview>('GET', `/past?${params({ at })}`),
+  alerts: () => request<Alerts & { failure: string | null }>('GET', '/alerts'),
+  setAlerts: (alerts: Alerts) => request<void>('PUT', '/alerts', alerts),
+  testAlerts: () => request<void>('POST', '/alerts/test'),
+  retention: () => request<Retention & { size: number }>('GET', '/retention'),
+  setRetention: (retention: Retention) => request<void>('PUT', '/retention', retention),
   deployLogUrl: (name: string, id: number) => `/api${app(name, `/deploys/${id}/log`)}`,
 }

@@ -17,6 +17,7 @@ const KEPT_SECONDS: i64 = 90 * 86_400;
 /// For an app that crashes again and again.
 const KEPT_EVENTS: i64 = 5_000;
 const PAGE: i64 = 200;
+const MAX_TROUBLES: i64 = 1000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
 pub struct Event {
@@ -113,6 +114,21 @@ impl History {
         .await?)
     }
 
+    /// When something went wrong in any app, from the oldest.
+    pub async fn troubles(&self, from: i64, to: i64) -> Result<Vec<Event>> {
+        let mut events: Vec<Event> = sqlx::query_as(
+            "SELECT * FROM states WHERE at >= ? AND at < ? AND state IN ('crashed', 'deploy_failed')
+             ORDER BY at DESC LIMIT ?",
+        )
+        .bind(from)
+        .bind(to)
+        .bind(MAX_TROUBLES)
+        .fetch_all(&self.db)
+        .await?;
+        events.reverse();
+        Ok(events)
+    }
+
     pub async fn forget(&self, app_id: i64) -> Result<()> {
         sqlx::query("DELETE FROM states WHERE app_id = ?")
             .bind(app_id)
@@ -148,6 +164,9 @@ mod tests {
         assert_eq!(times, [130, 110, 100]);
         assert_eq!(history.at(129).await.unwrap()[&1].state, State::HighUsage);
         assert!(history.at(99).await.unwrap().is_empty());
+
+        let troubles = history.troubles(120, 131).await.unwrap();
+        assert_eq!(troubles.len(), 1);
 
         // After a restart it still knows the last state.
         let history = History::open(db).await.unwrap();

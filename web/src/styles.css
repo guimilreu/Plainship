@@ -14,6 +14,7 @@
   --run: #1fbf75;
   --go: #4d7cff;
   --bad: #ff4d4f;
+  --warn: #ffab2e;
   --off: #a7adb8;
   --spring: cubic-bezier(0.3, 1.45, 0.5, 1);
   --glide: cubic-bezier(0.3, 1.15, 0.5, 1);
@@ -468,6 +469,13 @@ svg {
     transition: opacity 0.3s;
   }
 
+  &.ready.past {
+    transition:
+      translate 0.25s var(--glide),
+      rotate 0.5s var(--glide),
+      scale 0.6s;
+  }
+
   &.gone {
     display: none;
   }
@@ -491,6 +499,157 @@ svg {
   }
   to {
     translate: 0 -4px;
+  }
+}
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+
+  & + .message {
+    padding-top: 26px;
+  }
+
+  & button {
+    display: grid;
+    justify-items: center;
+    padding-top: 22px;
+    border-radius: 30px;
+    color: #ffffffb8;
+    font-size: 0.95rem;
+    font-weight: 600;
+    line-height: 1.25;
+  }
+
+  & i {
+    display: grid;
+    place-items: center;
+    width: 52px;
+    height: 52px;
+    margin-bottom: 6px;
+    border-radius: 50%;
+    color: #fff;
+    font-size: 1.4rem;
+    transition:
+      background 0.25s,
+      color 0.25s;
+  }
+
+  & b {
+    color: #fff;
+    font-stretch: 125%;
+    font-weight: 750;
+    font-variant-numeric: tabular-nums;
+  }
+
+  & button:hover i {
+    color: var(--accent);
+  }
+
+  & [aria-pressed='true'] {
+    color: #fff;
+  }
+
+  & [aria-pressed='true'] i,
+  & [aria-pressed='true']:hover i {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+}
+
+.panel:has(.stats) {
+  height: 500px;
+
+  & .message {
+    position: relative;
+    z-index: 1;
+    pointer-events: none;
+  }
+
+  & .message > * > * {
+    pointer-events: auto;
+  }
+}
+
+/* Lies over the chart, which is what people see and point at. */
+.timeline {
+  position: absolute;
+  bottom: 0;
+  left: 1.2%;
+  height: 46%;
+  margin: 0;
+  appearance: none;
+  background: none;
+  opacity: 0;
+  cursor: pointer;
+  touch-action: pan-y;
+
+  &::-webkit-slider-thumb {
+    width: 2px;
+    height: 100%;
+    appearance: none;
+  }
+
+  &::-moz-range-thumb {
+    width: 2px;
+    height: 100%;
+    border: 0;
+  }
+}
+
+.panel:has(.timeline:focus-visible) {
+  outline: 3px solid var(--go);
+  outline-offset: 3px;
+}
+
+.tip {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  left: 0;
+  padding: 6px 14px;
+  border-radius: 99px;
+  background: #fff;
+  color: #15181f;
+  font-size: 0.88rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.time-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px 16px;
+  width: min(100%, 1160px);
+  margin: 14px auto 0;
+
+  & .segments {
+    background: var(--mist);
+  }
+
+  & .segments label {
+    color: var(--soft);
+  }
+
+  & .segments label:has(:checked) {
+    background: var(--bg);
+    color: var(--ink);
+  }
+
+  & .segments label:has(:focus-visible) {
+    outline-color: var(--go);
+  }
+
+  & p {
+    font-weight: 650;
+  }
+
+  & + .below {
+    margin-top: 26px;
   }
 }
 
@@ -660,6 +819,24 @@ svg {
 
   & time {
     color: var(--soft);
+  }
+
+  & .more,
+  & .day {
+    display: block;
+    text-align: center;
+  }
+
+  & .day {
+    margin: 8px 0;
+    color: var(--soft);
+    font-family: 'Mona Sans Variable', system-ui, sans-serif;
+    font-weight: 650;
+  }
+
+  & .more .pill {
+    background: var(--bg);
+    font-family: 'Mona Sans Variable', system-ui, sans-serif;
   }
 
   & .stderr {
@@ -832,6 +1009,38 @@ svg {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
   gap: 22px 16px;
   width: 100%;
+}
+
+.thirds {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+}
+
+.checks {
+  display: grid;
+  gap: 6px;
+
+  & legend {
+    margin-bottom: 8px;
+    padding: 0;
+    font-size: 0.95rem;
+    font-weight: 650;
+  }
+}
+
+details {
+  width: 100%;
+
+  & summary {
+    width: fit-content;
+    border-radius: 8px;
+    font-size: 0.95rem;
+    font-weight: 650;
+    cursor: pointer;
+  }
+
+  & .fields {
+    margin-top: 18px;
+  }
 }
 
 .variables {
