@@ -11,7 +11,7 @@ use tokio::{
 };
 
 use crate::{
-    apps::{App, Apps, Deploy, crash_reason},
+    apps::{App, Apps, Deploy, Step, crash_reason},
     db::now,
     docker::{Container, Engine},
     error::Result,
@@ -46,6 +46,8 @@ pub struct AppStatus {
     pub state: State,
     /// Why it is in this state, when that needs an explanation.
     pub reason: Option<String>,
+    /// Set while a deploy is in progress.
+    pub step: Option<Step>,
     pub last_crash: Option<Crash>,
     pub deploy: Option<Deploy>,
     pub created_at: i64,
@@ -141,7 +143,7 @@ async fn describe(engine: &Engine, apps: &Apps, crashes: &HashMap<i64, Crash>) -
     let containers = engine.containers().await?;
     let mut latest = apps.latest_deploys().await?;
     let current = apps.current_deploys().await?;
-    let apps = apps
+    let list = apps
         .list()
         .await?
         .into_iter()
@@ -153,6 +155,7 @@ async fn describe(engine: &Engine, apps: &Apps, crashes: &HashMap<i64, Crash>) -
             let crash = crashes.get(&app.id);
             let (state, reason) = state(&app, container, deploy.as_ref(), crash, now());
             AppStatus {
+                step: apps.step(app.id),
                 name: app.name,
                 image: app.image,
                 memory_mb: app.memory_mb,
@@ -166,7 +169,7 @@ async fn describe(engine: &Engine, apps: &Apps, crashes: &HashMap<i64, Crash>) -
         .collect();
     Ok(Overview {
         docker_error: None,
-        apps,
+        apps: list,
     })
 }
 

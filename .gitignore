@@ -1,5 +1,7 @@
 /target/
 /data/
+/web/dist/
+node_modules/
 .env
 .env.*
 .DS_Store

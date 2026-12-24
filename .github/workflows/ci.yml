@@ -37,5 +37,7 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
       - run: rustup target add ${{ matrix.target }}
+      # SQLite is written in C, so the static build needs a C compiler too.
+      - run: sudo apt-get install --yes --no-install-recommends musl-tools
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - run: ./target/${{ matrix.target }}/release/plainship version

@@ -162,6 +162,19 @@ fn containers(app: &str) -> Vec<String> {
         .collect()
 }
 
+/// The old version may still be shutting down when the new one is running.
+async fn one_container(app: &str) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let containers = containers(app);
+        if containers.len() == 1 {
+            return containers;
+        }
+        assert!(Instant::now() < deadline, "still running: {containers:?}");
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn an_app_from_deploy_to_removal() {
@@ -218,8 +231,7 @@ async fn an_app_from_deploy_to_removal() {
     // A good version replaces it.
     assert_eq!(panel.post(&path, json!({})).await, StatusCode::ACCEPTED);
     panel.wait_state(&app, "running").await;
-    let second = containers(&app);
-    assert_eq!(second.len(), 1);
+    let second = one_container(&app).await;
     assert_ne!(first, second);
 
     let path = format!("/api/apps/{app}");

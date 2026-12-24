@@ -10,7 +10,7 @@ use serde::Serialize;
 use sqlx::SqlitePool;
 use tokio::{
     sync::{Notify, OwnedMutexGuard},
-    time::sleep,
+    time::{sleep, timeout},
 };
 
 use crate::{
@@ -22,6 +22,7 @@ use crate::{
 pub const MIN_MEMORY_MB: i64 = 64;
 /// How long a new version must stay up before it replaces the old one.
 const SETTLE: Duration = Duration::from_secs(3);
+const LOCK_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct App {
@@ -45,12 +46,22 @@ pub struct Deploy {
     pub finished_at: Option<i64>,
 }
 
+/// What a deploy is doing right now.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    Downloading,
+    Starting,
+    Checking,
+}
+
 #[derive(Clone)]
 pub struct Apps {
     db: SqlitePool,
     engine: Engine,
     /// Two operations on the same app would fight over its container.
     locks: Arc<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
+    steps: Arc<Mutex<HashMap<i64, Step>>>,
     /// Wakes the monitor when something changed that Docker does not report.
     pub changed: Arc<Notify>,
 }
@@ -61,6 +72,7 @@ impl Apps {
             db,
             engine,
             locks: Arc::default(),
+            steps: Arc::default(),
             changed: Arc::default(),
         }
     }
@@ -162,7 +174,7 @@ impl Apps {
     }
 
     async fn begin(&self, app: &App, image: String, pull: bool) -> Result<()> {
-        let guard = self.lock(app)?;
+        let guard = self.lock(app).await?;
         let deploy: Deploy = sqlx::query_as(
             "INSERT INTO deploys (app_id, image, status, started_at)
              VALUES (?, ?, 'active', ?) RETURNING *",
@@ -180,6 +192,7 @@ impl Apps {
             if let Err(err) = apps.finish(&app, &deploy, result).await {
                 eprintln!("error: could not record deploy {}: {err}", deploy.id);
             }
+            apps.steps.lock().unwrap().remove(&app.id);
             drop(guard);
             apps.changed.notify_one();
         });
@@ -190,8 +203,10 @@ impl Apps {
     /// proved that it stays up.
     async fn replace(&self, app: &App, deploy: &Deploy, pull: bool) -> Result<()> {
         if pull {
+            self.set_step(app, Step::Downloading);
             self.engine.pull(&deploy.image).await?;
         }
+        self.set_step(app, Step::Starting);
         let id = self
             .engine
             .run(&Spec {
@@ -203,6 +218,7 @@ impl Apps {
             })
             .await?;
 
+        self.set_step(app, Step::Checking);
         sleep(SETTLE).await;
         let problem = match self.engine.container(&id).await? {
             Some(container) if container.running && container.restarts == 0 => None,
@@ -248,7 +264,7 @@ impl Apps {
     }
 
     pub async fn stop(&self, app: &App) -> Result<()> {
-        let _guard = self.lock(app)?;
+        let _guard = self.lock(app).await?;
         // The intention is saved first. Otherwise the monitor would see the
         // container exit and report a crash.
         self.set_stopped(app, true).await?;
@@ -267,7 +283,7 @@ impl Apps {
     }
 
     pub async fn start(&self, app: &App) -> Result<()> {
-        let guard = self.lock(app)?;
+        let guard = self.lock(app).await?;
         if let Some(container) = self.container(app.id).await? {
             self.engine.start(&container.id).await?;
             self.set_stopped(app, false).await?;
@@ -279,7 +295,7 @@ impl Apps {
     }
 
     pub async fn delete(&self, app: &App) -> Result<()> {
-        let _guard = self.lock(app)?;
+        let _guard = self.lock(app).await?;
         self.remove_containers(|c| c.app_id == app.id).await?;
         sqlx::query("DELETE FROM apps WHERE id = ?")
             .bind(app.id)
@@ -330,7 +346,24 @@ impl Apps {
         Ok(())
     }
 
-    fn lock(&self, app: &App) -> Result<OwnedMutexGuard<()>> {
+    /// Refuses at once during a deploy, which can take minutes. Anything else
+    /// is short, like the old version shutting down, so it waits its turn.
+    async fn lock(&self, app: &App) -> Result<OwnedMutexGuard<()>> {
+        let busy = || {
+            Error::Conflict(format!(
+                "{} is busy with another operation. Try again when it finishes.",
+                app.name
+            ))
+        };
+        let deploying: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM deploys WHERE app_id = ? AND status = 'active')",
+        )
+        .bind(app.id)
+        .fetch_one(&self.db)
+        .await?;
+        if deploying {
+            return Err(busy());
+        }
         let lock = self
             .locks
             .lock()
@@ -338,12 +371,18 @@ impl Apps {
             .entry(app.id)
             .or_default()
             .clone();
-        lock.try_lock_owned().map_err(|_| {
-            Error::Conflict(format!(
-                "{} is busy with another operation. Try again when it finishes.",
-                app.name
-            ))
-        })
+        timeout(LOCK_TIMEOUT, lock.lock_owned())
+            .await
+            .map_err(|_| busy())
+    }
+
+    fn set_step(&self, app: &App, step: Step) {
+        self.steps.lock().unwrap().insert(app.id, step);
+        self.changed.notify_one();
+    }
+
+    pub fn step(&self, app_id: i64) -> Option<Step> {
+        self.steps.lock().unwrap().get(&app_id).copied()
     }
 
     pub fn is_busy(&self, app_id: i64) -> bool {
