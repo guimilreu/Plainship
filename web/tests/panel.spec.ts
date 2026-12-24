@@ -63,7 +63,43 @@ test.afterAll(async () => {
   rmSync(data, { recursive: true })
 })
 
-/** Checks this screen in both themes and on a phone. */
+/** Goes through this screen with Tab, and gives what it missed or did not show. */
+async function walk(page: Page): Promise<string[]> {
+  const focused = await page.evaluateHandle(() => document.activeElement as HTMLElement | null)
+  const count = await page.evaluate(() => {
+    const controls = 'a[href], button, input, select, summary, [tabindex="0"]'
+    const all = [...document.querySelectorAll<HTMLElement>(controls)].filter((el) => {
+      // Of a group of choices, Tab only stops at the chosen one.
+      const skipped = el.matches(':disabled, [type=radio]:not(:checked)')
+      return !skipped && el.checkVisibility({ visibilityProperty: true })
+    })
+    all.forEach((el) => el.setAttribute('data-missed', ''))
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    return all.length
+  })
+  const unseen: string[] = []
+  // Some fields, like a time, have more than one stop.
+  for (let i = 0; i < count * 2 + 5; i++) {
+    await page.keyboard.press('Tab')
+    const hidden = await page.evaluate(() => {
+      const el = document.activeElement
+      if (!el?.hasAttribute('data-missed')) return null
+      el.removeAttribute('data-missed')
+      const parents = [el, el.parentElement!, el.closest('label, .panel') ?? el]
+      const isShown = parents.some((el) => getComputedStyle(el).outlineStyle !== 'none')
+      return isShown ? null : `not visible: ${el.outerHTML}`
+    })
+    if (hidden) unseen.push(hidden)
+  }
+  await focused.evaluate((el) => el?.focus())
+  return page.evaluate((unseen) => {
+    const missed = [...document.querySelectorAll('[data-missed]')]
+    missed.forEach((el) => el.removeAttribute('data-missed'))
+    return [...unseen, ...missed.map((el) => `not reached: ${el.outerHTML}`)]
+  }, unseen)
+}
+
+/** Checks this screen in both themes, with the keyboard, and on a phone. */
 async function review(page: Page) {
   for (const colorScheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' })
@@ -71,6 +107,7 @@ async function review(page: Page) {
     const found = violations.flatMap(({ id, nodes }) => nodes.map((n) => `${id}: ${n.html}`))
     expect(found, `${page.url()} in ${colorScheme} mode`).toEqual([])
   }
+  expect(await walk(page), `${page.url()} with the keyboard`).toEqual([])
   await page.setViewportSize({ width: 360, height: 780 })
   const overflow = () => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)
   await expect.poll(overflow, `${page.url()} on a phone`).toBeLessThanOrEqual(0)
