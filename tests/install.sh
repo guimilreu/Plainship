@@ -173,7 +173,7 @@ if sh "$HERE/install.sh"; then exit 1; fi
 
 step 'A new password'
 PASSWORD="$(plainship reset-password | tail -1 | tr -d ' ')"
-if version; then
+if api GET /panel; then
   echo 'The old session should have ended.'
   exit 1
 fi
