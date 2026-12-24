@@ -172,6 +172,13 @@ cargo run -- serve
 
 The panel opens on `127.0.0.1:4600` with the interface inside it. To work on the interface, run `npm --prefix web run dev` next to it and open the address it prints.
 
+Ubuntu 24.04 and newer only let builds run without privileges after this, which `plainship install` does on servers:
+
+```sh
+sudo install -m 644 src/plainship-builder.apparmor /etc/apparmor.d/plainship-builder
+sudo apparmor_parser --replace /etc/apparmor.d/plainship-builder
+```
+
 | Command | What it does |
 |---|---|
 | `plainship serve` | Starts the panel on `127.0.0.1:4600`, with its data in `./data` |

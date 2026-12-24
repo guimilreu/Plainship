@@ -283,7 +283,7 @@ async fn clean_up(panel: &Panel, app: &str) {
     let images = docker(&["images", "-q", &format!("plainship-{instance}/{app}")]);
     assert_eq!(images, "", "the images of the app must go with it");
     docker(&["rm", "-fv", &format!("plainship-builder-{instance}")]);
-    docker(&["volume", "rm", &format!("plainship-builds-{instance}")]);
+    docker(&["volume", "rm", &format!("plainship-builder-{instance}")]);
     std::fs::remove_dir_all(&panel.data).unwrap();
 }
 

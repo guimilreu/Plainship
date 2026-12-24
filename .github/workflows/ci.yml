@@ -32,6 +32,9 @@ jobs:
       - run: npm ci && npm run build
         working-directory: web
       - run: cargo build --locked
+      # `plainship install` does it on a server.
+      - run: sudo install -m 644 src/plainship-builder.apparmor /etc/apparmor.d/plainship-builder
+      - run: sudo apparmor_parser --replace /etc/apparmor.d/plainship-builder
       - run: cargo test --locked --test e2e -- --ignored
       - run: npm test
         working-directory: web
@@ -79,11 +82,11 @@ jobs:
       fail-fast: false
       matrix:
         # Every release that can be upgraded from.
-        before: [0.5.0, 0.9.0, 1.0.0]
+        before: [0.5.0, 0.9.0, 1.0.0, 1.0.1]
         runner: [ubuntu-latest]
         arch: [x86_64]
         include:
-          - before: 1.0.0
+          - before: 1.0.1
             runner: ubuntu-24.04-arm
             arch: aarch64
     steps:

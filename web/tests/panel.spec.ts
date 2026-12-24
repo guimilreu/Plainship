@@ -1,6 +1,6 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { AxeBuilder } from '@axe-core/playwright'
@@ -32,8 +32,9 @@ test.beforeAll(async () => {
     let output = ''
     server.stderr!.on('data', (chunk) => {
       output += chunk
-      const url = /http:\S+#setup=\S+/.exec(output)
-      if (url) resolve(url[0])
+      if (output.includes('Plainship is at')) {
+        resolve(readFileSync(join(data, 'setup-link'), 'utf8').trim())
+      }
     })
     server.on('exit', () => reject(new Error(`The server stopped: ${output}`)))
   })
@@ -57,7 +58,7 @@ test.afterAll(async () => {
     if (isProxy) {
       const instance = container.replace('plainship-proxy-', '')
       execFileSync('docker', ['rm', '-f', `plainship-builder-${instance}`])
-      const volumes = [`plainship-certificates-${instance}`, `plainship-builds-${instance}`]
+      const volumes = [`plainship-certificates-${instance}`, `plainship-builder-${instance}`]
       execFileSync('docker', ['volume', 'rm', '-f', ...volumes])
     }
   }

@@ -12,7 +12,6 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    thread::sleep,
     time::Duration,
 };
 
@@ -20,12 +19,16 @@ use flate2::read::GzDecoder;
 use reqwest::Client;
 use tokio::signal::unix::{SignalKind, signal};
 
-use crate::{auth, db};
+use crate::{
+    auth::{self, SETUP_FILE},
+    db,
+};
 
 pub const DATA: &str = "/var/lib/plainship";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BINARY: &str = "/usr/local/bin/plainship";
 const UNIT: &str = "/etc/systemd/system/plainship.service";
+const APPARMOR: &str = "/etc/apparmor.d/plainship-builder";
 /// For downloads and the previous version. Only root can write here, because
 /// root runs what is inside.
 const LIBRARY: &str = "/usr/local/lib/plainship";
@@ -266,8 +269,24 @@ fn put_in_place() -> io::Result<()> {
         .mode(0o700)
         .create(DATA)?;
     own_data()?;
+    allow_builder();
     replace(&env::current_exe()?, BINARY)?;
     fs::write(UNIT, include_str!("plainship.service"))
+}
+
+/// Without it, Ubuntu does not let BuildKit work without privileges. Other
+/// systems do not need it, and an old AppArmor does not even understand it.
+fn allow_builder() {
+    let profile = Path::new(APPARMOR);
+    if !profile.parent().is_some_and(Path::is_dir)
+        || fs::write(profile, include_str!("plainship-builder.apparmor")).is_err()
+    {
+        return;
+    }
+    if !succeeds("apparmor_parser", &["--replace", APPARMOR]) {
+        // It would be an error every time that the server starts.
+        let _ = fs::remove_file(profile);
+    }
 }
 
 /// The service says when it is ready, so this fails when it is not.
@@ -287,22 +306,13 @@ fn start() -> io::Result<()> {
 
 fn greet() {
     println!("Plainship {VERSION} is running.\n");
-    // The journal can take a moment to have the line.
-    let link = (0..20).find_map(|_| {
-        let link = journal().lines().find_map(|line| {
-            let link = line.split_whitespace().last()?;
-            link.contains("#setup=").then(|| link.to_owned())
-        });
-        if link.is_none() {
-            sleep(Duration::from_millis(250));
-        }
-        link
-    });
+    // Only root and the service can read it, and it goes away once it is used.
+    let link = fs::read_to_string(Path::new(DATA).join(SETUP_FILE)).ok();
     println!("It only listens on this server. From your computer, run:\n");
     let user = env::var("SUDO_USER").unwrap_or_else(|_| "root".into());
     println!("  ssh -L 4600:127.0.0.1:4600 {user}@<address of this server>\n");
     match link {
-        Some(link) => println!("Then create your account at:\n\n  {link}\n"),
+        Some(link) => println!("Then create your account at:\n\n  {}\n", link.trim()),
         None => println!("Then open http://127.0.0.1:4600\n"),
     }
 }

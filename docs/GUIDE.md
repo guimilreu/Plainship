@@ -97,7 +97,7 @@ An app with folders stops for a moment on every deploy, because two versions mus
 
 ## Backups
 
-Backups go to a storage outside of your server. Create a bucket at any S3-compatible provider with a key that can only use that bucket, and enter both in **Settings**. Plainship writes, reads, and deletes a file to check them. A bucket with Object Lock does not work.
+Backups go to a storage outside of your server. Create a bucket at any S3-compatible provider with a key that can only use that bucket, and enter both in **Settings**. Plainship writes, reads, and deletes a file to check them. A bucket with Object Lock does not work. The address must use HTTPS, unless the storage is on your own network.
 
 From then on, databases and folders are backed up every day, and the last 14 are kept. Change that on the **Backups** page of each one.
 
@@ -108,7 +108,7 @@ From then on, databases and folders are backed up every day, and the last 14 are
 
 ## Alerts
 
-In **Settings**, enter an email server or a webhook. Slack and Discord addresses work as they are, and any other address receives JSON:
+In **Settings**, enter an email server or a webhook, which must use HTTPS unless it is on your own network. Slack and Discord addresses work as they are, and any other address receives JSON:
 
 ```json
 {
@@ -158,7 +158,7 @@ Backups have what is in your databases and folders. Apps, their variables, domai
 | The panel does not open | `systemctl status plainship` and `journalctl -u plainship -n 50` |
 | You forgot your password | `sudo plainship reset-password` prints a new one |
 | The disk is full | `docker system df` shows what uses it. `docker image prune -a` removes images that nothing uses. That includes earlier versions of your apps, which are then built again if you go back to them. |
-| The setup link expired | `sudo systemctl restart plainship`, then `journalctl -u plainship -n 5` |
+| The setup link expired | `sudo systemctl restart plainship`, then `sudo cat /var/lib/plainship/setup-link` |
 
 To change how the service starts, such as its ports, use `sudo systemctl edit plainship`:
 

@@ -71,7 +71,10 @@ function pack(files: Files): Buffer {
   for (const [name, content] of Object.entries(files)) {
     writeFileSync(join(dir, 'acme-shop', name), content)
   }
-  const archive = execFileSync('tar', ['--no-xattrs', '-czf', '-', '-C', dir, 'acme-shop'], {
+  // Everything belongs to root, as in what GitHub sends.
+  const owner =
+    process.platform === 'darwin' ? ['--uid=0', '--gid=0'] : ['--owner=0', '--group=0']
+  const archive = execFileSync('tar', ['--no-xattrs', ...owner, '-czf', '-', '-C', dir, 'acme-shop'], {
     // macOS adds files of its own otherwise.
     env: { ...process.env, COPYFILE_DISABLE: '1' },
   })

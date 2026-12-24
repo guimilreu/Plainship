@@ -27,7 +27,7 @@ use crate::{
     journal::Journal,
 };
 
-const IMAGE: &str = "moby/buildkit:v0.35.2";
+const IMAGE: &str = "moby/buildkit:v0.35.2-rootless";
 /// Builds repositories that have no Dockerfile.
 const RAILPACK: &str = "ghcr.io/railwayapp/railpack-frontend:v0.46.2";
 const WORK: &str = "/work";
@@ -146,9 +146,18 @@ impl Builder {
         journal: &Journal,
     ) -> Result<()> {
         let engine = &self.engine;
-        // Whatever the last build left there.
-        engine.exec(container, &["rm", "-rf", WORK]).await?;
-        engine.exec(container, &["mkdir", "-p", WORK]).await?;
+        // The code belongs to root, so BuildKit can only read it.
+        let empty = format!("rm -rf {WORK} && mkdir {WORK}");
+        let (code, said) = engine
+            .exec_as(Some("0"), container, &["sh", "-c", &empty])
+            .await?;
+        if code != 0 {
+            // It would build what the last one left there.
+            return Err(Error::Internal(format!(
+                "Could not remove the code of the last build. {}",
+                said.trim()
+            )));
+        }
         journal.write("Downloading the code");
         engine.unpack(container, WORK, archive).await?;
         // GitHub puts everything inside one directory, named after the commit.
@@ -251,7 +260,7 @@ impl Builder {
     }
 
     /// Finds out how to build the code. This reads files that can say anything,
-    /// so it happens far from BuildKit, which could do anything to the server.
+    /// so it happens far from BuildKit, which has the code of the other apps.
     async fn plan(
         &self,
         builder: &str,
@@ -315,10 +324,14 @@ impl Builder {
                     .into(),
             ));
         }
+        // Without its directory, which belongs to another user, so the next
+        // build could not remove it.
         let plan = engine
-            .archive(&container, "/tmp/plan")
+            .archive(&container, "/tmp/plan/railpack-plan.json")
             .map_err(io::Error::other);
-        engine.unpack(builder, WORK, plan).await?;
+        let to = format!("{WORK}/plan");
+        engine.exec_as(Some("0"), builder, &["mkdir", &to]).await?;
+        engine.unpack(builder, &to, plan).await?;
         engine.clean_up(Some(PLAN)).await
     }
 

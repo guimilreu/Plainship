@@ -64,14 +64,13 @@ impl Panel {
         // Keeps the pipe empty, and shows the server's errors in the test.
         std::thread::spawn(move || lines.map_while(Result::ok).for_each(|l| eprintln!("{l}")));
 
-        let (url, token) = match address.split_once("/#setup=") {
-            Some((url, token)) => (url.to_owned(), Some(token.to_owned())),
-            None => (address, None),
-        };
+        let token = std::fs::read_to_string(data.join("setup-link"))
+            .ok()
+            .and_then(|link| Some(link.trim().split_once("#setup=")?.1.to_owned()));
         Self {
             process,
             data,
-            url,
+            url: address,
             token,
             https_port,
             http: Client::builder().cookie_store(true).build().unwrap(),

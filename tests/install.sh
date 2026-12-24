@@ -149,8 +149,11 @@ wait_for 'the build' 'state code' running
 # The old one stays for a while, to finish what it was doing.
 wait_for 'the old version to leave' 'docker ps -q --filter name=plainship-site- | wc -l' 1
 SITE="$(docker ps -q --filter name=plainship-site-)"
+BUILDER="$(docker ps -q --filter name=plainship-builder-)"
+docker inspect -f '{{.HostConfig.SecurityOpt}}' "$BUILDER"
+[ "$(docker inspect -f '{{.HostConfig.Privileged}} {{.Config.User}}' "$BUILDER")" = 'false 1000:1000' ]
 
-if [ "$BEFORE" = 1.0.0 ]; then
+if [ "$BEFORE" = 1.0.0 ] || [ "$BEFORE" = 1.0.1 ]; then
   step "Back to $BEFORE, which must leave the new containers alone"
   plainship revert
   [ "$(plainship version)" = "$BEFORE" ]
@@ -247,5 +250,24 @@ sleep 120
 MEMORY="$(ps -o rss= -C plainship | awk '{ total += $1 } END { printf "%d", total / 1024 }')"
 echo "$MEMORY MB"
 [ "$MEMORY" -lt 50 ]
+
+step 'A new server, where only root gets the setup link'
+systemctl stop plainship
+docker ps -aq | xargs docker rm -f >/dev/null
+rm -rf /var/lib/plainship
+SINCE="$(date '+%Y-%m-%d %H:%M:%S')"
+./this-version install >said
+cat said
+LINK="$(grep -o 'http.*#setup=.*' said)"
+[ "$(cat "$DATA/setup-link")" = "$LINK" ]
+[ "$(stat -c %U:%a "$DATA/setup-link")" = plainship:600 ]
+if journalctl -u plainship --since "$SINCE" -o cat | grep 'setup='; then
+  echo 'The journal should not have the link.'
+  exit 1
+fi
+rm cookies
+api POST /setup -d "{\"token\":\"${LINK##*=}\",\"email\":\"ana@example.com\",\"password\":\"a long enough password\"}"
+[ ! -e "$DATA/setup-link" ]
+[ "$(version)" = "$THIS" ]
 echo
 echo 'Everything works.'

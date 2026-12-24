@@ -50,6 +50,10 @@ const LABEL_TASK: &str = "plainship.task";
 const STOP_WITH_DATA_SECONDS: i64 = 60;
 /// The last words of a version that did not start.
 const LAST_LOGS: &str = "50";
+/// Lets the builder create user namespaces, where only some programs can.
+const BUILDER_PROFILE: &str = "plainship-builder";
+/// What BuildKit complains about when nothing does.
+const RESTRICTION: &str = "apparmor_restrict_unprivileged_userns";
 /// What BuildKit keeps so that the next build is faster.
 const BUILD_CACHE_MB: &str = "4000";
 const GB: i64 = 1024 * 1024 * 1024;
@@ -407,19 +411,31 @@ impl Engine {
     /// Starts BuildKit if it is not running, and returns its container.
     pub async fn builder(&self, image: &str) -> Result<String> {
         let version = format!("{image} {BUILD_CACHE_MB} {MAX_PROCESSES}");
-        let name = self.builder_name();
-        match self.service(&name, LABEL_BUILDER).await? {
-            Some(builder) if builder.version == version => {
-                if !builder.running {
-                    self.start(&builder.id).await?;
-                    self.wait_for_builder(&builder.id).await?;
-                }
+        if let Some(builder) = self.service(&self.builder_name(), LABEL_BUILDER).await? {
+            if builder.version == version
+                && (builder.running || self.start_builder(&builder.id).await.is_ok())
+            {
                 return Ok(builder.id);
             }
-            Some(builder) => self.remove(&builder.id).await?,
-            None => {}
+            self.remove(&builder.id).await?;
         }
         self.pull_if_missing(image).await?;
+        match self.new_builder(image, &version, BUILDER_PROFILE).await {
+            // `plainship install` was never here, or the server has no use for
+            // the profile.
+            Err(Error::Docker(DockerError::DockerResponseServerError { message, .. }))
+                if message.to_lowercase().contains("apparmor") =>
+            {
+                self.new_builder(image, &version, "unconfined").await
+            }
+            result => result,
+        }
+    }
+
+    /// BuildKit runs as a user that is nobody on the server. It creates the
+    /// containers of the builds in a user namespace of its own, which is what
+    /// the usual limits do not allow, and the reason for the ones that are off.
+    async fn new_builder(&self, image: &str, version: &str, profile: &str) -> Result<String> {
         let total = self.docker.info().await?.mem_total.unwrap_or(4 * GB);
         let body = ContainerCreateBody {
             image: Some(image.to_owned()),
@@ -428,15 +444,24 @@ impl Engine {
                 "--oci-worker-gc-keepstorage".into(),
                 BUILD_CACHE_MB.into(),
             ]),
-            labels: Some(self.labels(image, &[(LABEL_BUILDER, version)]).await?),
+            labels: Some(
+                self.labels(image, &[(LABEL_BUILDER, version.to_owned())])
+                    .await?,
+            ),
             host_config: Some(HostConfig {
-                // BuildKit creates containers of its own, and only they run
-                // the code of the app.
-                privileged: Some(true),
+                security_opt: Some(vec![
+                    "seccomp=unconfined".to_owned(),
+                    format!("apparmor={profile}"),
+                ]),
+                // Each build gets a /proc of its own, which the kernel refuses
+                // when a part of this one is hidden.
+                masked_paths: Some(Vec::new()),
+                readonly_paths: Some(Vec::new()),
+                cap_drop: Some(vec!["ALL".to_owned()]),
+                // To become the other users that an image has.
+                cap_add: Some(vec!["SETUID".to_owned(), "SETGID".to_owned()]),
                 // Builds stay away from the network of the apps.
                 network_mode: Some("bridge".to_owned()),
-                security_opt: None,
-                cap_drop: None,
                 memory: Some((total / 2).max(total.min(GB))),
                 // The apps go first when there is not enough for everyone.
                 cpu_shares: Some(256),
@@ -444,26 +469,47 @@ impl Engine {
                 pids_limit: Some(MAX_PROCESSES),
                 restart_policy: None,
                 binds: Some(vec![format!(
-                    "plainship-builds-{}:/var/lib/buildkit",
+                    "plainship-builder-{}:/home/user/.local/share/buildkit",
                     self.instance
                 )]),
                 ..common_config()
             }),
             ..Default::default()
         };
+        let name = self.builder_name();
         let options = CreateContainerOptionsBuilder::default().name(&name).build();
         let id = self.docker.create_container(Some(options), body).await?.id;
-        let ready = async {
-            self.start(&id).await?;
-            self.wait_for_builder(&id).await
-        }
-        .await;
-        if let Err(err) = ready {
+        if let Err(err) = self.start_builder(&id).await {
             // Half a builder would look like a good one next time.
             self.remove(&id).await?;
             return Err(err);
         }
         Ok(id)
+    }
+
+    async fn start_builder(&self, id: &str) -> Result<()> {
+        self.start(id).await?;
+        for _ in 0..60 {
+            let workers = self.exec(id, &["buildctl", "debug", "workers"]).await;
+            if workers.is_ok_and(|(code, _)| code == 0) {
+                return Ok(());
+            }
+            let details = self.docker.inspect_container(id, None).await?;
+            if details.state.and_then(|state| state.running) != Some(true) {
+                break;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        let said = self.last_logs(id).await.unwrap_or_default();
+        if said.iter().any(|line| line.text.contains(RESTRICTION)) {
+            return Err(Error::Internal(
+                "This server does not let builds run without privileges. Install Plainship as a \
+                 service, which allows it for the builder alone."
+                    .into(),
+            ));
+        }
+        let last = said.last().map_or("", |line| line.text.trim());
+        Err(Error::Internal(format!("BuildKit did not start. {last}")))
     }
 
     pub async fn pull_if_missing(&self, image: &str) -> Result<()> {
@@ -478,16 +524,6 @@ impl Engine {
             Some(builder) if builder.running => self.stop(&builder.id).await,
             _ => Ok(()),
         }
-    }
-
-    async fn wait_for_builder(&self, id: &str) -> Result<()> {
-        for _ in 0..60 {
-            if self.exec(id, &["buildctl", "debug", "workers"]).await?.0 == 0 {
-                return Ok(());
-            }
-            sleep(Duration::from_millis(500)).await;
-        }
-        Err(Error::Internal("BuildKit did not start.".into()))
     }
 
     pub async fn create_proxy(&self, spec: &ProxySpec<'_>) -> Result<String> {
@@ -565,8 +601,18 @@ impl Engine {
 
     /// Runs a program inside a container, and returns its exit code and output.
     pub async fn exec(&self, id: &str, command: &[&str]) -> Result<(i64, String)> {
+        self.exec_as(None, id, command).await
+    }
+
+    /// The same, as a user that may not be the one of the container.
+    pub async fn exec_as(
+        &self,
+        user: Option<&str>,
+        id: &str,
+        command: &[&str],
+    ) -> Result<(i64, String)> {
         let command: Vec<_> = command.iter().map(|&arg| arg.to_owned()).collect();
-        let (exec, mut output) = self.stream(id, &command, &[]).await?;
+        let (exec, mut output) = self.stream_as(user, id, &command, &[]).await?;
         let mut text = String::new();
         while let Some(chunk) = output.try_next().await? {
             if text.len() < MAX_ANSWER {
@@ -587,7 +633,21 @@ impl Engine {
         String,
         impl Stream<Item = Result<LogOutput>> + Unpin + use<>,
     )> {
+        self.stream_as(None, id, command, env).await
+    }
+
+    async fn stream_as(
+        &self,
+        user: Option<&str>,
+        id: &str,
+        command: &[String],
+        env: &[String],
+    ) -> Result<(
+        String,
+        impl Stream<Item = Result<LogOutput>> + Unpin + use<>,
+    )> {
         let config = ExecConfig {
+            user: user.map(str::to_owned),
             attach_stdout: Some(true),
             attach_stderr: Some(true),
             cmd: Some(command.to_vec()),

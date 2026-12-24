@@ -25,6 +25,7 @@ use tokio_util::{
 };
 
 use crate::{
+    address::is_private,
     auth,
     error::{Error, Result},
 };
@@ -128,6 +129,12 @@ impl Storage {
                     "Enter the address of the storage, like https://s3.eu-west-1.amazonaws.com.",
                 )
             })?;
+        if !is_private(&endpoint) {
+            return Err(invalid(
+                "Use an address that starts with https://. Without encryption, anyone on the way \
+                 could read your backups. Only a storage on your own network can go without it.",
+            ));
+        }
         let secret = to.secret_key.as_deref().unwrap_or_default();
         if to.bucket.is_empty() || to.bucket.contains('/') {
             return Err(invalid("Enter the name of the bucket."));

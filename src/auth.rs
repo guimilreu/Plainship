@@ -2,7 +2,11 @@
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv6Addr},
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -28,12 +32,15 @@ const MIN_PASSWORD: usize = 12;
 // Hashing cost grows with nothing but memory, but an unbounded body would
 // still be copied around for no reason.
 const MAX_PASSWORD: usize = 256;
+pub const SETUP_FILE: &str = "setup-link";
 
 pub struct Auth {
     db: SqlitePool,
     /// Present only while the panel has no administrator. It lives in memory
     /// and changes on every start.
     setup_token: Mutex<Option<String>>,
+    /// Where the setup link is, for whoever can read the files of the panel.
+    setup_file: PathBuf,
     attempts: Attempts,
     /// Tells the open streams to look at their session again.
     ended: Notify,
@@ -43,7 +50,7 @@ pub struct Auth {
 }
 
 impl Auth {
-    pub async fn new(db: SqlitePool) -> Result<Self> {
+    pub async fn new(db: SqlitePool, data: &Path) -> Result<Self> {
         let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
             .fetch_one(&db)
             .await?;
@@ -51,6 +58,7 @@ impl Auth {
         Ok(Self {
             db,
             setup_token: Mutex::new(setup_token),
+            setup_file: data.join(SETUP_FILE),
             attempts: Attempts::default(),
             ended: Notify::new(),
             hashing: Semaphore::new(2),
@@ -59,6 +67,30 @@ impl Auth {
 
     pub fn setup_token(&self) -> Option<String> {
         self.setup_token.lock().unwrap().clone()
+    }
+
+    /// Writes down the link that creates the account, if there is none. It does
+    /// not go to the output, because more people can read the system journal.
+    pub fn write_setup_link(&self, addr: SocketAddr) -> io::Result<Option<&Path>> {
+        self.remove_setup_link()?;
+        let Some(token) = self.setup_token() else {
+            return Ok(None);
+        };
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&self.setup_file)?;
+        // After the #, so it never reaches a server log or another site.
+        writeln!(file, "http://{addr}/#setup={token}")?;
+        Ok(Some(&self.setup_file))
+    }
+
+    fn remove_setup_link(&self) -> io::Result<()> {
+        match fs::remove_file(&self.setup_file) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+            _ => Ok(()),
+        }
     }
 
     /// Creates the administrator and signs them in.
@@ -77,7 +109,7 @@ impl Auth {
         self.attempts.check(ip)?;
         if !same(token, &expected) {
             return Err(Error::Forbidden(
-                "This setup link is not valid. Use the one in the latest Plainship output.",
+                "This setup link is not valid. Restart Plainship to get another one.",
             ));
         }
 
@@ -94,6 +126,10 @@ impl Auth {
         .await?
         .ok_or_else(|| Error::Conflict("Plainship is already set up. Sign in instead.".into()))?;
         *self.setup_token.lock().unwrap() = None;
+        if let Err(err) = self.remove_setup_link() {
+            // It leads nowhere now.
+            eprintln!("error: could not remove the setup link: {err}");
+        }
         self.attempts.succeeded(ip);
         self.open_session(inserted).await
     }
@@ -353,15 +389,20 @@ pub fn network(ip: IpAddr) -> IpAddr {
 mod tests {
     use std::net::Ipv4Addr;
 
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::db::test_pool;
 
     const IP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
     const EMAIL: &str = "ana@example.com";
     const PASSWORD: &str = "a long enough password";
+    const NOWHERE: &str = "/there/is/no/such/directory";
 
     async fn ready() -> (Auth, String) {
-        let auth = Auth::new(test_pool().await).await.unwrap();
+        let auth = Auth::new(test_pool().await, Path::new(NOWHERE))
+            .await
+            .unwrap();
         let setup = auth.setup_token().unwrap();
         let session = auth.set_up(IP, &setup, EMAIL, PASSWORD).await.unwrap();
         (auth, session)
@@ -369,7 +410,9 @@ mod tests {
 
     #[tokio::test]
     async fn guessing_at_once_is_guessing_too() {
-        let auth = Auth::new(test_pool().await).await.unwrap();
+        let auth = Auth::new(test_pool().await, Path::new(NOWHERE))
+            .await
+            .unwrap();
         let setup = auth.setup_token().unwrap();
         auth.set_up(IP, &setup, EMAIL, PASSWORD).await.unwrap();
         let guesses = (0..20).map(|_| auth.sign_in(IP, EMAIL, "not the password"));
@@ -388,7 +431,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_password_ends_the_other_sessions() {
-        let auth = Auth::new(test_pool().await).await.unwrap();
+        let auth = Auth::new(test_pool().await, Path::new(NOWHERE))
+            .await
+            .unwrap();
         let setup = auth.setup_token().unwrap();
         let other = auth.set_up(IP, &setup, EMAIL, PASSWORD).await.unwrap();
         let mine = auth.sign_in(IP, EMAIL, PASSWORD).await.unwrap();
@@ -413,8 +458,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_owner_reads_the_setup_link_until_it_is_used() {
+        let dir = std::env::temp_dir().join(format!("plainship-setup-{}", token().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        let auth = Auth::new(test_pool().await, &dir).await.unwrap();
+        let addr = "127.0.0.1:4600".parse().unwrap();
+        // Whatever an earlier run left there is replaced.
+        fs::write(dir.join(SETUP_FILE), "old").unwrap();
+        let file = auth.write_setup_link(addr).unwrap().unwrap();
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let link = fs::read_to_string(file).unwrap();
+        let (_, setup) = link.trim().split_once("/#setup=").unwrap();
+        auth.set_up(IP, setup, EMAIL, PASSWORD).await.unwrap();
+        assert!(!file.exists());
+        assert!(auth.write_setup_link(addr).unwrap().is_none());
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn setup_works_once() {
-        let auth = Auth::new(test_pool().await).await.unwrap();
+        let auth = Auth::new(test_pool().await, Path::new(NOWHERE))
+            .await
+            .unwrap();
         let setup = auth.setup_token().unwrap();
 
         let wrong = auth.set_up(IP, "wrong", EMAIL, PASSWORD).await;
@@ -425,7 +493,9 @@ mod tests {
         let again = auth.set_up(IP, &setup, "eve@example.com", PASSWORD).await;
         assert!(matches!(again, Err(Error::Conflict(_))));
 
-        let restarted = Auth::new(auth.db.clone()).await.unwrap();
+        let restarted = Auth::new(auth.db.clone(), Path::new(NOWHERE))
+            .await
+            .unwrap();
         assert!(restarted.setup_token().is_none());
     }
 

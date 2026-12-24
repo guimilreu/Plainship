@@ -1,0 +1,11 @@
+# Written by `plainship install`, which replaces it on every upgrade.
+#
+# Builds run without privileges, inside a user namespace. Ubuntu only lets
+# programs with a profile create one.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile plainship-builder flags=(unconfined) {
+  userns,
+}

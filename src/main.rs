@@ -1,3 +1,4 @@
+mod address;
 mod alerts;
 mod apps;
 mod auth;
@@ -146,7 +147,7 @@ async fn reset_password(data: &Path) -> io::Result<()> {
         let data = data.display();
         return Err(io::Error::other(format!("There is no panel in {data}.")));
     }
-    let auth = Auth::new(db::open(data).await?)
+    let auth = Auth::new(db::open(data).await?, data)
         .await
         .map_err(io::Error::other)?;
     let (email, password) = auth.reset_password().await.map_err(io::Error::other)?;
@@ -186,14 +187,19 @@ async fn serve(options: Options) -> io::Result<()> {
     )
     .map_err(io::Error::other)?;
     let state = db.clone();
-    let auth = Auth::new(db).await.map_err(io::Error::other)?;
+    let auth = Auth::new(db, &options.data)
+        .await
+        .map_err(io::Error::other)?;
 
     let listener = TcpListener::bind(&options.addr).await?;
     let addr = listener.local_addr()?;
-    match auth.setup_token() {
-        // After the #, so it never reaches a server log or another site.
-        Some(token) => eprintln!("Create your account at http://{addr}/#setup={token}"),
-        None => eprintln!("Plainship is at http://{addr}"),
+    let setup_link = auth.write_setup_link(addr)?;
+    eprintln!("Plainship is at http://{addr}");
+    if let Some(file) = setup_link {
+        eprintln!(
+            "The link that creates your account is in {}",
+            file.display()
+        );
     }
 
     let store = db::open_metrics(&options.data).await?;

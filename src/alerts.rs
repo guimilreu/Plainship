@@ -21,6 +21,7 @@ use sqlx::SqlitePool;
 use tokio::time::sleep;
 
 use crate::{
+    address::is_private,
     apps::Apps,
     error::{Error, Result},
     metrics::{SERVER, Thresholds},
@@ -459,13 +460,14 @@ impl Settings {
                 ));
             }
         }
-        if let Some(webhook) = &self.webhook {
-            let url = Url::parse(webhook).ok();
-            if !url.is_some_and(|url| matches!(url.scheme(), "http" | "https")) {
-                return Err(Error::Invalid(
-                    "The webhook must be an address that starts with https://.".into(),
-                ));
-            }
+        if let Some(webhook) = &self.webhook
+            && !Url::parse(webhook).is_ok_and(|url| is_private(&url))
+        {
+            return Err(Error::Invalid(
+                "The webhook must be an address that starts with https://, unless it is on \
+                     your own network."
+                    .into(),
+            ));
         }
         let Thresholds { cpu, memory, disk } = self.thresholds;
         if [cpu, memory, disk].iter().any(|t| !(10..=100).contains(t)) {

@@ -170,6 +170,6 @@ A dependency is added in the commit that first uses it.
 | Storage | SQLite through `sqlx` | Built-in migrations, and values are always bound |
 | Backup storage | `rusty-s3`, and `flate2` | Only signs requests, which go through the HTTP client that is already there. The whole AWS SDK is many times larger |
 | Secrets at rest | `chacha20poly1305` | Pure Rust, from RustCrypto |
-| Builds | BuildKit, in its own container | Limits on memory and CPU, and its cache has a maximum size. It stops when nothing is being built |
+| Builds | BuildKit without privileges, in its own container | Limits on memory and CPU, and its cache has a maximum size. It stops when nothing is being built |
 | Builds without a Dockerfile | Railpack | Nixpacks is in maintenance mode and recommends it as the replacement |
 | Web UI | React, TypeScript, Vite | Build-time only; the output is embedded in the binary |
