@@ -144,9 +144,11 @@ step 'Deploy something with the service, which has fewer rights'
 api POST /apps/site/restart
 sleep 1
 wait_for 'the app' 'state site' running
-SITE="$(docker ps -q --filter name=plainship-site-)"
 api POST /apps -d '{"name":"code","repo":"docker/welcome-to-docker","branch":"","root_dir":"","memory_mb":256}'
 wait_for 'the build' 'state code' running
+# The old one stays for a while, to finish what it was doing.
+wait_for 'the old version to leave' 'docker ps -q --filter name=plainship-site- | wc -l' 1
+SITE="$(docker ps -q --filter name=plainship-site-)"
 
 if [ "$BEFORE" = 1.0.0 ]; then
   step "Back to $BEFORE, which must leave the new containers alone"
