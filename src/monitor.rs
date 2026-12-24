@@ -44,6 +44,8 @@ pub struct AppStatus {
     pub image: String,
     pub memory_mb: i64,
     pub state: State,
+    /// Whether a version is up, even if a newer one failed to replace it.
+    pub up: bool,
     /// Why it is in this state, when that needs an explanation.
     pub reason: Option<String>,
     /// Set while a deploy is in progress.
@@ -160,6 +162,7 @@ async fn describe(engine: &Engine, apps: &Apps, crashes: &HashMap<i64, Crash>) -
                 image: app.image,
                 memory_mb: app.memory_mb,
                 state,
+                up: container.is_some_and(|container| container.running),
                 reason,
                 last_crash: crash.cloned(),
                 deploy,

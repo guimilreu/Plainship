@@ -5,3 +5,4 @@ node_modules/
 .env
 .env.*
 .DS_Store
+/web/test-results/

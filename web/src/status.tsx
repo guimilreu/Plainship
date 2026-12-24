@@ -1,0 +1,88 @@
+import {
+  CubeIcon,
+  DatabaseIcon,
+  GlobeSimpleIcon,
+  LightningIcon,
+  StackIcon,
+} from '@phosphor-icons/react'
+import type { AppStatus, State, Step } from './api'
+import type { Pose } from './panel'
+
+const STATES: Record<State, { label: string; color: string; pose: Pose }> = {
+  running: { label: 'Running', color: 'var(--run)', pose: 'flying' },
+  deploying: { label: 'Deploying', color: 'var(--go)', pose: 'warming' },
+  deploy_failed: { label: 'Deploy failed', color: 'var(--bad)', pose: 'flying' },
+  crashed: { label: 'Crashed', color: 'var(--bad)', pose: 'crashed' },
+  stopped: { label: 'Stopped', color: 'var(--off)', pose: 'parked' },
+}
+
+export const STEPS: Record<Step, string> = {
+  downloading: 'Getting the image',
+  starting: 'Starting it',
+  checking: 'Checking that it stays up',
+}
+
+/** Its first version never worked, so there is nothing running. */
+export const neverLaunched = (app: AppStatus) => app.state === 'deploy_failed' && !app.up
+
+export const poseOf = (app: AppStatus): Pose =>
+  neverLaunched(app) ? 'crashed' : STATES[app.state].pose
+
+/** `shop crashed`, as a title. */
+export function headline(app: AppStatus): string {
+  if (neverLaunched(app)) return `${app.name} did not launch`
+  return {
+    running: `${app.name} is running`,
+    deploying: `Deploying ${app.name}`,
+    deploy_failed: `${app.name} was not updated`,
+    crashed: `${app.name} crashed`,
+    stopped: `${app.name} is stopped`,
+  }[app.state]
+}
+
+export function StateLabel({ state }: { state: State }) {
+  const { label, color } = STATES[state]
+  return (
+    <span className={state === 'deploying' ? 'state busy' : 'state'}>
+      <i style={{ background: color }} />
+      {label}
+    </span>
+  )
+}
+
+const ICONS = [
+  { match: /postgres|mysql|maria|mongo/, icon: DatabaseIcon },
+  { match: /redis|valkey|memcached/, icon: StackIcon },
+  { match: /nginx|caddy|httpd|traefik/, icon: GlobeSimpleIcon },
+  { match: /worker|queue|job/, icon: LightningIcon },
+]
+const COLORS = ['#e5484d', '#3b6fe0', '#b45309', '#7c4fe0', '#0f8a7e', '#5b6b84', '#2f6690', '#c2447a']
+
+export function AppIcon({ app }: { app: Pick<AppStatus, 'name' | 'image'> }) {
+  const about = `${app.name} ${app.image}`
+  const Icon = ICONS.find(({ match }) => match.test(about))?.icon ?? CubeIcon
+  const sum = [...app.name].reduce((total, letter) => total * 31 + letter.charCodeAt(0), 7)
+  return (
+    <span className="app-icon" style={{ background: COLORS[sum % COLORS.length] }}>
+      <Icon weight="fill" />
+    </span>
+  )
+}
+
+export const memory = (mb: number) => (mb >= 1024 ? `${+(mb / 1024).toFixed(1)} GB` : `${mb} MB`)
+
+/** `nginx:latest` says nothing more than `nginx`. */
+export const shortImage = (image: string) =>
+  image.replace(/:latest$/, '').replace(/@sha256:(.{12}).*$/, '@$1')
+
+export function ago(seconds: number): string {
+  const elapsed = Math.max(0, Date.now() / 1000 - seconds)
+  const format = new Intl.RelativeTimeFormat('en', { numeric: 'auto' })
+  if (elapsed < 60) return 'just now'
+  if (elapsed < 3600) return format.format(-Math.floor(elapsed / 60), 'minute')
+  if (elapsed < 86400) return format.format(-Math.floor(elapsed / 3600), 'hour')
+  return format.format(-Math.floor(elapsed / 86400), 'day')
+}
+
+export const time = (seconds: number) =>
+  new Date(seconds * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
