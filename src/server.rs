@@ -1,8 +1,8 @@
 //! The HTTP server behind the panel.
 
-use std::{future::Future, io, time::Duration};
+use std::{future::Future, io, net::SocketAddr, time::Duration};
 
-use axum::{Router, routing::get};
+use axum::Router;
 use tokio::{net::TcpListener, sync::oneshot, time::sleep};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -11,13 +11,10 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// requests to finish.
 pub async fn serve(
     listener: TcpListener,
+    app: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
-    run(listener, routes(), shutdown, SHUTDOWN_TIMEOUT).await
-}
-
-fn routes() -> Router {
-    Router::new().route("/healthz", get(|| async { "ok\n" }))
+    run(listener, app, shutdown, SHUTDOWN_TIMEOUT).await
 }
 
 async fn run(
@@ -27,6 +24,7 @@ async fn run(
     timeout: Duration,
 ) -> io::Result<()> {
     let (stopping, stopped) = oneshot::channel();
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         shutdown.await;
         let _ = stopping.send(());
@@ -52,6 +50,7 @@ async fn run(
 mod tests {
     use std::sync::Arc;
 
+    use axum::routing::get;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,

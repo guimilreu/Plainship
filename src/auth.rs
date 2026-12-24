@@ -1,0 +1,336 @@
+//! First-run setup, passwords, and sessions.
+
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+use argon2::{
+    Argon2,
+    password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
+};
+use sha2::{Digest, Sha256};
+use sqlx::SqlitePool;
+use tokio::sync::Semaphore;
+
+use crate::{
+    db::now,
+    error::{Error, Result},
+};
+
+pub const SESSION_SECONDS: i64 = 30 * 24 * 60 * 60;
+const MIN_PASSWORD: usize = 12;
+// Hashing cost grows with nothing but memory, but an unbounded body would
+// still be copied around for no reason.
+const MAX_PASSWORD: usize = 256;
+
+pub struct Auth {
+    db: SqlitePool,
+    /// Present only while the panel has no administrator. It lives in memory
+    /// and changes on every start.
+    setup_token: Mutex<Option<String>>,
+    attempts: Attempts,
+    /// Each hash takes about 19 MB, so parallel attempts are limited to keep
+    /// the panel small.
+    hashing: Semaphore,
+}
+
+impl Auth {
+    pub async fn new(db: SqlitePool) -> Result<Self> {
+        let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+            .fetch_one(&db)
+            .await?;
+        let setup_token = if users == 0 { Some(token()?) } else { None };
+        Ok(Self {
+            db,
+            setup_token: Mutex::new(setup_token),
+            attempts: Attempts::default(),
+            hashing: Semaphore::new(2),
+        })
+    }
+
+    pub fn setup_token(&self) -> Option<String> {
+        self.setup_token.lock().unwrap().clone()
+    }
+
+    /// Creates the administrator and signs them in.
+    pub async fn set_up(
+        &self,
+        ip: IpAddr,
+        token: &str,
+        email: &str,
+        password: &str,
+    ) -> Result<String> {
+        let email = valid_email(email)?;
+        valid_password(password)?;
+        self.attempts.check(ip)?;
+
+        let expected = self.setup_token().ok_or_else(|| {
+            Error::Conflict("Plainship is already set up. Sign in instead.".into())
+        })?;
+        // Comparing hashes takes the same time wherever the values differ.
+        if hash(token) != hash(&expected) {
+            self.attempts.failed(ip);
+            return Err(Error::Forbidden(
+                "This setup link is not valid. Use the one in the latest Plainship output.",
+            ));
+        }
+
+        let password_hash = self.hash_password(password).await?;
+        // The guard decides who wins if two people open the link at once.
+        let inserted = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO users (email, password_hash, created_at)
+             SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM users) RETURNING id",
+        )
+        .bind(email)
+        .bind(password_hash)
+        .bind(now())
+        .fetch_optional(&self.db)
+        .await?
+        .ok_or_else(|| Error::Conflict("Plainship is already set up. Sign in instead.".into()))?;
+        *self.setup_token.lock().unwrap() = None;
+        self.open_session(inserted).await
+    }
+
+    pub async fn sign_in(&self, ip: IpAddr, email: &str, password: &str) -> Result<String> {
+        self.attempts.check(ip)?;
+        let user: Option<(i64, String, String)> =
+            sqlx::query_as("SELECT id, email, password_hash FROM users LIMIT 1")
+                .fetch_optional(&self.db)
+                .await?;
+        let Some((id, known_email, password_hash)) = user else {
+            return Err(Error::Conflict(
+                "Plainship is not set up yet. Open the setup link first.".into(),
+            ));
+        };
+
+        // The password is checked even when the email is wrong. Otherwise the
+        // response time would reveal which emails exist.
+        let password_matches =
+            password.len() <= MAX_PASSWORD && self.verify_password(password, password_hash).await?;
+        if !password_matches || !known_email.eq_ignore_ascii_case(email.trim()) {
+            self.attempts.failed(ip);
+            return Err(Error::Unauthorized("Wrong email or password."));
+        }
+        self.attempts.succeeded(ip);
+        self.open_session(id).await
+    }
+
+    /// Returns the email of the signed-in user.
+    pub async fn session(&self, token: &str) -> Result<Option<String>> {
+        let session: Option<(String, i64)> = sqlx::query_as(
+            "SELECT users.email, sessions.expires_at FROM sessions
+             JOIN users ON users.id = sessions.user_id
+             WHERE sessions.token_hash = ? AND sessions.expires_at > ?",
+        )
+        .bind(hash(token).as_slice())
+        .bind(now())
+        .fetch_optional(&self.db)
+        .await?;
+        Ok(session.map(|(email, _)| email))
+    }
+
+    pub async fn sign_out(&self, token: &str) -> Result<()> {
+        sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+            .bind(hash(token).as_slice())
+            .execute(&self.db)
+            .await?;
+        Ok(())
+    }
+
+    async fn open_session(&self, user_id: i64) -> Result<String> {
+        let token = token()?;
+        sqlx::query("DELETE FROM sessions WHERE expires_at <= ?")
+            .bind(now())
+            .execute(&self.db)
+            .await?;
+        sqlx::query("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
+            .bind(hash(&token).as_slice())
+            .bind(user_id)
+            .bind(now() + SESSION_SECONDS)
+            .execute(&self.db)
+            .await?;
+        Ok(token)
+    }
+
+    async fn hash_password(&self, password: &str) -> Result<String> {
+        let _permit = self.hashing.acquire().await.map_err(internal)?;
+        let password = password.to_owned();
+        tokio::task::spawn_blocking(move || {
+            Argon2::default()
+                .hash_password(password.as_bytes())
+                .map(|hash| hash.to_string())
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)
+    }
+
+    async fn verify_password(&self, password: &str, hash: String) -> Result<bool> {
+        let _permit = self.hashing.acquire().await.map_err(internal)?;
+        let password = password.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let hash = PasswordHash::new(&hash).map_err(internal)?;
+            Ok(Argon2::default()
+                .verify_password(password.as_bytes(), &hash)
+                .is_ok())
+        })
+        .await
+        .map_err(internal)?
+    }
+}
+
+fn valid_email(email: &str) -> Result<&str> {
+    let email = email.trim();
+    let valid = email.len() <= 254
+        && !email.contains(char::is_whitespace)
+        && email
+            .split_once('@')
+            .is_some_and(|(user, host)| !user.is_empty() && !host.is_empty());
+    if valid {
+        Ok(email)
+    } else {
+        Err(Error::Invalid(
+            "Enter an email address, like you@example.com.".into(),
+        ))
+    }
+}
+
+fn valid_password(password: &str) -> Result<()> {
+    if password.chars().count() < MIN_PASSWORD {
+        return Err(Error::Invalid(format!(
+            "Use at least {MIN_PASSWORD} characters in the password."
+        )));
+    }
+    if password.len() > MAX_PASSWORD {
+        return Err(Error::Invalid(format!(
+            "Use at most {MAX_PASSWORD} characters in the password."
+        )));
+    }
+    Ok(())
+}
+
+/// 256 random bits, as text that is safe in a URL or cookie.
+pub fn token() -> Result<String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(internal)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn hash(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+fn internal(err: impl std::fmt::Display) -> Error {
+    Error::Internal(err.to_string())
+}
+
+/// Slows down password guessing, per address.
+#[derive(Default)]
+struct Attempts(Mutex<HashMap<IpAddr, (u32, Instant)>>);
+
+impl Attempts {
+    const ALLOWED: u32 = 5;
+    const WINDOW: Duration = Duration::from_secs(60);
+
+    fn check(&self, ip: IpAddr) -> Result<()> {
+        match self.0.lock().unwrap().get(&ip) {
+            Some((count, last)) if *count >= Self::ALLOWED && last.elapsed() < Self::WINDOW => {
+                Err(Error::TooManyAttempts)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn failed(&self, ip: IpAddr) {
+        let mut attempts = self.0.lock().unwrap();
+        // Forgetting old entries keeps the map from growing with every address
+        // that ever failed.
+        attempts.retain(|_, (_, last)| last.elapsed() < Self::WINDOW);
+        let entry = attempts.entry(ip).or_insert((0, Instant::now()));
+        *entry = (entry.0 + 1, Instant::now());
+    }
+
+    fn succeeded(&self, ip: IpAddr) {
+        self.0.lock().unwrap().remove(&ip);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+    use crate::db::test_pool;
+
+    const IP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    const EMAIL: &str = "ana@example.com";
+    const PASSWORD: &str = "a long enough password";
+
+    async fn ready() -> (Auth, String) {
+        let auth = Auth::new(test_pool().await).await.unwrap();
+        let setup = auth.setup_token().unwrap();
+        let session = auth.set_up(IP, &setup, EMAIL, PASSWORD).await.unwrap();
+        (auth, session)
+    }
+
+    #[tokio::test]
+    async fn setup_works_once() {
+        let auth = Auth::new(test_pool().await).await.unwrap();
+        let setup = auth.setup_token().unwrap();
+
+        let wrong = auth.set_up(IP, "wrong", EMAIL, PASSWORD).await;
+        assert!(matches!(wrong, Err(Error::Forbidden(_))));
+
+        auth.set_up(IP, &setup, EMAIL, PASSWORD).await.unwrap();
+        assert!(auth.setup_token().is_none());
+        let again = auth.set_up(IP, &setup, "eve@example.com", PASSWORD).await;
+        assert!(matches!(again, Err(Error::Conflict(_))));
+
+        let restarted = Auth::new(auth.db.clone()).await.unwrap();
+        assert!(restarted.setup_token().is_none());
+    }
+
+    #[tokio::test]
+    async fn sessions_end_on_sign_out_and_expiry() {
+        let (auth, session) = ready().await;
+        assert_eq!(auth.session(&session).await.unwrap().unwrap(), EMAIL);
+        assert!(auth.session("unknown").await.unwrap().is_none());
+
+        auth.sign_out(&session).await.unwrap();
+        assert!(auth.session(&session).await.unwrap().is_none());
+
+        let session = auth.sign_in(IP, EMAIL, PASSWORD).await.unwrap();
+        sqlx::query("UPDATE sessions SET expires_at = ?")
+            .bind(now() - 1)
+            .execute(&auth.db)
+            .await
+            .unwrap();
+        assert!(auth.session(&session).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn guessing_is_slowed_down_per_address() {
+        let (auth, _) = ready().await;
+        for _ in 0..Attempts::ALLOWED {
+            let guess = auth.sign_in(IP, EMAIL, "not the password").await;
+            assert!(matches!(guess, Err(Error::Unauthorized(_))));
+        }
+        let correct = auth.sign_in(IP, EMAIL, PASSWORD).await;
+        assert!(matches!(correct, Err(Error::TooManyAttempts)));
+
+        let elsewhere = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        assert!(auth.sign_in(elsewhere, EMAIL, PASSWORD).await.is_ok());
+    }
+
+    #[test]
+    fn weak_input_is_refused() {
+        assert!(valid_password("short").is_err());
+        assert!(valid_password(&"a".repeat(MAX_PASSWORD + 1)).is_err());
+        for email in ["", "ana", "@example.com", "ana@", "a na@example.com"] {
+            assert!(valid_email(email).is_err(), "{email}");
+        }
+    }
+}

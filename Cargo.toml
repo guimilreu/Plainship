@@ -9,11 +9,30 @@ repository = "https://github.com/guimilreu/Plainship"
 publish = false
 
 [dependencies]
+argon2 = "0.6.0"
 axum = "0.8.9"
+bollard = "0.22.0"
+futures-util = "0.3.34"
+getrandom = "0.4.4"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = "0.7.20"
 
 [dev-dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "cookies", "stream"] }
 tokio = { version = "1", features = ["io-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"
+
+# Full debug information makes the build directory several times larger, and
+# line numbers are what a backtrace needs.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+strip = true

@@ -1,0 +1,181 @@
+//! The panel's HTTP API and web interface.
+
+mod account;
+mod apps;
+mod assets;
+
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    extract::{Request, State},
+    http::{HeaderMap, HeaderValue, Method, header},
+    middleware::{self, Next},
+    response::Response,
+    routing::{delete, get, post},
+};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    apps::Apps,
+    auth::Auth,
+    docker::Engine,
+    error::{Error, Result},
+    monitor::Overview,
+};
+
+pub struct Panel {
+    pub auth: Auth,
+    pub apps: Apps,
+    pub engine: Engine,
+    pub overview: watch::Receiver<Overview>,
+    /// Ends the open streams, which would otherwise hold up a restart.
+    pub closing: CancellationToken,
+}
+
+pub fn router(panel: Arc<Panel>) -> Router {
+    // Adding a route here requires a session. The few that work without one
+    // are listed below.
+    let private = Router::new()
+        .route("/api/sign-out", post(account::sign_out))
+        .route("/api/live", get(apps::live))
+        .route("/api/apps", post(apps::create))
+        .route("/api/apps/{name}", get(apps::show))
+        .route("/api/apps/{name}", delete(apps::remove))
+        .route("/api/apps/{name}/deploy", post(apps::deploy))
+        .route("/api/apps/{name}/restart", post(apps::restart))
+        .route("/api/apps/{name}/start", post(apps::start))
+        .route("/api/apps/{name}/stop", post(apps::stop))
+        .route("/api/apps/{name}/logs", get(apps::logs))
+        .route_layer(middleware::from_fn_with_state(
+            panel.clone(),
+            require_session,
+        ));
+    let public = Router::new()
+        .route("/healthz", get(|| async { "ok\n" }))
+        .route("/api/session", get(account::session))
+        .route("/api/setup", post(account::set_up))
+        .route("/api/sign-in", post(account::sign_in))
+        .fallback(assets::serve);
+    private
+        .merge(public)
+        .layer(middleware::from_fn(refuse_other_sites))
+        .layer(middleware::from_fn(security_headers))
+        .with_state(panel)
+}
+
+async fn require_session(
+    State(panel): State<Arc<Panel>>,
+    request: Request,
+    next: Next,
+) -> Result<Response> {
+    let signed_in = match account::token(request.headers()) {
+        Some(token) => panel.auth.session(token).await?.is_some(),
+        None => false,
+    };
+    if signed_in {
+        Ok(next.run(request).await)
+    } else {
+        Err(Error::Unauthorized("Sign in to continue."))
+    }
+}
+
+/// Deployed apps can share a parent domain with the panel, so a `SameSite`
+/// cookie is still sent with requests they make. This check stops those.
+async fn refuse_other_sites(request: Request, next: Next) -> Result<Response> {
+    let reads = matches!(*request.method(), Method::GET | Method::HEAD);
+    if reads || is_same_origin(request.headers()) {
+        Ok(next.run(request).await)
+    } else {
+        Err(Error::Forbidden("This request came from another site."))
+    }
+}
+
+fn is_same_origin(headers: &HeaderMap) -> bool {
+    let text = |name| headers.get(name).map(HeaderValue::as_bytes);
+    if let Some(site) = text("sec-fetch-site") {
+        return site == b"same-origin";
+    }
+    let Some(origin) = text("origin") else {
+        // Not a browser, so there are no cookies to abuse.
+        return true;
+    };
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    let origin = std::str::from_utf8(origin).ok();
+    match (origin.and_then(|o| o.split_once("://")), host) {
+        (Some((_, origin_host)), Some(host)) => origin_host.eq_ignore_ascii_case(host),
+        _ => false,
+    }
+}
+
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; \
+             form-action 'self'; frame-ancestors 'none'",
+        ),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        pairs
+            .iter()
+            .map(|(name, value)| {
+                (
+                    header::HeaderName::from_static(name),
+                    HeaderValue::from_static(value),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_the_panel_itself_can_change_things() {
+        for (allowed, pairs) in [
+            (true, &[][..]),
+            (true, &[("sec-fetch-site", "same-origin")]),
+            (false, &[("sec-fetch-site", "same-site")]),
+            (false, &[("sec-fetch-site", "cross-site")]),
+            (
+                true,
+                &[
+                    ("origin", "https://panel.acme.com"),
+                    ("host", "panel.acme.com"),
+                ],
+            ),
+            (
+                true,
+                &[
+                    ("origin", "http://127.0.0.1:4600"),
+                    ("host", "127.0.0.1:4600"),
+                ],
+            ),
+            (
+                false,
+                &[
+                    ("origin", "https://shop.acme.com"),
+                    ("host", "panel.acme.com"),
+                ],
+            ),
+            (false, &[("origin", "null"), ("host", "panel.acme.com")]),
+        ] {
+            assert_eq!(is_same_origin(&headers(pairs)), allowed, "{pairs:?}");
+        }
+    }
+}
