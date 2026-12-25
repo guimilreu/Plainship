@@ -6,9 +6,11 @@ mod assistant;
 mod auth;
 mod backups;
 mod builder;
+mod cron;
 mod db;
 mod docker;
 mod error;
+mod files;
 mod github;
 mod history;
 mod http;
@@ -17,11 +19,14 @@ mod journal;
 mod logs;
 mod metrics;
 mod monitor;
+mod programs;
 mod proxy;
 mod secrets;
 mod server;
 mod settings;
 mod storage;
+mod tasks;
+mod terminals;
 
 use std::{
     env, io,
@@ -33,7 +38,7 @@ use std::{
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
-    sync::watch,
+    sync::{Semaphore, watch},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -46,6 +51,7 @@ use crate::{
     auth::Auth,
     backups::Backups,
     docker::Engine,
+    files::Files,
     github::GitHub,
     history::History,
     http::Panel,
@@ -53,14 +59,20 @@ use crate::{
     logs::Logs,
     metrics::Metrics,
     monitor::Monitor,
+    programs::Programs,
     proxy::{Proxy, SOCKET_FILE},
     secrets::Secrets,
     settings::Sealed,
+    tasks::Tasks,
+    terminals::Terminals,
 };
 
 // Loopback by default: exposing the panel must be an explicit choice.
 const DEFAULT_ADDR: &str = "127.0.0.1:4600";
 const DEFAULT_DATA: &str = "data";
+
+/// Commands that run at the same time, for whoever asks through the API.
+const MAX_COMMANDS: usize = 8;
 
 const USAGE: &str = "\
 Usage: plainship <command>
@@ -222,6 +234,9 @@ async fn serve(options: Options) -> io::Result<()> {
         .map_err(io::Error::other)?;
     let settings = alerts.settings().await.map_err(io::Error::other)?;
     metrics.set_thresholds(settings.thresholds);
+    let programs = Programs::new(engine.clone(), apps.clone());
+    let terminals = Terminals::new(programs.clone());
+    let tasks = Tasks::new(state.clone(), programs.clone());
     let backups = Backups::new(
         state,
         engine.clone(),
@@ -240,11 +255,13 @@ async fn serve(options: Options) -> io::Result<()> {
         metrics,
         history: History::open(store).await.map_err(io::Error::other)?,
         alerts,
+        tasks: tasks.clone(),
     };
     let (overview_tx, overview) = watch::channel(None);
     tokio::spawn(monitor.clone().watch(overview_tx));
     tokio::spawn(proxy.watch());
     tokio::spawn(backups.clone().watch());
+    tokio::spawn(tasks.clone().watch());
 
     let closing = CancellationToken::new();
     let assistant = Assistant::open(
@@ -264,6 +281,11 @@ async fn serve(options: Options) -> io::Result<()> {
         activity,
         backups: backups.clone(),
         assistant: assistant.clone(),
+        files: Files::new(programs.clone()),
+        programs,
+        terminals: terminals.clone(),
+        tasks: tasks.clone(),
+        commands: Semaphore::new(MAX_COMMANDS),
         overview,
         closing: closing.clone(),
     });
@@ -288,8 +310,8 @@ async fn serve(options: Options) -> io::Result<()> {
     .await;
     let _ = timeout(server::SHUTDOWN_TIMEOUT, proxied).await;
     // Even when a request was stuck, because an app can be waiting for its files
-    // to be copied.
-    backups.close().await;
+    // to be copied, and programs inside of the apps have to end.
+    tokio::join!(backups.close(), terminals.close(), tasks.close());
     served
 }
 

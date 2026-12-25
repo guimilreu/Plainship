@@ -4,6 +4,7 @@
 mod assistant;
 mod data;
 mod github;
+mod inside;
 mod security;
 mod telemetry;
 

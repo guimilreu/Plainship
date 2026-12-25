@@ -25,7 +25,7 @@ use crate::{
     error::{Error, Result},
 };
 
-const IMAGE: &str = "caddy:2.11.9-alpine";
+pub const IMAGE: &str = "caddy:2.11.9-alpine";
 const CONFIG_DIR: &str = "/etc/caddy";
 const CONFIG_FILE: &str = "plainship.json";
 const CONFIG_PATH: &str = "/etc/caddy/plainship.json";

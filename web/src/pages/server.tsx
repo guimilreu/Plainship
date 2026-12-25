@@ -327,6 +327,7 @@ const RULES = {
   deploys: 'A deploy fails',
   usage: 'Memory, CPU, or disk is running out',
   backups: 'A backup fails, or does not work in a test',
+  tasks: 'A scheduled task fails',
 }
 
 function Alerts() {
@@ -377,6 +378,7 @@ function Alerts() {
         deploys: form.has('deploys'),
         usage: form.has('usage'),
         backups: form.has('backups'),
+        tasks: form.has('tasks'),
       },
       thresholds: { cpu: number('cpu'), memory: number('memory'), disk: number('disk') },
     }

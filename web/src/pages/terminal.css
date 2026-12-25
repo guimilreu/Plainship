@@ -1,0 +1,52 @@
+.terminal-box {
+  height: max(320px, 62vh);
+  padding: 18px 8px 18px 20px;
+  overflow: hidden;
+  border-radius: 30px;
+  background: var(--mist);
+
+  &:focus-within {
+    outline: 3px solid var(--go);
+  }
+
+  & > div {
+    height: 100%;
+  }
+
+  /* Its own color comes from the theme. */
+  & .xterm-viewport {
+    background: none;
+  }
+}
+
+.terminal-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  margin-bottom: 10px;
+  padding-left: 10px;
+
+  & p {
+    flex: 1 1 240px;
+    font-weight: 650;
+  }
+}
+
+/* What the keyboard of a phone does not have. */
+.keys {
+  display: none;
+  margin-top: 10px;
+
+  @media (pointer: coarse) {
+    display: flex;
+  }
+}
+
+.read-aloud {
+  justify-content: center;
+  margin-top: 10px;
+  color: var(--soft);
+  font-size: 0.9rem;
+}

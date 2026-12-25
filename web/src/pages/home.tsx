@@ -124,7 +124,7 @@ function Summary({ overview }: { overview: Overview }) {
         <p data-clear>
           {troubled.length > 1
             ? `${troubled.map(({ name }) => name).join(', ')}.${others}`
-            : `${app.reason ?? app.backup_problem ?? ''}${others}`}
+            : `${app.reason ?? app.backup_problem ?? app.task_problem ?? ''}${others}`}
         </p>
         <div className="row">
           <Link href={`/apps/${app.name}`} className="pill hot">

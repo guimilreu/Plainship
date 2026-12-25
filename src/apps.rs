@@ -393,6 +393,9 @@ impl Apps {
             .bind(app.id)
             .fetch_all(&self.db)
             .await?;
+        for volume in &volumes {
+            self.engine.free_volume(volume).await?;
+        }
         self.forget_volumes(volumes).await?;
         let deploys: Vec<Deploy> = sqlx::query_as("SELECT * FROM deploys WHERE app_id = ?")
             .bind(app.id)

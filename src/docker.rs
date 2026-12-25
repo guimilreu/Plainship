@@ -1,7 +1,7 @@
 //! Every call to Docker goes through here, so a change in its API or in the
 //! client library stays in one file.
 
-use std::{collections::HashMap, io, path::Path, time::Duration};
+use std::{collections::HashMap, io, path::Path, pin::Pin, time::Duration};
 
 use axum::body::Bytes;
 
@@ -9,7 +9,7 @@ use bollard::{
     Docker, body_full, body_try_stream,
     container::LogOutput,
     errors::Error as DockerError,
-    exec::StartExecResults,
+    exec::{StartExecOptions, StartExecResults},
     models::{
         ContainerBlkioStatEntry, ContainerCreateBody, ContainerInspectResponse,
         ContainerNetworkStats, ContainerStateStatusEnum, ContainerSummary,
@@ -22,12 +22,15 @@ use bollard::{
         DownloadFromContainerOptionsBuilder, EventsOptionsBuilder, ImportImageOptionsBuilder,
         InspectImageOptions, ListContainersOptionsBuilder, ListImagesOptionsBuilder,
         ListVolumesOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
-        RemoveImageOptions, RemoveVolumeOptions, StatsOptionsBuilder, StopContainerOptions,
-        UploadToContainerOptionsBuilder,
+        RemoveImageOptions, RemoveVolumeOptions, ResizeExecOptionsBuilder, StatsOptionsBuilder,
+        StopContainerOptions, UploadToContainerOptionsBuilder,
     },
 };
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
-use tokio::{io::AsyncWriteExt, time::sleep};
+use tokio::{
+    io::{AsyncWrite, AsyncWriteExt},
+    time::sleep,
+};
 
 use crate::{
     error::{Error, Result},
@@ -140,6 +143,13 @@ pub struct Service {
     pub id: String,
     pub running: bool,
     pub version: String,
+}
+
+/// A program that someone uses through a terminal.
+pub struct Terminal {
+    pub exec: String,
+    pub output: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>,
+    pub input: Pin<Box<dyn AsyncWrite + Send>>,
 }
 
 /// Totals that grow for as long as a container runs, except memory.
@@ -680,6 +690,64 @@ impl Engine {
         Ok(code.unwrap_or(-1))
     }
 
+    /// The exit code of a program inside a container, or nothing while it runs.
+    pub async fn ended(&self, exec: &str) -> Result<Option<i64>> {
+        let details = self.docker.inspect_exec(exec).await?;
+        // For a moment, it does not run anymore and has no code yet.
+        let is_running = details.running != Some(false);
+        Ok(details.exit_code.filter(|_| !is_running))
+    }
+
+    /// Whether something runs in a container besides what it was made for.
+    pub async fn has_programs(&self, id: &str) -> Result<bool> {
+        let details = self.docker.inspect_container(id, None).await?;
+        Ok(details.exec_ids.is_some_and(|ids| !ids.is_empty()))
+    }
+
+    /// Runs a program inside a container with a terminal of its own, and returns
+    /// what it shows and where to type.
+    pub async fn open_terminal(
+        &self,
+        id: &str,
+        command: &[&str],
+        env: Vec<String>,
+        (columns, rows): (u16, u16),
+    ) -> Result<Terminal> {
+        let config = ExecConfig {
+            attach_stdin: Some(true),
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            tty: Some(true),
+            console_size: Some(vec![rows.into(), columns.into()]),
+            cmd: Some(command.iter().map(|&arg| arg.to_owned()).collect()),
+            env: Some(env),
+            ..Default::default()
+        };
+        let exec = self.docker.create_exec(id, config).await?.id;
+        let options = StartExecOptions {
+            tty: true,
+            ..Default::default()
+        };
+        match self.docker.start_exec(&exec, Some(options)).await? {
+            StartExecResults::Attached { output, input } => Ok(Terminal {
+                exec,
+                output: Box::pin(output.map(|chunk| Ok(chunk?.into_bytes()))),
+                input,
+            }),
+            StartExecResults::Detached => Err(Error::Internal(
+                "Docker did not attach to the program.".into(),
+            )),
+        }
+    }
+
+    pub async fn resize_terminal(&self, exec: &str, (columns, rows): (u16, u16)) -> Result<()> {
+        let options = ResizeExecOptionsBuilder::default()
+            .w(columns.into())
+            .h(rows.into())
+            .build();
+        Ok(self.docker.resize_exec(exec, options).await?)
+    }
+
     pub async fn start(&self, id: &str) -> Result<()> {
         self.docker.start_container(id, None).await?;
         Ok(())
@@ -735,6 +803,30 @@ impl Engine {
             .remove_volume(name, None::<RemoveVolumeOptions>)
             .await;
         ignore_missing(removed)
+    }
+
+    /// Ends the tasks that use a volume, like a download of its files.
+    pub async fn free_volume(&self, name: &str) -> Result<()> {
+        for _ in 0..25 {
+            let options = ListContainersOptionsBuilder::default()
+                .all(true)
+                .filters(&HashMap::from([("volume", vec![name])]))
+                .build();
+            let mut found = self.docker.list_containers(Some(options)).await?;
+            found.retain(|container| {
+                let labels = container.labels.as_ref();
+                labels.is_some_and(|l| l.contains_key(LABEL_TASK) && !l.contains_key(LABEL_APP))
+            });
+            if found.is_empty() {
+                break;
+            }
+            for id in found.into_iter().filter_map(|container| container.id) {
+                // It fails when the task is just being removed by itself.
+                let _ = self.remove(&id).await;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+        Ok(())
     }
 
     /// A new name for the data of an app.

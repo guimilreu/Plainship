@@ -69,6 +69,8 @@ pub struct Rules {
     pub usage: bool,
     #[serde(default = "yes")]
     pub backups: bool,
+    #[serde(default = "yes")]
+    pub tasks: bool,
 }
 
 /// For settings from before backups existed.
@@ -83,6 +85,7 @@ impl Default for Rules {
             deploys: true,
             usage: true,
             backups: true,
+            tasks: true,
         }
     }
 }
@@ -94,6 +97,7 @@ enum Kind {
     Deploy,
     Usage,
     Backup,
+    Task,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -246,6 +250,7 @@ impl Alerts {
                 Kind::Deploy => settings.rules.deploys,
                 Kind::Usage => settings.rules.usage,
                 Kind::Backup => settings.rules.backups,
+                Kind::Task => settings.rules.tasks,
             };
             if !wanted || (settings.email.is_none() && settings.webhook.is_none()) {
                 if message.status == "problem" {
@@ -367,7 +372,8 @@ impl Alerts {
                     continue;
                 }
                 let since = *open.well_since.get_or_insert(now);
-                let once = key.starts_with("deploy:") || key.starts_with("backup:");
+                let once = ["deploy:", "backup:", "task:"];
+                let once = once.iter().any(|kind| key.starts_with(kind));
                 let quiet = if once { 0 } else { QUIET };
                 if now - since >= quiet {
                     messages.push((key.clone(), None));
@@ -538,6 +544,16 @@ fn problems(overview: &Overview) -> Vec<Problem> {
             text: problem.clone(),
             patience: 0,
         }));
+        problems.extend(app.tasks.iter().filter_map(|task| {
+            Some(Problem {
+                key: format!("task:{}:{}", app.id, task.id),
+                kind: Kind::Task,
+                app: Some(name.clone()),
+                title: format!("The task “{}” of {name} failed", task.name),
+                text: task.error.clone()?,
+                patience: 0,
+            })
+        }));
         let (key, kind, title) = match app.state {
             State::Crashed => (
                 format!("crash:{}", app.id),
@@ -587,6 +603,7 @@ fn resolved(overview: &Overview, key: &str, before: &str, now: i64) -> Option<Me
         "deploy" => return None,
         "usage" => Kind::Usage,
         "backup" => Kind::Backup,
+        "task" => return task_resolved(overview, id, before, now),
         _ => Kind::Crash,
     };
     let id: i64 = id.parse().ok()?;
@@ -607,6 +624,23 @@ fn resolved(overview: &Overview, key: &str, before: &str, now: i64) -> Option<Me
             (Some(app), _) => format!("{} is back within its limits", app.name),
             (None, _) => "The server is fine again".into(),
         },
+        text: format!("Before: {before}."),
+        at: now,
+        url: None,
+    })
+}
+
+/// Only a run that worked is good news, and not that someone deleted the task.
+fn task_resolved(overview: &Overview, ids: &str, before: &str, now: i64) -> Option<Message> {
+    let (app, task) = ids.split_once(':')?;
+    let (app, task): (i64, i64) = (app.parse().ok()?, task.parse().ok()?);
+    let app = overview.apps.iter().find(|found| found.id == app)?;
+    let task = app.tasks.iter().find(|found| found.id == task)?;
+    Some(Message {
+        status: "resolved",
+        kind: Kind::Task,
+        app: Some(app.name.clone()),
+        title: format!("The task “{}” of {} works again", task.name, app.name),
         text: format!("Before: {before}."),
         at: now,
         url: None,
@@ -702,6 +736,7 @@ mod tests {
         db::{test_pool, test_store},
         monitor::status,
         secrets::Secrets,
+        tasks::LastResult,
     };
 
     async fn alerts() -> Alerts {
@@ -779,6 +814,47 @@ mod tests {
         let told = alerts.compare(&good, 1).await.unwrap();
         assert_eq!(told[0].1.title, "app-1 has a good backup again");
         assert_eq!(told[0].1.kind, Kind::Backup);
+    }
+
+    #[tokio::test]
+    async fn a_task_that_failed_is_over_when_it_works() {
+        let alerts = alerts().await;
+        let with = |state, results: &[(i64, Option<&str>)]| {
+            let mut overview = overview(state, None);
+            let task = |(id, error): &(i64, Option<&str>)| LastResult {
+                app_id: 1,
+                id: *id,
+                name: format!("job-{id}"),
+                error: error.map(Into::into),
+            };
+            overview.apps[0].tasks = results.iter().map(task).collect();
+            overview
+        };
+        let failed = Some("It ended with code 1.");
+        let mut told = Vec::new();
+        for (at, overview) in [
+            (0, with(State::Running, &[(7, None), (8, None)])),
+            (1, with(State::Running, &[(7, failed), (8, failed)])),
+            (2, with(State::Running, &[(7, failed), (8, failed)])),
+            (3, with(State::Stopped, &[(7, None), (8, failed)])),
+            // Someone deleted the other one.
+            (4, with(State::Running, &[(7, None)])),
+        ] {
+            for (_, message) in alerts.compare(&overview, at).await.unwrap() {
+                assert_eq!(message.kind, Kind::Task);
+                told.push((at, message.status, message.title));
+            }
+        }
+        let expected = [
+            (1, "problem", "The task “job-7” of app-1 failed".to_owned()),
+            (1, "problem", "The task “job-8” of app-1 failed".to_owned()),
+            (
+                3,
+                "resolved",
+                "The task “job-7” of app-1 works again".to_owned(),
+            ),
+        ];
+        assert_eq!(told, expected);
     }
 
     #[tokio::test]

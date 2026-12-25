@@ -638,10 +638,17 @@ fn parse_name(name: &str, kind: Kind) -> Option<(String, String)> {
     valid.then(|| (app.to_owned(), format!("{day}T{}", time.replace('-', ":"))))
 }
 
-/// `2026-12-24T03:00:00Z`, with the calendar arithmetic of Howard Hinnant's
-/// `civil_from_days`.
+/// `2026-12-24T03:00:00Z`
 pub fn utc(at: i64) -> String {
     let (days, seconds) = (at.div_euclid(86_400), at.rem_euclid(86_400));
+    let (year, month, day) = civil(days);
+    let (hour, minute, second) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// The year, month, and day that is so many days after 1970 began, with the
+/// calendar arithmetic of Howard Hinnant's `civil_from_days`.
+pub fn civil(days: i64) -> (i64, i64, i64) {
     let days = days + 719_468;
     let era = days.div_euclid(146_097);
     let day_of_era = days.rem_euclid(146_097);
@@ -656,8 +663,7 @@ pub fn utc(at: i64) -> String {
         shifted - 9
     };
     let year = year_of_era + era * 400 + i64::from(month <= 2);
-    let (hour, minute, second) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    (year, month, day)
 }
 
 #[cfg(test)]

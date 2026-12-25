@@ -81,12 +81,16 @@ fn sentence(method: &Method, route: &str) -> Option<&'static str> {
         ("POST", "/api/apps/{name}/commands") => "Ran a command in {name}",
         ("POST", "/api/apps/{name}/terminals") => "Opened a terminal in {name}",
         ("DELETE", "/api/apps/{name}/terminals/{id}") => "Closed a terminal in {name}",
+        // Every key that someone presses there can be a request.
+        ("POST", "/api/apps/{name}/terminals/{id}/input")
+        | ("PUT", "/api/apps/{name}/terminals/{id}/size") => "",
         // It only reads, but what it reads leaves the server.
         ("GET", "/api/apps/{name}/files/download") => "Downloaded a file of {name}",
         ("POST", "/api/apps/{name}/tasks") => "Added a scheduled task to {name}",
         ("PUT", "/api/apps/{name}/tasks/{id}") => "Changed a scheduled task of {name}",
         ("DELETE", "/api/apps/{name}/tasks/{id}") => "Deleted a scheduled task of {name}",
         ("POST", "/api/apps/{name}/tasks/{id}/run") => "Ran a scheduled task of {name} now",
+        ("POST", "/api/apps/{name}/tasks/{id}/cancel") => "Stopped a scheduled task of {name}",
 
         ("POST", "/api/catalog/{id}") => "Created {name} from the catalog",
 
@@ -152,8 +156,6 @@ pub async fn record(
     let sentence = match sentence(&method, route) {
         Some(sentence) => sentence.to_owned(),
         None if matches!(method, Method::GET | Method::HEAD) => String::new(),
-        // Every key that someone presses there can be a request.
-        None if route.contains("/terminals/") => String::new(),
         None => fallback(&method, route),
     };
     if sentence.is_empty() {

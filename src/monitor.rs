@@ -18,6 +18,7 @@ use crate::{
     error::Result,
     history::History,
     metrics::{Metrics, SERVER, Usage},
+    tasks::{LastResult, Tasks},
 };
 
 /// An app that crashes in a loop is "running" for a moment between crashes.
@@ -75,6 +76,10 @@ pub struct AppStatus {
     pub folders: Vec<String>,
     /// What is wrong with its last backup.
     pub backup_problem: Option<String>,
+    /// Which of its tasks failed the last time, and why.
+    pub task_problem: Option<String>,
+    #[serde(skip)]
+    pub tasks: Vec<LastResult>,
     pub created_at: i64,
 }
 
@@ -105,6 +110,7 @@ pub struct Monitor {
     pub metrics: Metrics,
     pub history: History,
     pub alerts: Alerts,
+    pub tasks: Tasks,
 }
 
 impl Monitor {
@@ -242,6 +248,10 @@ impl Monitor {
         let mut domains = apps.all_domains().await?;
         let mut folders = apps.all_folders().await?;
         let mut backup_problems = apps.backup_problems().await?;
+        let mut tasks: HashMap<_, Vec<_>> = HashMap::new();
+        for result in self.tasks.results().await? {
+            tasks.entry(result.app_id).or_default().push(result);
+        }
         let list = apps
             .list()
             .await?
@@ -264,12 +274,15 @@ impl Monitor {
                 {
                     (state, reason) = (State::HighUsage, Some(problem));
                 }
+                let tasks = tasks.remove(&app.id).unwrap_or_default();
                 AppStatus {
                     id: app.id,
                     step: apps.step(app.id),
                     domains: domains.remove(&app.id).unwrap_or_default(),
                     folders: folders.remove(&app.id).unwrap_or_default(),
                     backup_problem: backup_problems.remove(&app.id),
+                    task_problem: tasks.iter().find_map(LastResult::problem),
+                    tasks,
                     name: app.name,
                     kind: app.kind,
                     image: app.image,
@@ -321,6 +334,8 @@ impl Monitor {
                 domains: Vec::new(),
                 folders: folders.remove(&app.id).unwrap_or_default(),
                 backup_problem: None,
+                task_problem: None,
+                tasks: Vec::new(),
                 name: app.name,
                 kind: app.kind,
                 image: image.unwrap_or(app.image),
@@ -417,6 +432,8 @@ pub fn status(id: i64, state: State, reason: Option<&str>) -> AppStatus {
         domains: Vec::new(),
         folders: Vec::new(),
         backup_problem: None,
+        task_problem: None,
+        tasks: Vec::new(),
         created_at: 0,
     }
 }

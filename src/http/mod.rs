@@ -7,6 +7,7 @@ mod assets;
 mod assistant;
 mod data;
 mod github;
+mod inside;
 mod mcp;
 mod telemetry;
 mod two_factor;
@@ -25,7 +26,10 @@ use axum::{
     response::Response,
     routing::{delete, get, post, put},
 };
-use tokio::{sync::watch, time::timeout};
+use tokio::{
+    sync::{Semaphore, watch},
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -35,8 +39,12 @@ use crate::{
     auth::Auth,
     backups::Backups,
     error::{Error, Result},
+    files::Files,
     logs::Logs,
     monitor::{Monitor, Overview},
+    programs::Programs,
+    tasks::Tasks,
+    terminals::Terminals,
 };
 
 pub struct Panel {
@@ -47,6 +55,12 @@ pub struct Panel {
     pub activity: Activity,
     pub backups: Backups,
     pub assistant: Assistant,
+    pub programs: Programs,
+    pub terminals: Terminals,
+    pub files: Files,
+    pub tasks: Tasks,
+    /// How many commands can run at the same time.
+    pub commands: Semaphore,
     /// Nothing until Docker answers for the first time.
     pub overview: watch::Receiver<Option<Overview>>,
     /// Ends the open streams, which would otherwise hold up a restart.
@@ -122,6 +136,42 @@ pub fn router(panel: Arc<Panel>) -> Router {
                 .put(data::set_destination)
                 .delete(data::forget_destination),
         )
+        .route("/api/apps/{name}/terminals", post(inside::open_terminal))
+        .route(
+            "/api/apps/{name}/terminals/{id}",
+            delete(inside::close_terminal),
+        )
+        .route(
+            "/api/apps/{name}/terminals/{id}/output",
+            get(inside::terminal_output),
+        )
+        .route(
+            "/api/apps/{name}/terminals/{id}/input",
+            post(inside::terminal_input),
+        )
+        .route(
+            "/api/apps/{name}/terminals/{id}/size",
+            put(inside::terminal_size),
+        )
+        .route("/api/apps/{name}/commands", post(inside::run_command))
+        .route("/api/apps/{name}/files", get(inside::files))
+        .route("/api/apps/{name}/files/text", get(inside::file_text))
+        .route("/api/apps/{name}/files/download", get(inside::download))
+        .route(
+            "/api/apps/{name}/tasks",
+            get(inside::tasks).post(inside::create_task),
+        )
+        .route(
+            "/api/apps/{name}/tasks/{id}",
+            put(inside::change_task).delete(inside::delete_task),
+        )
+        .route("/api/apps/{name}/tasks/{id}/run", post(inside::run_task))
+        .route(
+            "/api/apps/{name}/tasks/{id}/cancel",
+            post(inside::cancel_task),
+        )
+        .route("/api/apps/{name}/tasks/{id}/runs", get(inside::task_runs))
+        .route("/api/upcoming", get(inside::upcoming))
         .route("/api/github", get(github::show).delete(github::disconnect))
         .route("/api/github/manifest", post(github::manifest))
         .route("/api/github/connect", post(github::connect))

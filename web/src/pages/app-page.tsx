@@ -9,7 +9,17 @@ import {
   RocketLaunchIcon,
   StopIcon,
 } from '@phosphor-icons/react'
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import {
+  Fragment,
+  Suspense,
+  lazy,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react'
 import { Link } from 'wouter'
 import {
   type AppDetails,
@@ -34,9 +44,14 @@ import { Panel } from '../panel'
 import { Activity } from './activity'
 import { Backups, Connect } from './app-data'
 import { Domains, Environment, Settings } from './app-settings'
+import { Files } from './files'
+import { Tasks } from './tasks'
 import { MARKS, STEPS, StateLabel, ago, headline, poseOf, running, versionOf } from '../status'
 import { day, duration, moment, useTime } from '../time'
 import { UsagePanel } from '../usage'
+
+/** Almost as large as everything else together, so it comes when it is needed. */
+const Terminal = lazy(() => import('./terminal'))
 
 type Tab =
   | 'connect'
@@ -47,6 +62,9 @@ type Tab =
   | 'domains'
   | 'environment'
   | 'activity'
+  | 'files'
+  | 'tasks'
+  | 'terminal'
   | 'settings'
 /** What is known about the past. The others show how things are now. */
 const PAST_TABS: Tab[] = ['logs', 'history', 'deploys']
@@ -54,10 +72,21 @@ const PAST_TABS: Tab[] = ['logs', 'history', 'deploys']
 /** The first one is what people come for. */
 function tabsOf(app: AppStatus | undefined): Tab[] {
   if (app && app.kind !== 'app') {
-    return ['connect', 'logs', 'history', 'backups', 'deploys', 'activity', 'settings']
+    return ['connect', 'logs', 'history', 'backups', 'deploys', 'tasks', 'terminal', 'activity', 'settings']
   }
-  const backups: Tab[] = app?.folders.length ? ['backups'] : []
-  return ['logs', 'history', ...backups, 'deploys', 'domains', 'environment', 'activity', 'settings']
+  const data: Tab[] = app?.folders.length ? ['backups', 'files'] : []
+  return [
+    'logs',
+    'history',
+    ...data,
+    'deploys',
+    'domains',
+    'environment',
+    'tasks',
+    'terminal',
+    'activity',
+    'settings',
+  ]
 }
 
 export function AppPage({ name, tab }: { name: string; tab?: string }) {
@@ -130,6 +159,13 @@ export function AppPage({ name, tab }: { name: string; tab?: string }) {
             {current === 'history' && <History app={app} />}
             {current === 'activity' && <Activity app={name} />}
             {current === 'backups' && <Backups app={app} />}
+            {current === 'files' && <Files app={app} />}
+            {current === 'tasks' && <Tasks app={app} />}
+            {current === 'terminal' && (
+              <Suspense fallback={<div aria-busy="true" />}>
+                <Terminal app={app} />
+              </Suspense>
+            )}
             {(current === 'connect' ||
               current === 'deploys' ||
               current === 'domains' ||
@@ -202,6 +238,8 @@ function Situation({ app }: { app: AppStatus }) {
         text = app.reason ?? ''
       } else if (app.backup_problem) {
         text = app.backup_problem
+      } else if (app.task_problem) {
+        text = app.task_problem
       } else if (app.last_crash) {
         text = `It recovered from a crash ${moment(app.last_crash.at)}. ${app.last_crash.reason}`
       } else {
@@ -219,7 +257,14 @@ function Situation({ app }: { app: AppStatus }) {
               Open backups
             </Link>
           )}
-          {visit(app.state === 'high_usage' || app.backup_problem ? 'ghost' : 'hot')}
+          {app.state === 'running' && !app.backup_problem && app.task_problem && (
+            <Link href={`/apps/${name}/tasks`} className="pill hot">
+              Open tasks
+            </Link>
+          )}
+          {visit(
+            app.state === 'high_usage' || app.backup_problem || app.task_problem ? 'ghost' : 'hot',
+          )}
           {deploy}
           {restart}
           {stop}

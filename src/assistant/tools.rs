@@ -108,6 +108,10 @@ const POINTS: Field = number(
 );
 const MEMORY: Field = number("memory_mb", "Memory limit, in MB. 512 is a good start.");
 const TASK: Field = number("id", "The task, from list_tasks.");
+const PLAN: &str = r#"{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"string"},"cron":{"type":"string"},"minutes":{"type":"integer"},"paused":{"type":"boolean"}},"required":["name","command","cron"]}"#;
+const PLANNED: &str = "The command runs in the shell of the container. cron has the 5 usual fields, \
+                       in UTC, so convert from the time zone of the person. minutes is how long a \
+                       run can take, 60 when left out.";
 const REPO: Field = text("repo", "The repository on GitHub, like owner/name.");
 const BRANCH: Field = or_none(text("branch", "Left out for the default branch."));
 const INSTALLATION: Field = or_none(number(
@@ -607,20 +611,30 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "list_files",
         title: "Look at the files of {name}",
-        about: "Lists a folder inside an app.",
+        about: "Lists a folder that an app keeps, or all of those folders when there is no path.",
         path: "/api/apps/{name}/files",
-        fields: &[APP, text("path", "A full path, like /app.")],
+        fields: &[
+            APP,
+            or_none(text(
+                "path",
+                "A full path inside a folder that the app keeps, like /data/my files. Write \
+                 spaces and accents as they are, and not as %20.",
+            )),
+        ],
         ..DEFAULTS
     },
     Tool {
         name: "read_file",
         title: "Read the file {path} of {name}",
-        about: "Reads a file inside an app.",
+        about: "Reads a text file in a folder that an app keeps. The beginning, if it is long.",
         warning: "What is in the file goes to the model. Passwords that Plainship knows are \
                   hidden, but it cannot know every secret that a file may have.",
-        path: "/api/apps/{name}/files/download",
+        path: "/api/apps/{name}/files/text",
         level: Level::Confirm,
-        fields: &[APP, text("path", "A full path, like /app/config.json.")],
+        fields: &[
+            APP,
+            text("path", "A full path, written like in list_files."),
+        ],
         ..DEFAULTS
     },
     Tool {
@@ -647,15 +661,7 @@ pub static TOOLS: &[Tool] = &[
         method: Method::POST,
         path: "/api/apps/{name}/tasks",
         level: Level::Confirm,
-        fields: &[
-            APP,
-            field(
-                "task",
-                Kind::Other(r#"{"type":"object"}"#),
-                "The task, with the same fields as in list_tasks except its id and its runs.",
-                true,
-            ),
-        ],
+        fields: &[APP, field("task", Kind::Other(PLAN), PLANNED, true)],
         ..DEFAULTS
     },
     Tool {
@@ -666,16 +672,7 @@ pub static TOOLS: &[Tool] = &[
         method: Method::PUT,
         path: "/api/apps/{name}/tasks/{id}",
         level: Level::Confirm,
-        fields: &[
-            APP,
-            TASK,
-            field(
-                "task",
-                Kind::Other(r#"{"type":"object"}"#),
-                "The task, with the same fields as in list_tasks except its id and its runs.",
-                true,
-            ),
-        ],
+        fields: &[APP, TASK, field("task", Kind::Other(PLAN), PLANNED, true)],
         ..DEFAULTS
     },
     Tool {
@@ -686,6 +683,16 @@ pub static TOOLS: &[Tool] = &[
         method: Method::POST,
         path: "/api/apps/{name}/tasks/{id}/run",
         level: Level::Confirm,
+        fields: &[APP, TASK],
+        ..DEFAULTS
+    },
+    Tool {
+        name: "cancel_task",
+        title: "Stop the current run of a task of {name}",
+        about: "Stops a scheduled command that is running now. Its schedule stays.",
+        method: Method::POST,
+        path: "/api/apps/{name}/tasks/{id}/cancel",
+        level: Level::Change,
         fields: &[APP, TASK],
         ..DEFAULTS
     },
@@ -1232,20 +1239,10 @@ mod tests {
     ];
 
     /// Routes that other parts of 1.1.0 bring.
-    const COMING: [&str; 21] = [
-        "GET /api/activity",
+    const COMING: [&str; 10] = [
         "GET /api/catalog",
         "POST /api/catalog/{id}",
         "PUT /api/apps/{name}/domains/{domain}",
-        "POST /api/apps/{name}/commands",
-        "GET /api/apps/{name}/files",
-        "GET /api/apps/{name}/files/download",
-        "GET /api/apps/{name}/tasks",
-        "POST /api/apps/{name}/tasks",
-        "PUT /api/apps/{name}/tasks/{id}",
-        "DELETE /api/apps/{name}/tasks/{id}",
-        "POST /api/apps/{name}/tasks/{id}/run",
-        "GET /api/apps/{name}/tasks/{id}/runs",
         "GET /api/disk",
         "POST /api/disk/clean",
         "GET /api/upgrade",
@@ -1253,7 +1250,6 @@ mod tests {
         "GET /api/panel/backup",
         "POST /api/panel/backup/run",
         "GET /api/sessions",
-        "GET /api/two-factor",
     ];
 
     /// Reads the private routes from the source, because a router cannot list

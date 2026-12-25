@@ -56,6 +56,8 @@ export interface AppStatus {
   /** The folders that outlive its versions. */
   folders: string[]
   backup_problem: string | null
+  /** Which of its tasks failed the last time, and why. */
+  task_problem: string | null
   created_at: number
 }
 
@@ -171,6 +173,45 @@ export interface Destination {
   secret_key: string | null
 }
 
+export interface FileEntry {
+  name: string
+  /** Ready to be part of an address, because a name can be anything. */
+  path: string
+  kind: 'folder' | 'file' | 'link' | 'other'
+  size: number
+  modified_at: number
+}
+
+export interface TaskPlan {
+  name: string
+  command: string
+  /** The five fields of cron, in UTC. */
+  cron: string
+  /** How long a run can take. */
+  minutes: number
+  paused: boolean
+}
+
+export interface TaskRun {
+  id: number
+  scheduled: boolean
+  status: 'active' | 'succeeded' | 'failed' | 'canceled' | 'skipped'
+  /** How many times in a row it was skipped for the same reason. */
+  times: number
+  exit_code: number | null
+  output: string
+  truncated: boolean
+  error: string | null
+  started_at: number
+  finished_at: number | null
+}
+
+export interface Task extends TaskPlan {
+  id: number
+  next_at: number
+  last: TaskRun | null
+}
+
 export interface Variable {
   key: string
   value: string
@@ -206,7 +247,7 @@ export interface Mail {
 export interface Alerts {
   email: Mail | null
   webhook: string | null
-  rules: { crashes: boolean; deploys: boolean; usage: boolean; backups: boolean }
+  rules: { crashes: boolean; deploys: boolean; usage: boolean; backups: boolean; tasks: boolean }
   thresholds: { cpu: number; memory: number; disk: number }
 }
 
@@ -377,5 +418,36 @@ export const api = {
   testAlerts: () => request<void>('POST', '/alerts/test'),
   retention: () => request<Retention & { size: number }>('GET', '/retention'),
   setRetention: (retention: Retention) => request<void>('PUT', '/retention', retention),
+  openTerminal: (name: string, columns: number, rows: number) =>
+    request<{ id: string }>('POST', app(name, '/terminals'), { columns, rows }),
+  terminalUrl: (name: string, id: string) => `/api${app(name, `/terminals/${id}`)}`,
+  typeInTerminal: (name: string, id: string, number: number, text: string) =>
+    request<void>('POST', app(name, `/terminals/${id}/input`), { number, text }),
+  resizeTerminal: (name: string, id: string, columns: number, rows: number) =>
+    request<void>('PUT', app(name, `/terminals/${id}/size`), { columns, rows }),
+  /** The folders themselves without a path. */
+  files: (name: string, path: string | null) =>
+    request<{ entries: FileEntry[]; truncated: boolean }>(
+      'GET',
+      app(name, path === null ? '/files' : `/files?path=${path}`),
+    ),
+  fileText: (name: string, path: string) =>
+    request<{ text: string | null; size: number; truncated: boolean }>(
+      'GET',
+      app(name, `/files/text?path=${path}`),
+    ),
+  downloadUrl: (name: string, path: string) =>
+    `/api${app(name, `/files/download?path=${path}`)}`,
+  tasks: (name: string) => request<Task[]>('GET', app(name, '/tasks')),
+  createTask: (name: string, plan: TaskPlan) => request<Task>('POST', app(name, '/tasks'), plan),
+  changeTask: (name: string, id: number, plan: TaskPlan) =>
+    request<void>('PUT', app(name, `/tasks/${id}`), plan),
+  removeTask: (name: string, id: number) => request<void>('DELETE', app(name, `/tasks/${id}`)),
+  runTask: (name: string, id: number) => request<void>('POST', app(name, `/tasks/${id}/run`)),
+  cancelTask: (name: string, id: number) => request<void>('POST', app(name, `/tasks/${id}/cancel`)),
+  taskRuns: (name: string, id: number) =>
+    request<TaskRun[]>('GET', app(name, `/tasks/${id}/runs`)),
+  /** The next times of a schedule. */
+  upcoming: (cron: string) => request<number[]>('GET', `/upcoming?${params({ cron })}`),
   deployLogUrl: (name: string, id: number) => `/api${app(name, `/deploys/${id}/log`)}`,
 }

@@ -1,0 +1,36 @@
+/* Only one of them has a hint, which must not stretch the others. */
+.task-when {
+  align-items: start;
+}
+
+/* A list makes all of its pills light. */
+.list .card .pill.dark {
+  background: var(--selected);
+}
+
+.task-details {
+  display: grid;
+  flex: 0 0 100% !important;
+  gap: 14px;
+  padding: 4px 8px 8px 0;
+}
+
+.task-details .content,
+.runs .content {
+  max-height: 40vh;
+  background: var(--bg);
+}
+
+.runs {
+  display: grid;
+  gap: 14px;
+
+  & li {
+    display: grid;
+    gap: 6px;
+  }
+
+  & summary {
+    margin: 2px 0 6px;
+  }
+}

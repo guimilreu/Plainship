@@ -34,11 +34,12 @@ export const STEPS: Record<Step, string> = {
 }
 
 /** Someone should look at it. */
-export const needsAttention = ({ state, backup_problem }: AppStatus) =>
+export const needsAttention = ({ state, backup_problem, task_problem }: AppStatus) =>
   state === 'crashed' ||
   state === 'deploy_failed' ||
   state === 'high_usage' ||
-  backup_problem !== null
+  backup_problem !== null ||
+  task_problem !== null
 
 /** Its first version never worked, so there is nothing running. */
 export const neverLaunched = (app: AppStatus) => app.state === 'deploy_failed' && !app.up
@@ -50,6 +51,7 @@ export const poseOf = (app: AppStatus): Pose =>
 export function headline(app: AppStatus): string {
   if (neverLaunched(app)) return `${app.name} did not launch`
   if (app.state === 'running' && app.backup_problem) return `${app.name} has no good backup`
+  if (app.state === 'running' && app.task_problem) return `A task of ${app.name} failed`
   if (app.state === 'deploying' && app.deploy?.kind === 'restore') return `Restoring ${app.name}`
   return {
     running: `${app.name} is running`,
