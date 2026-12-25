@@ -302,6 +302,8 @@ impl Engine {
             .await
         {
             Ok(details) => Ok(details.id),
+            // While Docker removes an image, it describes one without layers.
+            Err(DockerError::JsonDataError { .. }) => Ok(None),
             Err(err) if is_missing(&err) => Ok(None),
             Err(err) => Err(err.into()),
         }
@@ -1353,5 +1355,27 @@ mod tests {
         assert_eq!(line("2026-12-24T17:28:00.5Z\n").text, "");
         assert_eq!(line("no time here").text, "no time here");
         assert_eq!(line("").text, "");
+    }
+
+    /// What Docker 29 answers about an image while it removes it.
+    #[tokio::test]
+    async fn an_image_that_is_leaving_is_not_here() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await.unwrap();
+            let body = r#"{"Id":"sha256:5f10","Config":{},"RootFS":{}}"#;
+            let length = body.len();
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {length}\r\n\r\n{body}"
+            );
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        });
+        let mut engine = Engine::unreachable();
+        engine.docker = Docker::connect_with_http(&url, 5, bollard::API_DEFAULT_VERSION).unwrap();
+        assert_eq!(engine.image_id("nginx:1").await.unwrap(), None);
     }
 }
