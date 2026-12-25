@@ -25,7 +25,7 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
@@ -82,11 +82,11 @@ jobs:
       fail-fast: false
       matrix:
         # Every release that can be upgraded from.
-        before: [0.5.0, 0.9.0, 1.0.0, 1.0.1]
+        before: [0.5.0, 0.9.0, 1.0.0, 1.0.1, 1.0.2]
         runner: [ubuntu-latest]
         arch: [x86_64]
         include:
-          - before: 1.0.1
+          - before: 1.0.2
             runner: ubuntu-24.04-arm
             arch: aarch64
     steps:
@@ -119,6 +119,9 @@ jobs:
       # A tag like v2.0.0-beta.1 must not become the version that people install.
       - run: |
           case "$GITHUB_REF_NAME" in *-*) prerelease=--prerelease ;; esac
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes ${prerelease:-} plainship-*.tar.gz SHA256SUMS install.sh
+          # The panel shows them before it upgrades.
+          notes=$(awk -v title="## ${GITHUB_REF_NAME#v}" '$0 == title { found = 1; next } /^## / { found = 0 } found' CHANGELOG.md)
+          [ -n "$notes" ]
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes "$notes" ${prerelease:-} plainship-*.tar.gz SHA256SUMS install.sh
         env:
           GH_TOKEN: ${{ github.token }}

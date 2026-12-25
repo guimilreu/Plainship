@@ -31,13 +31,14 @@ One server, one administrator, one web panel.
 
 Planned, in no fixed order:
 
-- **Automation:** public API, CLI, MCP server, cron jobs
+- **Automation:** public API, CLI
 - **Deploys:** Docker Compose, pull request previews, scale to zero
 - **Observability:** request metrics from the proxy, OpenTelemetry traces
-- **Data:** MySQL, MariaDB, MongoDB, more backup destinations
-- **Teams:** multiple users, access control, audit log
+- **Sources:** private images, other Git providers
+- **Data:** more backup destinations
+- **Teams:** multiple users, access control
 - **Scale:** multiple servers
-- **Catalog:** one-click templates, image vulnerability scans
+- **Security:** image vulnerability scans
 
 ## Architecture
 
@@ -62,6 +63,9 @@ flowchart LR
 - **An app with folders stops first,** because two versions must not write to the same files. If the new version does not start, the old one comes back. Databases are apps with a folder.
 - **The installer is the binary.** The script only downloads it, and an upgrade does the same and lets the new version install itself, so the steps are always the ones that the new version needs. The state is copied before, and the service tells systemd when it is ready, which is how an upgrade knows that it worked.
 - **Backups of databases are dumps, not copies of their files,** so they also restore into a newer version of PostgreSQL. All backups stream to the storage in parts, and are never written to the disk of the server first. A restore fills new volumes while the current ones are in use, so one that fails changes nothing, and one that was a mistake can be undone for three days.
+
+- **The assistant is a client of the same API.** Its tools are one table of requests to the panel's own routes, so it can do nothing that the interface cannot. The table says which ones wait for a person, and a test fails when a new route is not in it.
+- **Upgrades from the panel** go through a file that says only which version. A systemd unit that runs as root checks it again and does the rest, so the panel itself keeps running without rights.
 
 ## Security rules
 
@@ -150,12 +154,22 @@ Each milestone is a tagged release that works on its own. A milestone ships when
 - [x] No known critical or high severity vulnerability is open. The review before 0.9.0 found none that serious, its five medium findings are fixed, and no dependency had a known vulnerability on 24 December 2026.
 - [x] Every screen works with a keyboard and at 360 px wide. [`web/tests`](../web/tests/panel.spec.ts) goes through each one.
 
+### 1.1.0: Anyone can put something online
+
+- An assistant in the panel that works with the administrator's own key, and an MCP server with the same tools
+- One-click catalog, MySQL, MariaDB, MongoDB, scheduled tasks, and redirects between domains
+- Terminal and files of an app, activity, and two-factor sign-in
+- Backup of the whole panel, upgrades from the panel, and disk cleaning
+
+**Done when** a server is lost and comes back from the storage and the recovery code alone, and the assistant deletes nothing until a person agrees. Both are tests in [`tests/e2e`](../tests/e2e).
+
 ## Risks
 
 | Risk | Response |
 |---|---|
 | Builds exhaust a small server and take apps down | Builds get half of the memory and yield the CPU to the apps, and run one at a time |
 | Metrics and logs fill the disk | Logs have a hard limit of 500 MB, or what the administrator chooses, and the app that writes the most loses its lines first. Metrics have a fixed number of rows for each app |
+| Something that the assistant reads tells it to do harm | The panel, and not the model, stops every request that deletes, replaces, runs, or exposes something until a person confirms exactly that request. Known secrets are removed from what it reads |
 | `bollard` falls behind the Docker API | Keep Docker calls behind one module |
 | Scope grows faster than the product | New ideas go to "After 1.0.0" unless something else leaves 1.0.0 |
 
@@ -172,4 +186,6 @@ A dependency is added in the commit that first uses it.
 | Secrets at rest | `chacha20poly1305` | Pure Rust, from RustCrypto |
 | Builds | BuildKit without privileges, in its own container | Limits on memory and CPU, and its cache has a maximum size. It stops when nothing is being built |
 | Builds without a Dockerfile | Railpack | Nixpacks is in maintenance mode and recommends it as the replacement |
+| Two-factor codes | `sha1`, `hmac`, and `uqr` for the QR code | Authenticator apps only agree on SHA-1 |
+| Terminal | `@xterm/xterm` | What VS Code uses. It loads only when a terminal opens |
 | Web UI | React, TypeScript, Vite | Build-time only; the output is embedded in the binary |

@@ -3,7 +3,7 @@
 [![CI](https://github.com/guimilreu/Plainship/actions/workflows/ci.yml/badge.svg)](https://github.com/guimilreu/Plainship/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-Plainship is a self-hosted panel for running apps on your own server. Choose a GitHub repository or a Docker image, and Plainship builds it, runs it, gives it HTTPS, updates it on every push without downtime, and shows you what happened when it goes down. It runs your databases too, and proves that their backups work by restoring them.
+Plainship is a self-hosted panel for running apps on your own server. Choose a GitHub repository or a Docker image, and Plainship builds it, runs it, gives it HTTPS, updates it on every push without downtime, and shows you what happened when it goes down. It runs your databases too, and proves that their backups work by restoring them. If you would rather not learn any of it, ask the assistant.
 
 It is free, all of it: no paid plan, no locked features, no project limit.
 
@@ -69,23 +69,29 @@ A backup that was never restored is a hope. Plainship loads the ones of your dat
 
 ### Available now
 
+- Ask for what you want: an assistant that works with your own AI key does it, and waits for your yes before anything risky
+- Install WordPress, n8n, Nextcloud, and others in one click, with the database that they need
 - Build a GitHub repository, with its Dockerfile or without one, and deploy on every push
 - Go back to any of the last 5 versions in seconds, without building it again
 - Run any public Docker image, with limits for memory and CPU
-- Put it on your own domains, with HTTPS certificates that are issued and renewed for you
+- Put it on your own domains, with HTTPS certificates that are issued and renewed for you, and redirect one to another
 - Update it without losing a request: visitors move to the new version once it answers, and never if it does not. Apps that keep folders stop for a moment instead
 - Set environment variables, encrypted on disk
-- Run PostgreSQL and Redis, and connect an app to them in one click
+- Run PostgreSQL, MySQL, MariaDB, MongoDB, and Redis, and connect an app to them in one click
 - Keep the folders of an app between versions
 - Back up databases and folders to any S3-compatible storage, on a schedule, and restore them here or on another server
+- Bring back a lost server, with all of its apps, from its backup and a recovery code
+- Open a terminal in an app, look at its files, and run commands on a schedule
 - See what crashed and why, such as running out of memory, while Plainship starts it again
 - Chart CPU, memory, disk, and network for the server and each app, for up to 30 days
 - Follow logs live, and search the ones from last week, even after their container is gone
-- Hear about crashes, failed deploys, bad backups, and usage near a limit by email, Slack, Discord, or webhook
-- Install with one command, and upgrade with a way back
+- Protect the panel with two-factor sign-in, and see who did what
+- Connect Claude and other assistants through MCP
+- Hear about crashes, failed deploys, failed tasks, bad backups, and usage near a limit by email, Slack, Discord, or webhook
+- Install with one command, and upgrade from the panel with a way back
 - Dark mode, phones, keyboards, and screen readers
 
-An API, a CLI, an MCP server, Docker Compose, teams, and multiple servers come [after 1.0.0](docs/PLAN.md#after-100).
+An API, a CLI, Docker Compose, teams, and multiple servers [come later](docs/PLAN.md#after-100).
 
 ## How it compares with Easypanel
 
@@ -99,8 +105,8 @@ An API, a CLI, an MCP server, Docker Compose, teams, and multiple servers come [
 | Notifications | Paid plans | Included |
 | Database backups | Paid plans | Included, and tested by restoring them |
 | Multiple users | Paid plans | Planned after 1.0.0, free |
-| One-click templates | More than 890, free | Planned after 1.0.0 |
-| API, CLI, and MCP | Available, free | Planned after 1.0.0 |
+| One-click templates | More than 890, free | 22, free |
+| API, CLI, and MCP | Available, free | MCP. The others are planned |
 | Containers | Docker Swarm | Plain Docker |
 
 Easypanel details come from its [pricing page](https://easypanel.io/pricing) and [documentation](https://easypanel.io/docs) in December 2026. If something changed, please open an issue.
@@ -155,8 +161,9 @@ Each milestone is a release that is useful on its own. It ships when it is demon
 | 0.5.0 | **Keep data safe:** databases, volumes, backups, restore | **Released** |
 | 0.9.0 | **Release candidate:** installer, upgrades, documentation, security review | **Released** |
 | 1.0.0 | **Stable:** no new features, only [proof](docs/PLAN.md#100) of what it promises | **Released** |
+| 1.1.0 | **For anyone:** assistant, ready-made apps, more databases, recovery of a whole server | **Released** |
 
-There are no dates. The [plan](docs/PLAN.md#road-to-100) says exactly what "done" means for each release.
+The [changelog](CHANGELOG.md) has what changed in each one. There are no dates. The [plan](docs/PLAN.md#road-to-100) says exactly what "done" means for each release.
 
 ## Development
 
