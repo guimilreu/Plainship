@@ -184,16 +184,31 @@ async fn describe_visitor(mut request: Request, next: Next) -> Response {
     response
 }
 
+/// Who asks for something. The assistant and MCP clients use the same routes as
+/// a person, through requests that the panel makes to itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "the assistant and MCP come next")]
+pub enum Actor {
+    Person,
+    Assistant,
+    Mcp,
+}
+
 async fn require_session(
     State(panel): State<Arc<Panel>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response> {
+    // Extensions never come from the network, so only the panel can say this.
+    if request.extensions().get::<Actor>().is_some() {
+        return Ok(next.run(request).await);
+    }
     let signed_in = match account::token(request.headers(), request.extensions()) {
         Some(token) => panel.auth.session(token).await?.is_some(),
         None => false,
     };
     if signed_in {
+        request.extensions_mut().insert(Actor::Person);
         Ok(next.run(request).await)
     } else {
         Err(Error::Unauthorized("Sign in to continue."))
