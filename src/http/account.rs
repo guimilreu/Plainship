@@ -129,6 +129,7 @@ pub async fn panel(State(panel): State<Arc<Panel>>) -> Result<Json<Value>> {
         Some(name) => Some(Domain {
             ready: panel.apps.proxy.secured().await.contains(&name),
             name,
+            redirect_to: None,
         }),
         None => None,
     };

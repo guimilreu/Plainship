@@ -2,6 +2,7 @@
 
 pub mod data;
 mod deploy;
+pub mod install;
 mod mongo;
 mod mysql;
 
@@ -13,7 +14,7 @@ use std::{
 
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use tokio::{
     sync::{Notify, OwnedMutexGuard},
     time::timeout,
@@ -58,6 +59,12 @@ pub struct App {
     pub dockerfile: Option<String>,
     pub auto_deploy: bool,
     pub stopped: bool,
+    /// What to run instead of what the image says, as a JSON list.
+    pub command: Option<String>,
+    /// Which one of the catalog it is, while its first steps are still shown.
+    pub catalog: Option<String>,
+    /// Whether it goes away if its first version does not work.
+    pub installing: bool,
     pub created_at: i64,
 }
 
@@ -132,6 +139,8 @@ impl Deploy {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Step {
+    /// Waiting for its database to start.
+    Database,
     /// Waiting for the build of another app.
     Queued,
     Downloading,
@@ -488,18 +497,31 @@ impl Apps {
         self.repeat(guard, &app).await
     }
 
+    /// The ones that open the app come first.
     pub async fn domains(&self, app: &App) -> Result<Vec<String>> {
-        Ok(
-            sqlx::query_scalar("SELECT name FROM domains WHERE app_id = ? ORDER BY name")
-                .bind(app.id)
-                .fetch_all(&self.db)
-                .await?,
+        Ok(sqlx::query_scalar(
+            "SELECT name FROM domains WHERE app_id = ? ORDER BY redirect_to IS NOT NULL, name",
         )
+        .bind(app.id)
+        .fetch_all(&self.db)
+        .await?)
+    }
+
+    /// Where the domains that only redirect send their visitors.
+    pub async fn redirects(&self, app: &App) -> Result<HashMap<String, String>> {
+        let redirects: Vec<(String, String)> = sqlx::query_as(
+            "SELECT name, redirect_to FROM domains WHERE app_id = ? AND redirect_to IS NOT NULL",
+        )
+        .bind(app.id)
+        .fetch_all(&self.db)
+        .await?;
+        Ok(redirects.into_iter().collect())
     }
 
     pub async fn all_domains(&self) -> Result<HashMap<i64, Vec<String>>> {
         let rows: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT app_id, name FROM domains WHERE app_id IS NOT NULL ORDER BY name",
+            "SELECT app_id, name FROM domains WHERE app_id IS NOT NULL
+             ORDER BY redirect_to IS NOT NULL, name",
         )
         .fetch_all(&self.db)
         .await?;
@@ -510,7 +532,13 @@ impl Apps {
         Ok(domains)
     }
 
-    pub async fn add_domain(&self, app: &App, domain: &str) -> Result<()> {
+    /// Adds a domain that opens the app, or sends its visitors to another one.
+    pub async fn add_domain(
+        &self,
+        app: &App,
+        domain: &str,
+        redirect_to: Option<&str>,
+    ) -> Result<()> {
         refuse_database(app)?;
         let domain = normalize_domain(domain)?;
         let current = self.current_deploys().await?.remove(&app.id);
@@ -523,7 +551,39 @@ impl Apps {
                 .execute(&self.db)
                 .await?;
         }
-        self.insert_domain(Some(app.id), &domain).await?;
+        let mut tx = self.db.begin().await?;
+        insert_domain(&mut tx, Some(app.id), &domain).await?;
+        if let Some(target) = redirect_to {
+            point(&mut tx, app, &domain, &normalize_domain(target)?).await?;
+        }
+        tx.commit().await?;
+        self.changed.notify_one();
+        self.proxy.sync().await
+    }
+
+    /// Makes a domain send its visitors to another one of the same app, or open
+    /// the app again.
+    pub async fn redirect_domain(
+        &self,
+        app: &App,
+        domain: &str,
+        target: Option<&str>,
+    ) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        if let Some(target) = target {
+            point(&mut tx, app, domain, &normalize_domain(target)?).await?;
+        } else {
+            let changed =
+                sqlx::query("UPDATE domains SET redirect_to = NULL WHERE name = ? AND app_id = ?")
+                    .bind(domain)
+                    .bind(app.id)
+                    .execute(&mut *tx)
+                    .await?;
+            if changed.rows_affected() == 0 {
+                return Err(no_domain(app, domain));
+            }
+        }
+        tx.commit().await?;
         self.changed.notify_one();
         self.proxy.sync().await
     }
@@ -551,7 +611,7 @@ impl Apps {
         let domain = domain.map(normalize_domain).transpose()?;
         if self.panel_domain().await? != domain {
             if let Some(domain) = &domain {
-                self.insert_domain(None, domain).await?;
+                insert_domain(&mut *self.db.acquire().await?, None, domain).await?;
             }
             sqlx::query("DELETE FROM domains WHERE app_id IS NULL AND name IS NOT ?")
                 .bind(&domain)
@@ -568,20 +628,6 @@ impl Apps {
             })?;
         }
         synced
-    }
-
-    async fn insert_domain(&self, app_id: Option<i64>, domain: &str) -> Result<()> {
-        let inserted = sqlx::query(
-            "INSERT INTO domains (name, app_id) VALUES (?, ?) ON CONFLICT (name) DO NOTHING",
-        )
-        .bind(domain)
-        .bind(app_id)
-        .execute(&self.db)
-        .await?;
-        if inserted.rows_affected() == 0 {
-            return Err(Error::Conflict(format!("{domain} is already in use here.")));
-        }
-        Ok(())
     }
 
     /// Cleans up after a panel that stopped in the middle of something. Only
@@ -819,7 +865,7 @@ impl Apps {
 }
 
 impl Settings {
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         valid_memory(self.memory_mb)?;
         if self
             .cpu_millis
@@ -856,7 +902,7 @@ fn valid_memory(memory_mb: i64) -> Result<()> {
     }
 }
 
-fn validate_env(variables: &[Variable]) -> Result<()> {
+pub fn validate_env(variables: &[Variable]) -> Result<()> {
     if variables.len() > MAX_ENV {
         return Err(Error::Invalid(format!(
             "An app can have up to {MAX_ENV} variables."
@@ -903,6 +949,59 @@ fn normalize_path(path: &str) -> Result<String> {
             "\"{path}\" is not a path inside the repository."
         )))
     }
+}
+
+async fn insert_domain(db: &mut SqliteConnection, app_id: Option<i64>, domain: &str) -> Result<()> {
+    let inserted = sqlx::query(
+        "INSERT INTO domains (name, app_id) VALUES (?, ?) ON CONFLICT (name) DO NOTHING",
+    )
+    .bind(domain)
+    .bind(app_id)
+    .execute(db)
+    .await?;
+    if inserted.rows_affected() == 0 {
+        return Err(Error::Conflict(format!("{domain} is already in use here.")));
+    }
+    Ok(())
+}
+
+/// Makes a domain redirect to another one, which then opens the app itself.
+/// Whatever led to the first one goes straight to the other, so there is never
+/// a redirect to a redirect.
+async fn point(db: &mut SqliteConnection, app: &App, domain: &str, target: &str) -> Result<()> {
+    if domain == target {
+        return Err(Error::Invalid(
+            "A domain cannot redirect to itself.".to_owned(),
+        ));
+    }
+    let found = sqlx::query("UPDATE domains SET redirect_to = NULL WHERE name = ? AND app_id = ?")
+        .bind(target)
+        .bind(app.id)
+        .execute(&mut *db)
+        .await?;
+    if found.rows_affected() == 0 {
+        return Err(no_domain(app, target));
+    }
+    sqlx::query("UPDATE domains SET redirect_to = ? WHERE redirect_to = ? AND app_id = ?")
+        .bind(target)
+        .bind(domain)
+        .bind(app.id)
+        .execute(&mut *db)
+        .await?;
+    let changed = sqlx::query("UPDATE domains SET redirect_to = ? WHERE name = ? AND app_id = ?")
+        .bind(target)
+        .bind(domain)
+        .bind(app.id)
+        .execute(&mut *db)
+        .await?;
+    if changed.rows_affected() == 0 {
+        return Err(no_domain(app, domain));
+    }
+    Ok(())
+}
+
+fn no_domain(app: &App, domain: &str) -> Error {
+    Error::NotFound(format!("{domain} is not a domain of {}.", app.name))
 }
 
 /// Reports what did not work, unless trying everything again can help.
@@ -954,7 +1053,7 @@ pub fn crash_reason(exit_code: i64, out_of_memory: bool, memory_mb: i64) -> Stri
 
 /// The name becomes part of container names and domains, so it follows the
 /// stricter rules of the two.
-fn valid_name(name: &str) -> Result<()> {
+pub fn valid_name(name: &str) -> Result<()> {
     let valid = (1..=32).contains(&name.len())
         && name.starts_with(|c: char| c.is_ascii_lowercase())
         && !name.ends_with('-')
@@ -973,7 +1072,7 @@ fn valid_name(name: &str) -> Result<()> {
 }
 
 /// Adds the default tag. Without one, Docker would download every tag.
-fn normalize_image(image: &str) -> Result<String> {
+pub fn normalize_image(image: &str) -> Result<String> {
     let image = image.trim();
     let valid = !image.is_empty()
         && image.len() <= 255
@@ -1018,6 +1117,74 @@ mod tests {
         ] {
             assert!(valid_name(name).is_err(), "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn redirects_never_lead_to_each_other() {
+        let dir = std::env::temp_dir().join(format!("plainship-domains-{}", std::process::id()));
+        let db = crate::db::open(&dir).await.unwrap();
+        let app = |name: &'static str| {
+            sqlx::query_as::<_, App>(
+                "INSERT INTO apps (name, image, memory_mb, created_at)
+                 VALUES (?, 'nginx:1', 64, 0) RETURNING *",
+            )
+            .bind(name)
+            .fetch_one(&db)
+        };
+        let (shop, other) = (app("shop").await.unwrap(), app("other").await.unwrap());
+        let mut tx = db.begin().await.unwrap();
+        for domain in ["a.com", "www.a.com", "old.com"] {
+            insert_domain(&mut tx, Some(shop.id), domain).await.unwrap();
+        }
+        insert_domain(&mut tx, Some(other.id), "b.com")
+            .await
+            .unwrap();
+        let taken = insert_domain(&mut tx, Some(other.id), "a.com").await;
+        assert!(matches!(taken, Err(Error::Conflict(_))));
+
+        point(&mut tx, &shop, "www.a.com", "a.com").await.unwrap();
+        point(&mut tx, &shop, "old.com", "a.com").await.unwrap();
+        // The opposite of what there was, so everything follows.
+        point(&mut tx, &shop, "a.com", "www.a.com").await.unwrap();
+        tx.commit().await.unwrap();
+        let redirects = async || -> Vec<(String, Option<String>)> {
+            sqlx::query_as("SELECT name, redirect_to FROM domains WHERE app_id = ? ORDER BY name")
+                .bind(shop.id)
+                .fetch_all(&db)
+                .await
+                .unwrap()
+        };
+        let main = || Some("www.a.com".to_owned());
+        assert_eq!(
+            redirects().await,
+            [
+                ("a.com".into(), main()),
+                ("old.com".into(), main()),
+                ("www.a.com".into(), None)
+            ]
+        );
+
+        for (domain, target) in [
+            ("a.com", "a.com"),
+            ("a.com", "b.com"),
+            ("b.com", "a.com"),
+            ("a.com", "nothing.com"),
+        ] {
+            let mut tx = db.begin().await.unwrap();
+            let refused = point(&mut tx, &shop, domain, target).await;
+            assert!(refused.is_err(), "{domain} to {target}");
+        }
+
+        // Without their target they open the app.
+        sqlx::query("DELETE FROM domains WHERE name = 'www.a.com'")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            redirects().await,
+            [("a.com".into(), None), ("old.com".into(), None)]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

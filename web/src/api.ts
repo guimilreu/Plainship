@@ -1,5 +1,5 @@
 export type State = 'running' | 'high_usage' | 'deploying' | 'deploy_failed' | 'crashed' | 'stopped'
-export type Step = 'queued' | 'downloading' | 'building' | 'restoring' | 'starting' | 'checking'
+export type Step = 'database' | 'queued' | 'downloading' | 'building' | 'restoring' | 'starting' | 'checking'
 
 /** Databases are apps that Plainship takes care of. */
 export type Kind = 'app' | 'postgres' | 'mysql' | 'mariadb' | 'mongodb' | 'redis'
@@ -58,6 +58,8 @@ export interface AppStatus {
   backup_problem: string | null
   /** Which of its tasks failed the last time, and why. */
   task_problem: string | null
+  /** Which one of the catalog it is, while its first steps are still shown. */
+  catalog: string | null
   created_at: number
 }
 
@@ -105,6 +107,44 @@ export interface Domain {
   name: string
   /** Whether it has a certificate, which means that it works. */
   ready: boolean
+  /** Where it sends its visitors, when it does not open the app. */
+  redirect_to: string | null
+}
+
+/** An app of the catalog. */
+export interface Offer {
+  id: string
+  name: string
+  category: string
+  description: string
+  url: string
+  image: string
+  memory_mb: number
+  database: { kind: Kind; memory_mb: number } | null
+  questions: { key: string; label: string; hint: string; kind: 'email' }[]
+  /** Where to begin, when it is not the first page. */
+  open: string | null
+  /** The first user, written here or in a variable. */
+  login: {
+    user: string | null
+    user_in: string | null
+    password: string | null
+    password_in: string | null
+  } | null
+  after: string[]
+  needs_domain: boolean
+  /** The variables that have to change together with the domain. */
+  address_in: string[]
+}
+
+export interface Installation {
+  status: 'active' | 'succeeded' | 'failed'
+  step: Step | null
+  /** What the database is doing, while the app waits for it. */
+  database_step: Step | null
+  error: string | null
+  /** What it printed before it failed. */
+  log: string[]
 }
 
 export interface AppDetails {
@@ -467,10 +507,18 @@ export const api = {
   disk: () => request<DiskReport>('GET', '/disk'),
   cleanDisk: () =>
     request<{ freed: number; skipped: string[]; report: DiskReport }>('POST', '/disk/clean'),
-  addDomain: (name: string, domain: string) =>
-    request<void>('POST', app(name, '/domains'), { domain }),
+  addDomain: (name: string, domain: string, redirect_to: string | null = null) =>
+    request<void>('POST', app(name, '/domains'), { domain, redirect_to }),
+  redirectDomain: (name: string, domain: string, redirect_to: string | null) =>
+    request<void>('PUT', app(name, `/domains/${encodeURIComponent(domain)}`), { redirect_to }),
   removeDomain: (name: string, domain: string) =>
     request<void>('DELETE', app(name, `/domains/${encodeURIComponent(domain)}`)),
+  catalog: () => request<Offer[]>('GET', '/catalog'),
+  install: (id: string, name: string, domain: string, values: Record<string, string>) =>
+    request<void>('POST', `/catalog/${encodeURIComponent(id)}`, { name, domain, values }),
+  installation: (name: string) =>
+    request<Installation>('GET', `/catalog/installs/${encodeURIComponent(name)}`),
+  dismissSteps: (name: string) => request<void>('DELETE', app(name, '/steps')),
   panel: () => request<PanelInfo>('GET', '/panel'),
   setPanelDomain: (domain: string | null) => request<void>('PUT', '/panel/domain', { domain }),
   deploy: (name: string, image?: string) => request<void>('POST', app(name, '/deploy'), { image }),

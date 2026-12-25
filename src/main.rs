@@ -6,6 +6,7 @@ mod assistant;
 mod auth;
 mod backups;
 mod builder;
+mod catalog;
 mod cron;
 mod db;
 mod disk;
@@ -56,6 +57,7 @@ use crate::{
     assistant::Assistant,
     auth::Auth,
     backups::Backups,
+    catalog::Catalog,
     disk::Disk,
     docker::Engine,
     files::Files,
@@ -299,6 +301,12 @@ async fn serve(options: Options) -> io::Result<()> {
     tokio::spawn(recovery.clone().watch());
     tokio::spawn(upgrades.clone().watch());
 
+    let catalog = Catalog::new(apps.clone(), logs.clone(), monitor.clone());
+    // Before anyone can start another one.
+    let unfinished = apps.unfinished_installs().await;
+    let unfinished = unfinished.map_err(io::Error::other)?;
+    tokio::spawn(catalog.clone().clean_up(unfinished));
+
     let closing = CancellationToken::new();
     let assistant = Assistant::open(
         assistant_db,
@@ -326,6 +334,7 @@ async fn serve(options: Options) -> io::Result<()> {
         recovery,
         upgrades,
         disk,
+        catalog,
         overview,
         closing: closing.clone(),
     });

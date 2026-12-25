@@ -54,7 +54,7 @@ impl Kind {
         }
     }
 
-    fn versions(self) -> &'static [&'static str] {
+    pub fn versions(self) -> &'static [&'static str] {
         match self {
             Self::App => &[],
             Self::Postgres => &["18", "17", "16", "15", "14"],
@@ -235,7 +235,7 @@ impl Apps {
         Ok(app)
     }
 
-    fn new_volume(&self, app: &App) -> Result<String> {
+    pub(super) fn new_volume(&self, app: &App) -> Result<String> {
         Ok(self.engine.volume_name(&app.name, &auth::token()?[..8]))
     }
 
@@ -1193,7 +1193,7 @@ fn whole_tar(
     ))
 }
 
-fn normalize_folders(paths: &[String]) -> Result<Vec<String>> {
+pub fn normalize_folders(paths: &[String]) -> Result<Vec<String>> {
     if paths.len() > MAX_FOLDERS {
         return Err(Error::Invalid(format!(
             "An app can keep up to {MAX_FOLDERS} folders."

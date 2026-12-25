@@ -1,4 +1,4 @@
-import { RocketLaunchIcon } from '@phosphor-icons/react'
+import { RocketLaunchIcon, SquaresFourIcon } from '@phosphor-icons/react'
 import { type FormEvent, useCallback, useEffect, useState } from 'react'
 import { Link } from 'wouter'
 import { type Repository, api } from '../api'
@@ -180,6 +180,10 @@ export function NewApp() {
             </Link>
             {kind !== 'database' && <button className="pill hot">Continue</button>}
           </div>
+          <Link href="/catalog" className="pill ghost">
+            <SquaresFourIcon weight="fill" />
+            Or choose a ready-made app
+          </Link>
         </form>
       )}
       {stage === 'name' && (

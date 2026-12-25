@@ -1,4 +1,4 @@
-import { PlusIcon } from '@phosphor-icons/react'
+import { PlusIcon, SquaresFourIcon } from '@phosphor-icons/react'
 import { Link } from 'wouter'
 import type { AppStatus, Overview } from '../api'
 import { useLive, useTitle } from '../hooks'
@@ -102,8 +102,14 @@ function Summary({ overview, isMoving }: { overview: Overview; isMoving: boolean
     return (
       <Panel pose="parked">
         <h1 data-clear>Launch your first app</h1>
-        <p data-clear>Choose a repository or a Docker image, and Plainship keeps it running.</p>
+        <p data-clear>
+          Choose something ready-made, or bring your own code, and Plainship keeps it running.
+        </p>
         <div className="row">
+          <Link href="/catalog" className="pill ghost">
+            <SquaresFourIcon weight="fill" />
+            Ready-made apps
+          </Link>
           <Link href="/new" className="pill hot">
             <PlusIcon weight="bold" />
             New app

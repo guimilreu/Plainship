@@ -1,9 +1,9 @@
 import { ArrowSquareOutIcon, PlusIcon, TrashIcon } from '@phosphor-icons/react'
 import { type ChangeEvent, type ClipboardEvent, type FormEvent, useEffect, useState } from 'react'
 import { useLocation } from 'wouter'
-import { type AppDetails, type AppStatus, type Source, type Variable, api } from '../api'
+import { type AppDetails, type AppStatus, type Domain, type Source, type Variable, api } from '../api'
 import { DATABASES } from '../databases'
-import { toDomain } from '../domain'
+import { counterpart, toDomain } from '../domain'
 import { parseEnv } from '../env'
 import { Confirm, ErrorText, Field, verbatim } from '../form'
 import { useAction } from '../hooks'
@@ -39,48 +39,91 @@ export function Domains({ app, details, refresh }: Props) {
     if (await run(() => api.addDomain(app.name, toDomain(domain)))) setDomain('')
     refresh()
   }
-  const remove = async (name: string) => {
-    await run(() => api.removeDomain(app.name, name))
+  const change = async (action: () => Promise<void>) => {
+    await run(action)
     refresh()
+  }
+  const { domains } = details
+  const names = domains.map(({ name }) => name)
+  const describe = ({ name, ready, redirect_to }: Domain) => {
+    if (!ready) return `Waiting for its certificate. Point the DNS of ${name} to this server.`
+    return redirect_to ? `Sends its visitors to ${redirect_to}` : 'Secured with HTTPS'
   }
 
   return (
     <div className="settings">
       {details.domains.length > 0 && (
         <ul className="list">
-          {details.domains.map(({ name, ready }) => (
-            <li key={name}>
-              <div>
-                <strong>{name}</strong>
-                <small>
-                  {ready
-                    ? 'Secured with HTTPS'
-                    : `Waiting for its certificate. Point the DNS of ${name} to this server.`}
-                </small>
-              </div>
-              {ready && (
-                <a
+          {domains.map((domain) => {
+            const { name, ready, redirect_to } = domain
+            const other = redirect_to === null ? counterpart(name) : null
+            const led = domains.filter((domain) => domain.redirect_to === name)
+            return (
+              <li key={name} className="domain">
+                <div>
+                  <strong>{name}</strong>
+                  <small>{describe(domain)}</small>
+                </div>
+                {domains.length > 1 && (
+                  <select
+                    className="pill"
+                    aria-label={`What ${name} does`}
+                    value={redirect_to ?? ''}
+                    disabled={busy}
+                    onChange={({ target }) =>
+                      change(() => api.redirectDomain(app.name, name, target.value || null))
+                    }
+                  >
+                    <option value="">Opens {app.name}</option>
+                    {names
+                      .filter((target) => target !== name)
+                      .map((target) => (
+                        <option key={target} value={target}>
+                          Redirects to {target}
+                        </option>
+                      ))}
+                  </select>
+                )}
+                {ready && (
+                  <a
+                    className="pill icon"
+                    href={`https://${name}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    aria-label={`Open ${name}`}
+                    title={`Open ${name}`}
+                  >
+                    <ArrowSquareOutIcon weight="bold" />
+                  </a>
+                )}
+                <Confirm
+                  label={<TrashIcon weight="bold" />}
                   className="pill icon"
-                  href={`https://${name}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  aria-label={`Open ${name}`}
-                  title={`Open ${name}`}
-                >
-                  <ArrowSquareOutIcon weight="bold" />
-                </a>
-              )}
-              <Confirm
-                label={<TrashIcon weight="bold" />}
-                className="pill icon"
-                name={`Remove ${name}`}
-                question={`Remove ${name}? It stops opening ${app.name} at once.`}
-                yes="Yes, remove it"
-                disabled={busy}
-                onConfirm={() => remove(name)}
-              />
-            </li>
-          ))}
+                  name={`Remove ${name}`}
+                  question={
+                    led.length > 0
+                      ? `Remove ${name}? ${led.map(({ name }) => name).join(', ')} led there, and will open ${app.name} instead.`
+                      : `Remove ${name}? It stops opening ${app.name} at once.`
+                  }
+                  yes="Yes, remove it"
+                  disabled={busy}
+                  onConfirm={() => change(() => api.removeDomain(app.name, name))}
+                />
+                {other && !names.includes(other) && (
+                  <div className="offer">
+                    <small>People may also try {other}. It needs a DNS record too.</small>
+                    <button
+                      className="pill"
+                      disabled={busy}
+                      onClick={() => change(() => api.addDomain(app.name, other, name))}
+                    >
+                      Redirect {other} here
+                    </button>
+                  </div>
+                )}
+              </li>
+            )
+          })}
         </ul>
       )}
       <form className="card" onSubmit={add}>

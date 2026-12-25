@@ -28,8 +28,9 @@ use crate::{
 
 /// How long a new version must stay up before it replaces the old one.
 const SETTLE: Duration = Duration::from_secs(3);
-/// How long a new version has to start answering.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a new version has to start answering. Some need minutes on a small
+/// server, and one that crashes does not wait for this.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long the old version has to finish the requests it already received.
 const DRAIN: Duration = Duration::from_secs(10);
 /// Where an app built from code listens, unless something says otherwise.
@@ -67,6 +68,16 @@ pub(super) struct Active {
     cancel: CancellationToken,
     /// Whether it is making a version from code that a newer push replaces.
     builds: bool,
+}
+
+impl Active {
+    /// For an app that is not deploying yet, but can be canceled.
+    pub(super) fn waiting(cancel: CancellationToken) -> Self {
+        Self {
+            cancel,
+            builds: false,
+        }
+    }
 }
 
 impl Apps {
@@ -456,7 +467,9 @@ impl Apps {
                     .into_iter()
                     .map(|Variable { key, value }| format!("{key}={value}"))
                     .collect(),
-                command: data::command(app.kind, app.memory_mb),
+                command: app
+                    .own_command()
+                    .or_else(|| data::command(app.kind, app.memory_mb)),
                 folders: &folders,
             })
             .await?;

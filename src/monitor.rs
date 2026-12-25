@@ -81,6 +81,8 @@ pub struct AppStatus {
     pub task_problem: Option<String>,
     #[serde(skip)]
     pub tasks: Vec<LastResult>,
+    /// Which one of the catalog it is, while its first steps are still shown.
+    pub catalog: Option<String>,
     pub created_at: i64,
 }
 
@@ -302,6 +304,7 @@ impl Monitor {
                     last_crash: crash.cloned(),
                     deploy,
                     current,
+                    catalog: app.catalog,
                     created_at: app.created_at,
                 }
             })
@@ -357,6 +360,7 @@ impl Monitor {
                 last_crash: None,
                 deploy,
                 current,
+                catalog: None,
                 created_at: app.created_at,
             });
         }
@@ -375,7 +379,7 @@ fn state(
     crash: Option<&Crash>,
     now: i64,
 ) -> (State, Option<String>) {
-    if deploy.is_some_and(|deploy| deploy.status == "active") {
+    if app.installing || deploy.is_some_and(|deploy| deploy.status == "active") {
         return (State::Deploying, None);
     }
     let failed = deploy.filter(|deploy| {
@@ -442,6 +446,7 @@ pub fn status(id: i64, state: State, reason: Option<&str>) -> AppStatus {
         backup_problem: None,
         task_problem: None,
         tasks: Vec::new(),
+        catalog: None,
         created_at: 0,
     }
 }
@@ -469,6 +474,9 @@ mod tests {
             dockerfile: None,
             auto_deploy: true,
             stopped,
+            command: None,
+            catalog: None,
+            installing: false,
             created_at: 0,
         }
     }

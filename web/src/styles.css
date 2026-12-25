@@ -925,6 +925,39 @@ main:focus {
     padding-left: 14px;
   }
 
+  & > .domain {
+    flex-wrap: wrap;
+
+    & > div:not(.offer, .confirm) {
+      flex: 1 1 220px;
+    }
+
+    & > .offer {
+      display: flex;
+      flex: 1 0 100%;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 16px;
+      max-width: 100%;
+    }
+
+    & > select {
+      flex: 0 1 auto;
+      max-width: 100%;
+      border: 0 solid transparent;
+      /* Keeps the arrow of the browser away from the round end. */
+      border-right-width: 14px;
+      text-overflow: ellipsis;
+    }
+
+    & > .offer .pill {
+      flex: 0 1 auto;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+  }
+
   & > li > div {
     flex: 1;
   }
@@ -1296,6 +1329,10 @@ details {
     & > div {
       flex-basis: 100%;
     }
+  }
+
+  .list > .domain > select {
+    flex: 1 1 150px;
   }
 
   .deploy > .row {

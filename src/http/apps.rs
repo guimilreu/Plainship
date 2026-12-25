@@ -48,6 +48,13 @@ pub struct NewDeploy {
 #[derive(Deserialize)]
 pub struct NewDomain {
     domain: String,
+    /// Another domain of the app, when this one only leads there.
+    redirect_to: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Redirect {
+    redirect_to: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -74,6 +81,8 @@ pub struct Domain {
     pub name: String,
     /// Whether it has a certificate, which means that it works.
     pub ready: bool,
+    /// Where it sends its visitors, when it does not open the app.
+    pub redirect_to: Option<String>,
 }
 
 /// Sends the whole overview now and again every time it changes.
@@ -126,6 +135,7 @@ pub async fn show(
     } else {
         panel.apps.proxy.secured().await
     };
+    let mut redirects = panel.apps.redirects(&app).await?;
     let deploys = panel.apps.deploys(app.id).await?;
     let connection = panel.apps.connection(&app).await?;
     let folders = panel.apps.folders(app.id).await?;
@@ -155,6 +165,7 @@ pub async fn show(
             .into_iter()
             .map(|name| Domain {
                 ready: secured.contains(&name),
+                redirect_to: redirects.remove(&name),
                 name,
             })
             .collect(),
@@ -197,8 +208,20 @@ pub async fn add_domain(
     Json(new): Json<NewDomain>,
 ) -> Result<StatusCode> {
     let app = panel.apps.get(&name).await?;
-    panel.apps.add_domain(&app, &new.domain).await?;
+    let target = new.redirect_to.as_deref();
+    panel.apps.add_domain(&app, &new.domain, target).await?;
     Ok(StatusCode::CREATED)
+}
+
+pub async fn redirect_domain(
+    State(panel): State<Arc<Panel>>,
+    Path((name, domain)): Path<(String, String)>,
+    Json(new): Json<Redirect>,
+) -> Result<StatusCode> {
+    let app = panel.apps.get(&name).await?;
+    let target = new.redirect_to.as_deref();
+    panel.apps.redirect_domain(&app, &domain, target).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn remove_domain(

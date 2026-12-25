@@ -2,6 +2,7 @@
 //! default because they need one: `cargo test --test e2e -- --ignored`.
 
 mod assistant;
+mod catalog;
 mod data;
 mod databases;
 mod github;

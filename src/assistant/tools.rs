@@ -317,6 +317,15 @@ pub static TOOLS: &[Tool] = &[
         ..DEFAULTS
     },
     Tool {
+        name: "show_install",
+        title: "Look at the installation of {name}",
+        about: "Shows how far an app of the catalog is while it installs, or why it failed. After \
+                that, show_app has the rest.",
+        path: "/api/catalog/installs/{name}",
+        fields: &[APP],
+        ..DEFAULTS
+    },
+    Tool {
         name: "install_from_catalog",
         title: "Install {id} as {name}",
         about: "Installs an app of the catalog, with the databases that it needs. Leave out the \
@@ -548,7 +557,14 @@ pub static TOOLS: &[Tool] = &[
         method: Method::POST,
         path: "/api/apps/{name}/domains",
         level: Level::Confirm,
-        fields: &[APP, text("domain", "Like shop.example.com.")],
+        fields: &[
+            APP,
+            text("domain", "Like shop.example.com."),
+            or_none(text(
+                "redirect_to",
+                "Another domain of the same app that this one leads to, like for www.",
+            )),
+        ],
         ..DEFAULTS
     },
     Tool {
@@ -1236,7 +1252,7 @@ mod tests {
     use super::*;
 
     /// Routes that change something and that no tool may reach, with the reason.
-    const NEVER: [(&str, &str); 16] = [
+    const NEVER: [(&str, &str); 17] = [
         ("POST /api/sign-out", "sessions belong to people"),
         ("PUT /api/password", "decides who gets in"),
         ("POST /api/two-factor", "decides who gets in"),
@@ -1246,6 +1262,10 @@ mod tests {
         ("PUT /api/alerts", "takes a password"),
         ("PUT /api/backups", "takes a secret key"),
         ("PUT /api/panel/backup", "answers with the recovery code"),
+        (
+            "DELETE /api/apps/{name}/steps",
+            "a person says when they are done",
+        ),
         (
             "PUT /api/upgrade",
             "the person decides what leaves the server",
@@ -1259,14 +1279,6 @@ mod tests {
             "a terminal skips every question",
         ),
         ("/api/sessions", "sessions belong to people"),
-    ];
-
-    /// Routes that other parts of 1.1.0 bring.
-    const COMING: [&str; 4] = [
-        "GET /api/catalog",
-        "POST /api/catalog/{id}",
-        "PUT /api/apps/{name}/domains/{domain}",
-        "GET /api/sessions",
     ];
 
     /// Reads the private routes from the source, because a router cannot list
@@ -1315,10 +1327,7 @@ mod tests {
             );
         }
         for tool in &tools {
-            assert!(
-                routes.contains(tool) || COMING.contains(&tool.as_str()),
-                "{tool} does not exist"
-            );
+            assert!(routes.contains(tool), "{tool} does not exist");
         }
     }
 

@@ -93,6 +93,7 @@ fn sentence(method: &Method, route: &str) -> Option<&'static str> {
         ("POST", "/api/apps/{name}/tasks/{id}/cancel") => "Stopped a scheduled task of {name}",
 
         ("POST", "/api/catalog/{id}") => "Created {name} from the catalog",
+        ("DELETE", "/api/apps/{name}/steps") => "Hid the first steps of {name}",
 
         ("PUT", "/api/panel/domain") => "Changed the address of the panel",
         ("PUT", "/api/panel/backup") => "Changed the backup of the panel",

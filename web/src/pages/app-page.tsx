@@ -46,6 +46,7 @@ import { Backups, Connect } from './app-data'
 import { Domains, Environment, Settings } from './app-settings'
 import { Files } from './files'
 import { Tasks } from './tasks'
+import { FirstSteps } from './catalog'
 import { MARKS, STEPS, StateLabel, ago, headline, poseOf, running, versionOf } from '../status'
 import { day, duration, moment, useTime } from '../time'
 import { UsagePanel } from '../usage'
@@ -141,6 +142,7 @@ export function AppPage({ name, tab }: { name: string; tab?: string }) {
       </UsagePanel>
       {app && (
         <div className="below">
+          {app.catalog && at === null && app.up && <FirstSteps app={app} id={app.catalog} />}
           <nav className="tabs" aria-label={name}>
             {tabs.map((t) => (
               <Link

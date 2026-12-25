@@ -1,0 +1,494 @@
+[
+  {
+    "id": "wordpress",
+    "name": "WordPress",
+    "category": "websites",
+    "description": "A website or blog that you edit in the browser, with thousands of themes and plugins.",
+    "url": "https://wordpress.org",
+    "image": "wordpress:7.2.0-apache",
+    "port": 80,
+    "health_path": "/wp-admin/install.php",
+    "memory_mb": 512,
+    "folders": ["/var/www/html"],
+    "database": { "kind": "mariadb", "versions": ["11.8", "11.4", "11", "12"], "memory_mb": 512 },
+    "env": {
+      "WORDPRESS_DB_HOST": "{database.host}:{database.port}",
+      "WORDPRESS_DB_USER": "{database.user}",
+      "WORDPRESS_DB_PASSWORD": "{database.password}",
+      "WORDPRESS_DB_NAME": "{database.name}"
+    },
+    "after": [
+      "Open it now, choose the language, and create your user. Until you do, anyone who finds the address can.",
+      "WordPress remembers the domain where you set it up. To change it later, change it in the settings of WordPress first."
+    ]
+  },
+  {
+    "id": "ghost",
+    "name": "Ghost",
+    "category": "websites",
+    "description": "A publication with newsletters and paid memberships.",
+    "url": "https://ghost.org",
+    "image": "ghost:6.85.1-alpine",
+    "port": 2368,
+    "health_path": "/ghost/api/admin/site/",
+    "memory_mb": 512,
+    "folders": ["/var/lib/ghost/content"],
+    "database": { "kind": "mysql", "versions": ["8.4", "8.0", "8"], "memory_mb": 768 },
+    "env": {
+      "url": "{url}",
+      "database__client": "mysql",
+      "database__connection__host": "{database.host}",
+      "database__connection__port": "{database.port}",
+      "database__connection__user": "{database.user}",
+      "database__connection__password": "{database.password}",
+      "database__connection__database": "{database.name}",
+      "security__staffDeviceVerification": "false"
+    },
+    "open": "/ghost",
+    "after": [
+      "Open it now and create your account. Until you do, anyone who finds the address can.",
+      "To send newsletters and invitations, add the mail settings that Ghost describes to Environment."
+    ]
+  },
+  {
+    "id": "directus",
+    "name": "Directus",
+    "category": "websites",
+    "description": "Manage the content of websites and apps, with an API for all of it.",
+    "url": "https://directus.io",
+    "image": "directus/directus:12.8.0",
+    "port": 8055,
+    "health_path": "/server/ping",
+    "memory_mb": 512,
+    "folders": ["/directus/extensions", "/directus/uploads"],
+    "database": { "kind": "postgres", "versions": ["17", "16"], "memory_mb": 256 },
+    "env": {
+      "DB_CLIENT": "pg",
+      "DB_CONNECTION_STRING": "{database.url}",
+      "SECRET": "{secret}",
+      "PUBLIC_URL": "{url}",
+      "ADMIN_EMAIL": "{value.email}",
+      "ADMIN_PASSWORD": "{password}"
+    },
+    "questions": [
+      { "key": "email", "label": "Your email", "hint": "You sign in with it.", "kind": "email" }
+    ],
+    "login": { "user_in": "ADMIN_EMAIL", "password_in": "ADMIN_PASSWORD" },
+    "after": ["Sign in, and change the password in your profile. The one here is only for the first time."]
+  },
+  {
+    "id": "nextcloud",
+    "name": "Nextcloud",
+    "category": "files",
+    "description": "Your files, calendar, and contacts on all of your devices.",
+    "url": "https://nextcloud.com",
+    "image": "nextcloud:35.0.4-apache",
+    "port": 80,
+    "health_path": "/status.php",
+    "memory_mb": 1024,
+    "folders": ["/var/www/html"],
+    "database": { "kind": "postgres", "versions": ["17", "16"], "memory_mb": 256 },
+    "env": {
+      "POSTGRES_HOST": "{database.host}:{database.port}",
+      "POSTGRES_DB": "{database.name}",
+      "POSTGRES_USER": "{database.user}",
+      "POSTGRES_PASSWORD": "{database.password}",
+      "NEXTCLOUD_ADMIN_USER": "admin",
+      "NEXTCLOUD_ADMIN_PASSWORD": "{password}",
+      "NEXTCLOUD_TRUSTED_DOMAINS": "{domain}",
+      "OVERWRITEPROTOCOL": "https",
+      "OVERWRITECLIURL": "{url}",
+      "TRUSTED_PROXIES": "10.0.0.0/8 172.16.0.0/12 192.168.0.0/16"
+    },
+    "login": { "user": "admin", "password_in": "NEXTCLOUD_ADMIN_PASSWORD" },
+    "after": [
+      "Sign in, and change the password in your personal settings. The one here is only for the first time.",
+      "Then install the Nextcloud app on your phone and computer, and give it this address."
+    ]
+  },
+  {
+    "id": "stirling-pdf",
+    "name": "Stirling PDF",
+    "category": "files",
+    "description": "Merge, split, convert, and sign PDF files in the browser.",
+    "url": "https://stirlingpdf.com",
+    "image": "stirlingtools/stirling-pdf:3.6.3",
+    "port": 8080,
+    "health_path": "/api/v1/info/status",
+    "memory_mb": 1024,
+    "folders": ["/configs"],
+    "env": {
+      "SECURITY_ENABLELOGIN": "true",
+      "SECURITY_INITIALLOGIN_USERNAME": "admin",
+      "SECURITY_INITIALLOGIN_PASSWORD": "{password}"
+    },
+    "login": { "user": "admin", "password_in": "SECURITY_INITIALLOGIN_PASSWORD" },
+    "after": ["Sign in, and change the password in your account. The one here is only for the first time."]
+  },
+  {
+    "id": "vaultwarden",
+    "name": "Vaultwarden",
+    "category": "productivity",
+    "description": "Keep passwords safe, and use them with the Bitwarden apps.",
+    "url": "https://github.com/dani-garcia/vaultwarden",
+    "image": "vaultwarden/server:1.38.0-alpine",
+    "port": 80,
+    "health_path": "/alive",
+    "memory_mb": 128,
+    "folders": ["/data"],
+    "env": {
+      "DOMAIN": "{url}",
+      "SIGNUPS_ALLOWED": "false",
+      "ADMIN_TOKEN": "{password}"
+    },
+    "open": "/admin",
+    "login": { "password_in": "ADMIN_TOKEN" },
+    "after": [
+      "Open its administration with this password and invite your own email under Users. Nobody else can sign up.",
+      "Then create your account with that email on the main page, and use this address as the server in the Bitwarden apps.",
+      "Turn on backups. Without them, losing the server means losing your passwords."
+    ]
+  },
+  {
+    "id": "actual",
+    "name": "Actual Budget",
+    "category": "productivity",
+    "description": "Plan and follow your money, on every device.",
+    "url": "https://actualbudget.org",
+    "image": "actualbudget/actual-server:26.12.0-alpine",
+    "port": 5006,
+    "health_path": "/health",
+    "memory_mb": 256,
+    "folders": ["/data"],
+    "after": ["Open it now and choose a password. Until you do, anyone who finds the address can."]
+  },
+  {
+    "id": "memos",
+    "name": "Memos",
+    "category": "productivity",
+    "description": "Write down short notes and find them later.",
+    "url": "https://usememos.com",
+    "image": "neosmemo/memos:26.11.3",
+    "port": 5230,
+    "health_path": "/healthz/readiness",
+    "memory_mb": 128,
+    "folders": ["/var/opt/memos"],
+    "after": [
+      "Open it now and create your account. The first one is the administrator.",
+      "Then turn off registration in its settings, unless you want others to join."
+    ]
+  },
+  {
+    "id": "vikunja",
+    "name": "Vikunja",
+    "category": "productivity",
+    "description": "Tasks and projects, as lists, boards, or a calendar.",
+    "url": "https://vikunja.io",
+    "image": "vikunja/vikunja:2.9.1",
+    "port": 3456,
+    "health_path": "/api/v1/info",
+    "memory_mb": 256,
+    "database": { "kind": "postgres", "versions": ["17", "16"], "memory_mb": 256 },
+    "folders": ["/tmp"],
+    "env": {
+      "VIKUNJA_DATABASE_TYPE": "postgres",
+      "VIKUNJA_DATABASE_HOST": "{database.host}:{database.port}",
+      "VIKUNJA_DATABASE_USER": "{database.user}",
+      "VIKUNJA_DATABASE_PASSWORD": "{database.password}",
+      "VIKUNJA_DATABASE_DATABASE": "{database.name}",
+      "VIKUNJA_SERVICE_SECRET": "{secret}",
+      "VIKUNJA_FILES_BASEPATH": "/tmp",
+      "VIKUNJA_SERVICE_PUBLICURL": "{url}/",
+      "VIKUNJA_SERVICE_ENABLEREGISTRATION": "true"
+    },
+    "after": [
+      "Open it and create your account.",
+      "Then change VIKUNJA_SERVICE_ENABLEREGISTRATION to false in Environment, so that nobody else can."
+    ]
+  },
+  {
+    "id": "mealie",
+    "name": "Mealie",
+    "category": "productivity",
+    "description": "Save recipes from any website, plan meals, and make shopping lists.",
+    "url": "https://mealie.io",
+    "image": "hkotel/mealie:v3.33.0",
+    "port": 9000,
+    "health_path": "/api/app/about",
+    "memory_mb": 512,
+    "folders": ["/app/data"],
+    "env": {
+      "BASE_URL": "{url}",
+      "ALLOW_SIGNUP": "false"
+    },
+    "login": { "user": "changeme@example.com", "password": "MyPassword" },
+    "after": ["Sign in now and change the email and the password. Everyone knows the first ones."]
+  },
+  {
+    "id": "linkding",
+    "name": "Linkding",
+    "category": "productivity",
+    "description": "Save links, with tags and search.",
+    "url": "https://linkding.link",
+    "image": "sissbruecker/linkding:1.47.0-alpine",
+    "port": 9090,
+    "health_path": "/health",
+    "memory_mb": 256,
+    "folders": ["/etc/linkding/data"],
+    "env": {
+      "LD_SUPERUSER_NAME": "admin",
+      "LD_SUPERUSER_PASSWORD": "{password}",
+      "LD_CSRF_TRUSTED_ORIGINS": "{url}"
+    },
+    "login": { "user": "admin", "password_in": "LD_SUPERUSER_PASSWORD" },
+    "after": ["Sign in, and change the password in its settings. The one here is only for the first time."]
+  },
+  {
+    "id": "freshrss",
+    "name": "FreshRSS",
+    "category": "productivity",
+    "description": "Read the news of all the sites you follow in one place.",
+    "url": "https://freshrss.org",
+    "image": "freshrss/freshrss:1.31.1-alpine",
+    "port": 80,
+    "health_path": "/i/",
+    "memory_mb": 256,
+    "folders": ["/var/www/FreshRSS/data", "/var/www/FreshRSS/extensions"],
+    "env": {
+      "CRON_MIN": "7,37",
+      "BASE_URL": "{url}",
+      "ADMIN_PASSWORD": "{password}",
+      "FRESHRSS_INSTALL": "--api-enabled --base-url {url} --default-user admin --language en",
+      "FRESHRSS_USER": "--user admin --language en --password {env.ADMIN_PASSWORD}"
+    },
+    "login": { "user": "admin", "password_in": "ADMIN_PASSWORD" },
+    "after": ["Sign in, and change the password in your profile. The one here is only for the first time."]
+  },
+  {
+    "id": "campfire",
+    "name": "Campfire",
+    "category": "communication",
+    "description": "Chat rooms and direct messages for your team.",
+    "url": "https://once.com/campfire",
+    "image": "ghcr.io/basecamp/once-campfire:1.7.0",
+    "port": 80,
+    "health_path": "/up",
+    "memory_mb": 1024,
+    "folders": ["/rails/storage"],
+    "env": {
+      "SECRET_KEY_BASE": "{secret}",
+      "DISABLE_SSL": "true"
+    },
+    "after": [
+      "Open it now and create your account. The first one is the administrator.",
+      "Then invite others with the link that it gives you.",
+      "Notifications stay off until you add a pair of VAPID keys in Environment. Its project page says how to make them."
+    ]
+  },
+  {
+    "id": "listmonk",
+    "name": "Listmonk",
+    "category": "communication",
+    "description": "Send newsletters to lists of any size.",
+    "url": "https://listmonk.app",
+    "image": "listmonk/listmonk:v6.2.0",
+    "command": [
+      "sh",
+      "-c",
+      "./listmonk --install --idempotent --yes --config '' && ./listmonk --upgrade --yes --config '' && exec ./listmonk --config ''"
+    ],
+    "port": 9000,
+    "health_path": "/health",
+    "memory_mb": 256,
+    "folders": ["/listmonk/uploads"],
+    "database": { "kind": "postgres", "versions": ["17", "16"], "memory_mb": 256 },
+    "env": {
+      "LISTMONK_app__address": "0.0.0.0:9000",
+      "LISTMONK_db__host": "{database.host}",
+      "LISTMONK_db__port": "{database.port}",
+      "LISTMONK_db__user": "{database.user}",
+      "LISTMONK_db__password": "{database.password}",
+      "LISTMONK_db__database": "{database.name}",
+      "LISTMONK_db__ssl_mode": "disable",
+      "LISTMONK_ADMIN_USER": "admin",
+      "LISTMONK_ADMIN_PASSWORD": "{password}"
+    },
+    "open": "/admin",
+    "login": { "user": "admin", "password_in": "LISTMONK_ADMIN_PASSWORD" },
+    "after": [
+      "Sign in, and change the password in your profile. The one here is only for the first time.",
+      "In its settings, enter the address of this app as the root URL and /listmonk/uploads as the folder for media, and add the mail server that sends your messages."
+    ]
+  },
+  {
+    "id": "umami",
+    "name": "Umami",
+    "category": "data",
+    "description": "See how many people visit your sites, without cookies.",
+    "url": "https://umami.is",
+    "image": "umamisoftware/umami:3.5.1",
+    "port": 3000,
+    "health_path": "/api/heartbeat",
+    "memory_mb": 512,
+    "database": { "kind": "postgres", "versions": ["17", "16"], "memory_mb": 256 },
+    "env": {
+      "DATABASE_URL": "{database.url}",
+      "APP_SECRET": "{secret}"
+    },
+    "login": { "user": "admin", "password": "umami" },
+    "after": [
+      "Sign in now and change the password. Everyone knows the first one.",
+      "Then add your site, and paste the line that it gives you into the pages."
+    ]
+  },
+  {
+    "id": "matomo",
+    "name": "Matomo",
+    "category": "data",
+    "description": "Detailed statistics of your sites, with reports and goals.",
+    "url": "https://matomo.org",
+    "image": "matomo:6.0.1-apache",
+    "port": 80,
+    "health_path": "/robots.txt",
+    "memory_mb": 512,
+    "folders": ["/var/www/html"],
+    "database": { "kind": "mariadb", "versions": ["11.8", "11.4", "11", "12"], "memory_mb": 512 },
+    "env": {
+      "MATOMO_DATABASE_HOST": "{database.host}",
+      "MATOMO_DATABASE_USERNAME": "{database.user}",
+      "MATOMO_DATABASE_PASSWORD": "{database.password}",
+      "MATOMO_DATABASE_DBNAME": "{database.name}"
+    },
+    "after": [
+      "Open it now and go through its steps. Until you do, anyone who finds the address can. The database is already filled in.",
+      "Then add your site, and paste the code that it gives you into the pages."
+    ]
+  },
+  {
+    "id": "metabase",
+    "name": "Metabase",
+    "category": "data",
+    "description": "Ask questions about the data in your databases, and share the charts.",
+    "url": "https://www.metabase.com",
+    "image": "metabase/metabase:v0.66.3.3",
+    "port": 3000,
+    "health_path": "/api/health",
+    "memory_mb": 1536,
+    "database": { "kind": "postgres", "versions": ["17", "16"], "memory_mb": 256 },
+    "env": {
+      "MB_DB_TYPE": "postgres",
+      "MB_DB_HOST": "{database.host}",
+      "MB_DB_PORT": "{database.port}",
+      "MB_DB_USER": "{database.user}",
+      "MB_DB_PASS": "{database.password}",
+      "MB_DB_DBNAME": "{database.name}",
+      "MB_ENCRYPTION_SECRET_KEY": "{secret}"
+    },
+    "after": [
+      "Open it now and create your account. Until you do, anyone who finds the address can.",
+      "To look at a database of this server, use what its Connect page says."
+    ]
+  },
+  {
+    "id": "nocodb",
+    "name": "NocoDB",
+    "category": "data",
+    "description": "Tables that work like a spreadsheet, with forms and an API.",
+    "url": "https://nocodb.com",
+    "image": "nocodb/nocodb:2026.12.0",
+    "port": 8080,
+    "health_path": "/api/v1/health",
+    "memory_mb": 1024,
+    "folders": ["/usr/app/data"],
+    "env": {
+      "NC_ADMIN_EMAIL": "{value.email}",
+      "NC_ADMIN_PASSWORD": "{password}",
+      "NC_AUTH_JWT_SECRET": "{secret}",
+      "NC_PUBLIC_URL": "{url}",
+      "NC_DISABLE_TELE": "true"
+    },
+    "questions": [
+      { "key": "email", "label": "Your email", "hint": "You sign in with it.", "kind": "email" }
+    ],
+    "login": { "user_in": "NC_ADMIN_EMAIL", "password_in": "NC_ADMIN_PASSWORD" },
+    "after": ["Sign in. To change the password, change NC_ADMIN_PASSWORD in Environment."]
+  },
+  {
+    "id": "n8n",
+    "name": "n8n",
+    "category": "tools",
+    "description": "Connect the services you use, and let them do the repetitive work.",
+    "url": "https://n8n.io",
+    "image": "n8nio/n8n:3.8.2",
+    "port": 5678,
+    "health_path": "/healthz/readiness",
+    "memory_mb": 1024,
+    "folders": ["/home/node/.n8n"],
+    "env": {
+      "N8N_HOST": "{domain}",
+      "N8N_PROTOCOL": "https",
+      "N8N_PROXY_HOPS": "1",
+      "N8N_EDITOR_BASE_URL": "{url}/",
+      "WEBHOOK_URL": "{url}/",
+      "N8N_ENCRYPTION_KEY": "{secret}"
+    },
+    "after": [
+      "Open it now and create your account. Until you do, anyone who finds the address can.",
+      "Keep N8N_ENCRYPTION_KEY from Environment somewhere safe. Without it, a backup cannot read the passwords that n8n saves."
+    ]
+  },
+  {
+    "id": "uptime-kuma",
+    "name": "Uptime Kuma",
+    "category": "tools",
+    "description": "Watches your sites and tells you when one is down.",
+    "url": "https://uptimekuma.org",
+    "image": "louislam/uptime-kuma:2.5.13-slim",
+    "port": 3001,
+    "health_path": "/",
+    "memory_mb": 256,
+    "folders": ["/app/data"],
+    "env": { "UPTIME_KUMA_DB_TYPE": "sqlite" },
+    "after": [
+      "Open it now and create your account. Until you do, anyone who finds the address can.",
+      "It cannot tell you that this server is down while it runs here. For that, use another server."
+    ]
+  },
+  {
+    "id": "gitea",
+    "name": "Gitea",
+    "category": "tools",
+    "description": "Your own place for Git repositories, issues, and reviews.",
+    "url": "https://about.gitea.com",
+    "image": "gitea/gitea:28.5.0",
+    "port": 3000,
+    "health_path": "/api/healthz",
+    "memory_mb": 512,
+    "folders": ["/data"],
+    "env": {
+      "GITEA__server__ROOT_URL": "{url}/",
+      "GITEA__server__DOMAIN": "{domain}",
+      "GITEA__server__DISABLE_SSH": "true",
+      "GITEA__database__DB_TYPE": "sqlite3",
+      "GITEA__security__INSTALL_LOCK": "true",
+      "GITEA__service__DISABLE_REGISTRATION": "false"
+    },
+    "after": [
+      "Open it now and register. The first account is the administrator.",
+      "Then change GITEA__service__DISABLE_REGISTRATION to true in Environment, unless you want others to join.",
+      "Use the HTTPS address of a repository to clone it. SSH is off."
+    ]
+  },
+  {
+    "id": "excalidraw",
+    "name": "Excalidraw",
+    "category": "tools",
+    "description": "Draw diagrams that look like they were made by hand.",
+    "url": "https://excalidraw.com",
+    "image": "excalidraw/excalidraw@sha256:f7ee194addd607bf831d2af0f0a34463dd4225e426cf35199ef0b12a803398e9",
+    "port": 80,
+    "health_path": "/",
+    "memory_mb": 64,
+    "after": ["Open it and draw. Each drawing stays in the browser where it was made, so save the ones that matter as files."]
+  }
+]

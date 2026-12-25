@@ -65,6 +65,7 @@ struct Route {
     stopped: Option<bool>,
     deploy_id: Option<i64>,
     port: Option<i64>,
+    redirect_to: Option<String>,
 }
 
 impl Proxy {
@@ -112,7 +113,8 @@ impl Proxy {
         let Inner { db, engine, .. } = &*self.0;
         let routes: Vec<Route> = sqlx::query_as(
             "SELECT domains.name AS domain, apps.id AS app_id, apps.name AS app_name,
-                    apps.stopped, deploys.id AS deploy_id, deploys.port
+                    apps.stopped, deploys.id AS deploy_id, deploys.port,
+                    domains.redirect_to
              FROM domains
              LEFT JOIN apps ON apps.id = domains.app_id
              LEFT JOIN deploys ON deploys.id =
@@ -122,7 +124,7 @@ impl Proxy {
         .fetch_all(db)
         .await?;
         let wanted = Applied {
-            config: config(&routes).to_string(),
+            config: config(&routes, self.0.https_port).to_string(),
             upstreams: routes
                 .iter()
                 .filter_map(|route| Some((route.app_id?, route.upstream()?)))
@@ -320,13 +322,13 @@ pub fn container_name(app_name: &str, deploy_id: i64) -> String {
     format!("plainship-{app_name}-{deploy_id}")
 }
 
-fn config(routes: &[Route]) -> Value {
+fn config(routes: &[Route], https_port: u16) -> Value {
     let routes: Vec<Value> = routes
         .iter()
         .map(|route| {
             json!({
                 "match": [{ "host": [route.domain] }],
-                "handle": [handler(route)],
+                "handle": [handler(route, https_port)],
                 "terminal": true,
             })
         })
@@ -355,7 +357,19 @@ impl Route {
     }
 }
 
-fn handler(route: &Route) -> Value {
+fn handler(route: &Route, https_port: u16) -> Value {
+    if let Some(target) = &route.redirect_to {
+        let port = match https_port {
+            443 => String::new(),
+            port => format!(":{port}"),
+        };
+        return json!({
+            "handler": "static_response",
+            // Unlike 301, it also keeps what a form or a webhook sends.
+            "status_code": 308,
+            "headers": { "Location": [format!("https://{target}{port}{{http.request.uri}}")] },
+        });
+    }
     let upstream = match route.app_id {
         None => format!("unix/{SOCKET_DIR}/{SOCKET_FILE}"),
         Some(app) if route.upstream().is_some() => format!("{{file.{UPSTREAMS_DIR}/{app}}}"),
@@ -445,8 +459,9 @@ mod tests {
             stopped: Some(stopped),
             deploy_id,
             port,
+            redirect_to: None,
         };
-        let dial = |route: &Route| handler(route)["upstreams"][0]["dial"].clone();
+        let dial = |route: &Route| handler(route, 443)["upstreams"][0]["dial"].clone();
         let (old, new) = (
             route(false, Some(7), Some(3000)),
             route(false, Some(8), Some(8080)),
@@ -455,13 +470,13 @@ mod tests {
         assert_eq!(new.upstream().unwrap(), "plainship-shop-8:8080");
         assert_eq!(dial(&old), "{file./etc/caddy/upstreams/1}");
         // The same configuration means that a deploy does not reload Caddy.
-        assert_eq!(config(&[old]), config(&[new]));
+        assert_eq!(config(&[old], 443), config(&[new], 443));
         for off in [
             route(true, Some(7), Some(3000)),
             route(false, None, None),
             route(false, Some(7), None),
         ] {
-            assert_eq!(handler(&off)["status_code"], 503);
+            assert_eq!(handler(&off, 443)["status_code"], 503);
         }
         let panel = Route {
             domain: "panel.example.com".into(),
@@ -470,7 +485,29 @@ mod tests {
             stopped: None,
             deploy_id: None,
             port: None,
+            redirect_to: None,
         };
         assert_eq!(dial(&panel), "unix//run/plainship/panel.sock");
+    }
+
+    #[test]
+    fn a_redirect_keeps_the_path_even_when_the_app_is_stopped() {
+        let route = Route {
+            domain: "www.example.com".into(),
+            app_id: Some(1),
+            app_name: Some("shop".into()),
+            stopped: Some(true),
+            deploy_id: None,
+            port: None,
+            redirect_to: Some("example.com".into()),
+        };
+        for (port, location) in [
+            (443, "https://example.com{http.request.uri}"),
+            (8443, "https://example.com:8443{http.request.uri}"),
+        ] {
+            let answer = handler(&route, port);
+            assert_eq!(answer["status_code"], 308);
+            assert_eq!(answer["headers"]["Location"][0], location);
+        }
     }
 }

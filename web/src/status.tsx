@@ -26,6 +26,7 @@ const STATES: Record<State, { label: string; color: string; pose: Pose }> = {
 }
 
 export const STEPS: Record<Step, string> = {
+  database: 'Starting its database',
   queued: 'Waiting for another build to finish',
   downloading: 'Downloading it',
   building: 'Building it',
@@ -91,13 +92,18 @@ const ICONS = [
 ]
 const COLORS = ['#e5484d', '#3b6fe0', '#b45309', '#7c4fe0', '#0f8a7e', '#5b6b84', '#2f6690', '#c2447a']
 
+/** The same name always gets the same color. */
+export const colorOf = (name: string) => {
+  const sum = [...name].reduce((total, letter) => total * 31 + letter.charCodeAt(0), 7)
+  return COLORS[sum % COLORS.length]
+}
+
 export function AppIcon({ app }: { app: Pick<AppStatus, 'name' | 'image' | 'repo'> }) {
   const about = app.repo ? app.name : `${app.name} ${app.image}`
   const Icon =
     ICONS.find(({ match }) => match.test(about))?.icon ?? (app.repo ? GithubLogoIcon : CubeIcon)
-  const sum = [...app.name].reduce((total, letter) => total * 31 + letter.charCodeAt(0), 7)
   return (
-    <span className="app-icon" style={{ background: COLORS[sum % COLORS.length] }}>
+    <span className="app-icon" style={{ background: colorOf(app.name) }}>
       <Icon weight="fill" />
     </span>
   )

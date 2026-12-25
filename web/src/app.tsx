@@ -7,6 +7,7 @@ import { Layout } from './layout'
 import { Account } from './pages/account'
 import { ActivityPage } from './pages/activity'
 import { AppPage } from './pages/app-page'
+import { Catalog, Install } from './pages/catalog'
 import { forgetDrafts } from './pages/app-settings'
 import { GitHub } from './pages/github'
 import { Home } from './pages/home'
@@ -75,6 +76,8 @@ function SignedIn({ onSignedOut }: { onSignedOut: () => void }) {
             <Switch>
               <Route path="/" component={Home} />
               <Route path="/new" component={NewApp} />
+              <Route path="/catalog" component={Catalog} />
+              <Route path="/catalog/:id">{({ id }) => <Install key={id} id={id} />}</Route>
               <Route path="/github" component={GitHub} />
               <Route path="/settings" component={Server} />
               <Route path="/settings/activity" component={ActivityPage} />

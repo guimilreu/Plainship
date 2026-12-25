@@ -5,6 +5,7 @@ mod activity;
 mod apps;
 mod assets;
 mod assistant;
+mod catalog;
 mod data;
 mod github;
 mod inside;
@@ -39,6 +40,7 @@ use crate::{
     assistant::Assistant,
     auth::Auth,
     backups::Backups,
+    catalog::Catalog,
     disk::Disk,
     error::{Error, Result},
     files::Files,
@@ -70,6 +72,7 @@ pub struct Panel {
     pub recovery: Recovery,
     pub upgrades: Upgrades,
     pub disk: Disk,
+    pub catalog: Catalog,
     /// Nothing until Docker answers for the first time.
     pub overview: watch::Receiver<Option<Overview>>,
     /// Ends the open streams, which would otherwise hold up a restart.
@@ -99,8 +102,12 @@ pub fn router(panel: Arc<Panel>) -> Router {
         .route("/api/apps/{name}/domains", post(apps::add_domain))
         .route(
             "/api/apps/{name}/domains/{domain}",
-            delete(apps::remove_domain),
+            delete(apps::remove_domain).put(apps::redirect_domain),
         )
+        .route("/api/apps/{name}/steps", delete(catalog::dismiss))
+        .route("/api/catalog", get(catalog::list))
+        .route("/api/catalog/{id}", post(catalog::install))
+        .route("/api/catalog/installs/{name}", get(catalog::progress))
         .route("/api/panel", get(account::panel))
         .route("/api/panel/domain", put(account::set_domain))
         .route("/api/apps/{name}/deploy", post(apps::deploy))

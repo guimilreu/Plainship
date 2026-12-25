@@ -8,3 +8,13 @@ export function toDomain(text: string): string {
     return trimmed
   }
 }
+
+/**
+ * The other name that people try, with or without `www`. Nothing for a name like
+ * `shop.example.com`, where nobody would. `example.com.br` is not one of those.
+ */
+export function counterpart(domain: string): string | null {
+  if (domain.startsWith('www.')) return domain.slice(4)
+  const isMain = /^[^.]+\.([^.]+|[^.]{2,3}\.[^.]{2})$/.test(domain)
+  return isMain ? `www.${domain}` : null
+}
