@@ -286,7 +286,7 @@ fn unpacked(archive: &[u8], args: &[&str]) -> Output {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn files_are_read_and_links_lead_nowhere() {
-    let panel = Panel::start("files");
+    let panel = Panel::start("inside-files");
     let app = format!("e2e-files-{}", std::process::id());
     panel.set_up().await;
     let path = create(&panel, &app, IMAGE).await;

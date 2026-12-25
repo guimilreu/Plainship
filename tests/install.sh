@@ -111,23 +111,9 @@ cat >/etc/systemd/system/plainship-upgrade.service.d/override.conf <<END
 Environment=PLAINSHIP_RELEASES=$PLAINSHIP_RELEASES
 END
 
-# The installer came in 0.9.0. What is older ran like any other program.
-OLD=
-if [ "$BEFORE" = 0.5.0 ]; then
-  step "Run $BEFORE, which had no installer"
-  curl -fsSL "https://github.com/guimilreu/Plainship/releases/download/v$BEFORE/$NAME" | tar -xz
-  mv plainship before
-  ./before serve --data "$DATA" $PORTS 2>log &
-  OLD=$!
-else
-  step "Install $BEFORE"
-  env -u PLAINSHIP_RELEASES sh "$HERE/install.sh" "$BEFORE"
-  journalctl -u plainship -o cat >log
-  # Since 1.0.2, only root gets the link.
-  grep -q setup= log || cat "$DATA/setup-link" >>log
-fi
-wait_for 'the setup link' "grep -c setup= log" 1
-TOKEN="$(sed -n 's/.*setup=//p' log)"
+step "Install $BEFORE"
+env -u PLAINSHIP_RELEASES sh "$HERE/install.sh" "$BEFORE"
+TOKEN="$(sed -n 's/.*setup=//p' "$DATA/setup-link")"
 api POST /setup -d "{\"token\":\"$TOKEN\",\"email\":\"ana@example.com\",\"password\":\"a long enough password\"}"
 api POST /apps -d '{"name":"notes","database":"postgres","version":"17","memory_mb":256}'
 wait_for 'the database' 'state notes' running
@@ -144,13 +130,7 @@ done &
 VISITOR=$!
 
 step "Go from $BEFORE to $THIS, with someone visiting an app"
-if [ -n "$OLD" ]; then
-  kill "$OLD"
-  wait "$OLD" || true
-  sh "$HERE/install.sh"
-else
-  plainship upgrade
-fi
+plainship upgrade
 [ "$(plainship version)" = "$THIS" ]
 wait_for 'the new version' version "$THIS"
 wait_for 'the database' 'state notes' running
@@ -174,20 +154,23 @@ BUILDER="$(docker ps -q --filter name=plainship-builder-)"
 docker inspect -f '{{.HostConfig.SecurityOpt}}' "$BUILDER"
 [ "$(docker inspect -f '{{.HostConfig.Privileged}} {{.Config.User}}' "$BUILDER")" = 'false 1000:1000' ]
 
-if [ "$BEFORE" = 1.0.0 ] || [ "$BEFORE" = 1.0.1 ] || [ "$BEFORE" = 1.0.2 ]; then
-  step "Back to $BEFORE, which must leave the new containers alone"
-  plainship revert
-  [ "$(plainship version)" = "$BEFORE" ]
-  [ ! -e /etc/systemd/system/plainship-upgrade.path ] # It knows nothing about it.
-  wait_for 'the earlier version' version "$BEFORE"
-  sleep 20
-  wait_for 'the database' 'state notes' running
-  wait_for 'the build' 'state code' running
-  [ "$(rows)" = 1000 ]
-  [ "$(docker ps -q --filter name=plainship-site-)" = "$SITE" ]
-  plainship upgrade
-  wait_for 'the new version' version "$THIS"
-fi
+step "Back to $BEFORE, which stores things in another way"
+plainship revert
+[ "$(plainship version)" = "$BEFORE" ]
+[ ! -e /etc/systemd/system/plainship-upgrade.path ] # It knows nothing about it.
+wait_for 'the earlier version' version "$BEFORE"
+# The restart came after the copy, so that version leaves once the one before runs.
+wait_for 'the app' "docker ps -q --filter name=plainship-site- | grep -vc $SITE" 1
+wait_for 'the newer version to leave' 'docker ps -q --filter name=plainship-site- | wc -l' 1
+SITE="$(docker ps -q --filter name=plainship-site-)"
+wait_for 'the database' 'state notes' running
+[ "$(state code)" = "" ] # It came after the copy.
+[ "$(docker ps -q --filter name=plainship-code-)" = "" ]
+[ "$(rows)" = 1000 ]
+rm "$DATA/plainship.db.newer"
+plainship upgrade
+wait_for 'the new version' version "$THIS"
+[ "$(docker ps -q --filter name=plainship-site-)" = "$SITE" ]
 
 step 'An upgrade that does not start goes back on its own'
 # Every text keeps its length, so that the binary stays whole. A short text would
@@ -300,7 +283,7 @@ api POST /sign-in -d "{\"email\":\"ana@example.com\",\"password\":\"$PASSWORD\"}
 [ "$(version)" = "$THIS" ]
 
 step 'Memory of the panel, with 20 apps'
-for number in $(seq 1 17); do # There are three already.
+for number in $(seq 1 18); do # There are two already.
   api POST /apps -d "{\"name\":\"app-$number\",\"image\":\"nginx:1.29-alpine\",\"memory_mb\":64}"
 done
 wait_for 'the apps' 'curl -fsS -N -m 2 -b cookies "$PANEL/api/live" 2>/dev/null | grep -m1 "^data:" |
