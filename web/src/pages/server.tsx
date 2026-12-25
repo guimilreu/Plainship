@@ -9,6 +9,7 @@ import {
   type Retention,
   api,
 } from '../api'
+import { Access, AssistantSettings } from '../assistant/settings'
 import { toDomain } from '../domain'
 import { Confirm, ErrorText, Field, verbatim } from '../form'
 import { useAction, useTitle } from '../hooks'
@@ -90,6 +91,8 @@ export function Server() {
           <small role="status">{done}</small>
         </div>
       </form>
+      <AssistantSettings />
+      <Access />
       <Code reachable={info ? domain?.ready === true : null} />
       <Backups />
       <Alerts />

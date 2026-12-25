@@ -1,6 +1,7 @@
 //! Settings of the server that hold secrets.
 
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use sqlx::SqlitePool;
 
 use crate::{
@@ -45,6 +46,21 @@ impl Sealed {
         .execute(&self.db)
         .await?;
         Ok(())
+    }
+
+    /// All of them, to know what must never leave this server.
+    pub async fn all(&self) -> Result<Vec<Value>> {
+        let stored: Vec<(String, Vec<u8>)> =
+            sqlx::query_as("SELECT key, value FROM sealed_settings")
+                .fetch_all(&self.db)
+                .await?;
+        stored
+            .into_iter()
+            .map(|(key, value)| {
+                let text = self.secrets.decrypt(&context(&key), &value)?;
+                serde_json::from_str(&text).map_err(|err| Error::Internal(err.to_string()))
+            })
+            .collect()
     }
 
     pub async fn remove(&self, key: &str) -> Result<()> {

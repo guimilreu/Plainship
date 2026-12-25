@@ -2,6 +2,7 @@ import { GearSixIcon, MoonIcon, PlusIcon, SignOutIcon, SquaresFourIcon, SunIcon 
 import type { ReactNode } from 'react'
 import { Link, useLocation, useRoute } from 'wouter'
 import { api } from './api'
+import { AssistantButton } from './assistant'
 import { ErrorText } from './form'
 import { useAction, useLive } from './hooks'
 import { Ship } from './ship'
@@ -47,6 +48,7 @@ export function Layout({ onSignedOut, children }: Props) {
           </Link>
         </nav>
         <div className="row end">
+          <AssistantButton />
           <Link
             href="/settings"
             className="pill icon"

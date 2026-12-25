@@ -4,8 +4,10 @@ mod account;
 mod activity;
 mod apps;
 mod assets;
+mod assistant;
 mod data;
 mod github;
+mod mcp;
 mod telemetry;
 mod two_factor;
 
@@ -29,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     activity::Activity,
     apps::Apps,
+    assistant::Assistant,
     auth::Auth,
     backups::Backups,
     error::{Error, Result},
@@ -43,6 +46,7 @@ pub struct Panel {
     pub logs: Logs,
     pub activity: Activity,
     pub backups: Backups,
+    pub assistant: Assistant,
     /// Nothing until Docker answers for the first time.
     pub overview: watch::Receiver<Option<Overview>>,
     /// Ends the open streams, which would otherwise hold up a restart.
@@ -122,6 +126,7 @@ pub fn router(panel: Arc<Panel>) -> Router {
         .route("/api/github/manifest", post(github::manifest))
         .route("/api/github/connect", post(github::connect))
         .route("/api/github/repositories", get(github::repositories))
+        .merge(assistant::routes())
         .route_layer(middleware::from_fn_with_state(
             panel.clone(),
             activity::record,
@@ -141,6 +146,8 @@ pub fn router(panel: Arc<Panel>) -> Router {
             // It decides by itself how much to read, and of what.
             post(github::webhook).layer(DefaultBodyLimit::disable()),
         )
+        // It has its own tokens. Without one, it does not exist.
+        .route("/mcp", post(mcp::serve))
         .fallback(assets::serve);
     private
         .merge(public)
@@ -204,7 +211,6 @@ async fn describe_visitor(mut request: Request, next: Next) -> Response {
 /// Who asks for something. The assistant and MCP clients use the same routes as
 /// a person, through requests that the panel makes to itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code, reason = "the assistant and MCP come next")]
 pub enum Actor {
     Person,
     Assistant,

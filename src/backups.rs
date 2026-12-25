@@ -640,7 +640,7 @@ fn parse_name(name: &str, kind: Kind) -> Option<(String, String)> {
 
 /// `2026-12-24T03:00:00Z`, with the calendar arithmetic of Howard Hinnant's
 /// `civil_from_days`.
-fn utc(at: i64) -> String {
+pub fn utc(at: i64) -> String {
     let (days, seconds) = (at.div_euclid(86_400), at.rem_euclid(86_400));
     let days = days + 719_468;
     let era = days.div_euclid(146_097);

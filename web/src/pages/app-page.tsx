@@ -19,6 +19,7 @@ import {
   type StateEvent,
   api,
 } from '../api'
+import { FindOut } from '../assistant'
 import { ErrorText } from '../form'
 import {
   scrollToTop,
@@ -188,6 +189,10 @@ function Situation({ app }: { app: AppStatus }) {
       </a>
     )
 
+  const findOut = (style: 'hot' | 'ghost') => (
+    <FindOut question={whatHappened(app)} className={style} />
+  )
+
   let text: string
   let actions: React.ReactNode
   switch (app.state) {
@@ -230,16 +235,20 @@ function Situation({ app }: { app: AppStatus }) {
         ? `The last deploy failed. ${app.reason}`
         : 'It uses no memory or CPU until you start it.'
       actions = (
-        <button className="pill hot" disabled={busy} onClick={() => run(() => api.start(name))}>
-          <PlayIcon weight="fill" />
-          Start
-        </button>
+        <>
+          <button className="pill hot" disabled={busy} onClick={() => run(() => api.start(name))}>
+            <PlayIcon weight="fill" />
+            Start
+          </button>
+          {app.reason && findOut('ghost')}
+        </>
       )
       break
     case 'crashed':
       text = app.reason ?? ''
       actions = (
         <>
+          {findOut('hot')}
           {deploy}
           {restart}
           {stop}
@@ -259,6 +268,7 @@ function Situation({ app }: { app: AppStatus }) {
               Try again
             </button>
           )}
+          {findOut('ghost')}
           {app.up && (
             <>
               {visit('ghost')}
@@ -282,6 +292,17 @@ function Situation({ app }: { app: AppStatus }) {
       )}
     </>
   )
+}
+
+/** For the assistant, with the moment, because more can happen since then. */
+function whatHappened({ name, state, deploy, last_crash }: AppStatus): string {
+  const how = 'Find out what happened, and tell me how to fix it.'
+  if (state === 'crashed') {
+    const since = last_crash ? ` It crashed ${moment(last_crash.at)}.` : ''
+    return `${name} is down.${since} ${how}`
+  }
+  if (!deploy) return `The last deploy of ${name} failed. ${how}`
+  return `Deploy ${deploy.id} of ${name} failed ${moment(deploy.started_at)}. ${how}`
 }
 
 /** It takes the place of the button that was just clicked, maybe twice. */
@@ -527,6 +548,12 @@ function Deploys({ app, details }: { app: AppStatus; details: AppDetails }) {
               </small>
             </div>
             <div className="row end">
+              {at === null && deploy.status === 'failed' && deploy !== newest && (
+                <FindOut
+                  question={whatHappened({ ...app, state: 'deploy_failed', deploy })}
+                  className=""
+                />
+              )}
               {at === null &&
                 app.kind === 'app' &&
                 deploy.status === 'succeeded' &&

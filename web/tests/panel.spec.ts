@@ -7,6 +7,7 @@ import { AxeBuilder } from '@axe-core/playwright'
 import { type Page, expect, test } from '@playwright/test'
 import { parseEnv } from '../src/env'
 import { type FakeGitHub, startGitHub } from './github'
+import { startModel } from './model'
 
 const IMAGE = 'nginx:1.29-alpine'
 const NAME = `web-${process.pid}`
@@ -485,4 +486,117 @@ test('the chosen theme wins over the system and survives a reload', async ({ pag
   await page.reload()
   await expect(page.getByRole('button', { name: 'Switch to dark mode' })).toBeVisible()
   expect(await background()).toBe('rgb(255, 255, 255)')
+})
+
+test('the assistant restarts an app, and deletes one only after a yes', async ({ page }) => {
+  test.setTimeout(240_000)
+  const app = `${NAME}-ask`
+  const model = await startModel(app)
+  await signIn(page)
+  const created = await page.request.post(`${PANEL}/api/apps`, {
+    data: { name: app, image: IMAGE, memory_mb: 128 },
+  })
+  expect(created.status()).toBe(201)
+
+  // Without a model, it leads to the place where one is connected.
+  const chat = page.getByRole('complementary', { name: 'Assistant' })
+  await page.keyboard.press('ControlOrMeta+i')
+  await expect(chat.getByRole('heading', { name: 'Run your server by talking' })).toBeVisible()
+  await review(page)
+  await chat.getByRole('link', { name: 'Connect a model' }).click()
+  await page.getByLabel('Provider').selectOption('other')
+  await page.getByLabel('Address', { exact: true }).fill(model.url)
+  await page.getByLabel('Key', { exact: true }).fill('a wrong key')
+  await page.getByRole('button', { name: 'Choose a model' }).click()
+  await expect(page.locator('#assistant').getByRole('alert')).toBeVisible()
+  await page.getByLabel('Key', { exact: true }).fill('key-of-the-test')
+  await page.getByRole('button', { name: 'Choose a model' }).click()
+  await page.getByRole('combobox', { name: 'Model' }).selectOption('large-model')
+  await page.getByLabel('Limit for a month').fill('5')
+  await page.getByLabel('it reads').fill('1')
+  await page.getByLabel('it writes').fill('2')
+  await review(page)
+  await page.locator('#assistant').getByRole('button', { name: 'Save' }).click()
+
+  // It answers, and what it writes never becomes a part of the page.
+  await expect(chat.getByRole('heading', { name: 'What do you need?' })).toBeVisible()
+  await review(page)
+  await chat.getByRole('button', { name: 'Is everything all right?' }).click()
+  await expect(chat.getByRole('cell', { name: 'Running' })).toBeVisible()
+  await expect(chat.getByText('<img src=x')).toBeVisible()
+  await expect(chat.locator('img')).toHaveCount(0)
+  await review(page)
+
+  // It stays when the page changes.
+  await chat.getByRole('link', { name: 'its page' }).click()
+  await expect(page.getByRole('heading', { name: `${app} is running` })).toBeVisible({
+    timeout: 60_000,
+  })
+  await expect(chat.getByRole('cell', { name: 'Running' })).toBeVisible()
+
+  const message = chat.getByLabel('Message', { exact: true })
+  await message.fill('Restart it')
+  await chat.getByRole('button', { name: 'Send' }).click()
+  const step = chat.getByRole('button', { name: `Restart ${app}` })
+  await step.click()
+  await expect(chat.getByLabel(`Answer to: Restart ${app}`)).toBeVisible()
+
+  await message.fill('Write something long')
+  await chat.getByRole('button', { name: 'Send' }).click()
+  await chat.getByRole('button', { name: 'Stop' }).click()
+  await expect(chat.getByRole('button', { name: 'Send' })).toBeVisible()
+
+  await message.fill('The password is hunter2-hunter2')
+  await chat.getByRole('button', { name: 'Send' }).click()
+  await expect(chat.getByRole('link', { name: 'Open the variables' })).toBeVisible()
+  await review(page)
+  await chat.getByRole('button', { name: 'Change the message' }).click()
+
+  // A no changes nothing, and the page still shows the app.
+  await message.fill('Delete it')
+  await chat.getByRole('button', { name: 'Send' }).click()
+  const question = chat.getByRole('region', { name: `Delete ${app}` })
+  await expect(question).toContainText('This cannot be undone')
+  await review(page)
+  await page.waitForTimeout(600)
+  await question.getByRole('button', { name: 'Cancel' }).click()
+  await expect(chat.getByText('That is up to you.')).toBeVisible()
+  await expect(chat.getByText('Not done')).toBeVisible()
+  expect((await page.request.get(`${PANEL}/api/apps/${app}`)).ok()).toBe(true)
+
+  await message.fill('Delete it anyway')
+  await chat.getByRole('button', { name: 'Send' }).click()
+  await page.waitForTimeout(600)
+  await question.getByRole('button', { name: 'Confirm' }).click()
+  await expect(page.getByRole('heading', { name: `There is no ${app} here` })).toBeVisible({
+    timeout: 30_000,
+  })
+
+  // Conversations stay until somebody deletes them.
+  await chat.getByRole('button', { name: 'Earlier conversations' }).click()
+  await review(page)
+  await chat.getByRole('button', { name: 'Delete Is everything all right?' }).click()
+  await chat.getByRole('button', { name: 'Yes, delete it' }).click()
+  await expect(chat.getByText('Your conversations will be here.')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(chat).toBeHidden()
+
+  // Another program gets in with a token, and only while it exists.
+  await page.goto(`${PANEL}/settings`)
+  await page.getByLabel('Name', { exact: true }).fill('Claude')
+  await page.getByRole('button', { name: 'Create a token' }).click()
+  const token = await page.getByLabel('Token', { exact: true }).inputValue()
+  await review(page)
+  await page.getByRole('button', { name: 'I have it' }).click()
+  const list = () =>
+    page.request.post(`${PANEL}/mcp`, {
+      headers: { authorization: `Bearer ${token}` },
+      data: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+    })
+  expect((await list()).status()).toBe(200)
+  await page.getByRole('button', { name: 'Remove Claude' }).click()
+  await page.getByRole('button', { name: 'Yes, remove it' }).click()
+  await expect(page.getByRole('button', { name: 'Remove Claude' })).toBeHidden()
+  expect((await list()).status()).toBe(404)
+  model.close()
 })

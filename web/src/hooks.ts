@@ -16,6 +16,8 @@ interface Listener {
   open?: () => void
   /** The connection was lost, and it is trying again. */
   lost?: () => void
+  /** For streams with more than one kind of event. */
+  events?: Record<string, (event: MessageEvent<string>) => void>
 }
 
 /**
@@ -23,7 +25,10 @@ interface Listener {
  * browser only opens six connections to a server, for all of its tabs, so the
  * ones that nobody sees let go of theirs.
  */
-function listen(url: () => string, { message, open: opened, lost }: Listener): () => void {
+export function listen(
+  url: () => string,
+  { message, open: opened, lost, events }: Listener,
+): () => void {
   let source: EventSource | undefined
   let retry: ReturnType<typeof setTimeout>
   let ended = false
@@ -39,6 +44,9 @@ function listen(url: () => string, { message, open: opened, lost }: Listener): (
     source = current
     current.onopen = () => opened?.()
     current.onmessage = message
+    for (const [name, handle] of Object.entries(events ?? {})) {
+      current.addEventListener(name, handle)
+    }
     // Without this the browser would ask for what is finished again and again.
     current.addEventListener('end', () => {
       ended = true

@@ -103,6 +103,19 @@ fn sentence(method: &Method, route: &str) -> Option<&'static str> {
         ("POST", "/api/github/manifest") => "Started to connect GitHub",
         ("POST", "/api/github/connect") => "Connected GitHub",
         ("DELETE", "/api/github") => "Disconnected GitHub",
+
+        ("PUT", "/api/assistant") => "Changed the assistant",
+        ("DELETE", "/api/assistant") => "Disconnected the assistant",
+        ("POST", "/api/assistant/approvals/{id}/confirm") => "Confirmed a request",
+        ("POST", "/api/assistant/approvals/{id}/cancel") => "Refused a request",
+        ("POST", "/api/assistant/tokens") => "Created an MCP token",
+        ("DELETE", "/api/assistant/tokens/{id}") => "Revoked an MCP token",
+        ("DELETE", "/api/assistant/conversations/{id}") => "Deleted a conversation",
+        // What the assistant does has entries of its own.
+        ("POST", "/api/assistant/models")
+        | ("POST", "/api/assistant/conversations")
+        | ("POST", "/api/assistant/conversations/{id}/messages")
+        | ("POST", "/api/assistant/conversations/{id}/stop") => "",
         _ => return None,
     })
 }

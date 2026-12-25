@@ -183,6 +183,18 @@ impl Engine {
         })
     }
 
+    /// For tests of what does not need Docker.
+    #[cfg(test)]
+    pub fn unreachable() -> Self {
+        let version = bollard::API_DEFAULT_VERSION;
+        let docker = Docker::connect_with_http("http://127.0.0.1:1", 1, version).unwrap();
+        Self {
+            sending: docker.clone(),
+            docker,
+            instance: "test".into(),
+        }
+    }
+
     /// Downloads an image. When that fails and the image is already here,
     /// returns why it failed, because an image built on this server is in no
     /// registry.

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Redirect, Route, Switch } from 'wouter'
 import { ApiError, api, type Session } from './api'
+import { AssistantProvider } from './assistant'
 import { LiveContext, useLiveSource } from './hooks'
 import { Layout } from './layout'
 import { Account } from './pages/account'
@@ -69,21 +70,23 @@ function SignedIn({ onSignedOut }: { onSignedOut: () => void }) {
   return (
     <LiveContext value={live}>
       <TimeMachine>
-        <Layout onSignedOut={onSignedOut}>
-          <Switch>
-            <Route path="/" component={Home} />
-            <Route path="/new" component={NewApp} />
-            <Route path="/github" component={GitHub} />
-            <Route path="/settings" component={Server} />
-            <Route path="/settings/activity" component={ActivityPage} />
-            <Route path="/apps/:name/:tab?">
-              {({ name, tab }) => <AppPage key={name} name={name} tab={tab} />}
-            </Route>
-            <Route>
-              <Redirect to="/" replace />
-            </Route>
-          </Switch>
-        </Layout>
+        <AssistantProvider>
+          <Layout onSignedOut={onSignedOut}>
+            <Switch>
+              <Route path="/" component={Home} />
+              <Route path="/new" component={NewApp} />
+              <Route path="/github" component={GitHub} />
+              <Route path="/settings" component={Server} />
+              <Route path="/settings/activity" component={ActivityPage} />
+              <Route path="/apps/:name/:tab?">
+                {({ name, tab }) => <AppPage key={name} name={name} tab={tab} />}
+              </Route>
+              <Route>
+                <Redirect to="/" replace />
+              </Route>
+            </Switch>
+          </Layout>
+        </AssistantProvider>
       </TimeMachine>
     </LiveContext>
   )

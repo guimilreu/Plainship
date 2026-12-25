@@ -1,6 +1,7 @@
 //! Runs the real binary against a real Docker. These tests are ignored by
 //! default because they need one: `cargo test --test e2e -- --ignored`.
 
+mod assistant;
 mod data;
 mod github;
 mod security;

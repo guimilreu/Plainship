@@ -2,6 +2,7 @@ mod activity;
 mod address;
 mod alerts;
 mod apps;
+mod assistant;
 mod auth;
 mod backups;
 mod builder;
@@ -41,6 +42,7 @@ use crate::{
     activity::Activity,
     alerts::Alerts,
     apps::Apps,
+    assistant::Assistant,
     auth::Auth,
     backups::Backups,
     docker::Engine,
@@ -193,7 +195,8 @@ async fn serve(options: Options) -> io::Result<()> {
     .map_err(io::Error::other)?;
     let state = db.clone();
     let activity = Activity::new(db.clone());
-    let auth = Auth::new(db, &options.data, secrets)
+    let (assistant_db, assistant_sealed) = (db.clone(), sealed.clone());
+    let auth = Auth::new(db, &options.data, secrets.clone())
         .await
         .map_err(io::Error::other)?;
 
@@ -244,6 +247,15 @@ async fn serve(options: Options) -> io::Result<()> {
     tokio::spawn(backups.clone().watch());
 
     let closing = CancellationToken::new();
+    let assistant = Assistant::open(
+        assistant_db,
+        secrets,
+        assistant_sealed,
+        apps.clone(),
+        closing.clone(),
+    )
+    .await
+    .map_err(io::Error::other)?;
     let panel = Arc::new(Panel {
         auth,
         apps,
@@ -251,10 +263,12 @@ async fn serve(options: Options) -> io::Result<()> {
         logs,
         activity,
         backups: backups.clone(),
+        assistant: assistant.clone(),
         overview,
         closing: closing.clone(),
     });
     let router = http::router(panel);
+    assistant.connect(router.clone());
     let proxied = tokio::spawn(
         axum::serve(
             server::socket(&sockets, SOCKET_FILE)?,
