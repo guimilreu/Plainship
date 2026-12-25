@@ -13,13 +13,17 @@ import { Access, AssistantSettings } from '../assistant/settings'
 import { toDomain } from '../domain'
 import { Confirm, ErrorText, Field, verbatim } from '../form'
 import { useAction, useTitle } from '../hooks'
+import { StorageFields, readStorage } from '../storage'
 import { bytes } from '../usage'
 import { TwoFactor } from './two-factor'
+import { Disk, PanelBackup, Upgrade } from './operation'
 
 export function Server() {
   const [info, setInfo] = useState<PanelInfo | null>(null)
   const { busy, error, run } = useAction()
   const [done, setDone] = useState<string | null>(null)
+  /** The backup of the panel depends on the storage. */
+  const [storages, setStorages] = useState(0)
   useTitle('Settings')
 
   const refresh = useCallback(() => run(async () => setInfo(await api.panel())), [run])
@@ -94,9 +98,11 @@ export function Server() {
       <AssistantSettings />
       <Access />
       <Code reachable={info ? domain?.ready === true : null} />
-      <Backups />
+      <Backups onChange={() => setStorages((n) => n + 1)} />
+      <PanelBackup key={storages} />
       <Alerts />
       <Logs />
+      <Disk />
       <Password />
       <TwoFactor />
       <section className="card">
@@ -106,7 +112,7 @@ export function Server() {
           See the activity
         </Link>
       </section>
-      {info && <p className="fine">Plainship {info.version}</p>}
+      <Upgrade />
     </div>
   )
 }
@@ -213,7 +219,7 @@ function Code({ reachable }: { reachable: boolean | null }) {
   )
 }
 
-function Backups() {
+function Backups({ onChange }: { onChange: () => void }) {
   const [saved, setSaved] = useState<Destination | null>()
   const [done, setDone] = useState<string | null>(null)
   const { busy, error, run } = useAction()
@@ -226,19 +232,12 @@ function Backups() {
     event.preventDefault()
     const secret = event.currentTarget.elements.namedItem('secret_key') as HTMLInputElement
     const form = new FormData(event.currentTarget)
-    const text = (name: string) => String(form.get(name)).trim()
     setDone(null)
     run(async () => {
-      await api.setDestination({
-        endpoint: text('endpoint'),
-        region: text('region'),
-        bucket: text('bucket'),
-        folder: text('folder'),
-        access_key: text('access_key'),
-        secret_key: text('secret_key') || null,
-      })
+      await api.setDestination(readStorage(form))
       secret.value = ''
       await load()
+      onChange()
       setDone('Saved. Plainship wrote a file there, read it, and deleted it.')
     })
   }
@@ -246,6 +245,7 @@ function Backups() {
     run(async () => {
       await api.forgetDestination()
       await load()
+      onChange()
       setDone('Scheduled backups are off. The ones you have stay in the storage.')
     })
 
@@ -259,49 +259,7 @@ function Backups() {
         Databases and folders are backed up every night to a storage outside of this server. Any
         S3-compatible one works, like Cloudflare R2, Backblaze B2, or Amazon S3.
       </p>
-      <div className="fields">
-        <Field
-          label="Endpoint"
-          name="endpoint"
-          type="url"
-          defaultValue={saved?.endpoint}
-          placeholder="https://s3.eu-west-1.amazonaws.com"
-          required
-          {...verbatim}
-        />
-        <Field
-          label="Region"
-          hint="Some storages have none."
-          name="region"
-          defaultValue={saved?.region}
-          placeholder="eu-west-1"
-          {...verbatim}
-        />
-        <Field label="Bucket" name="bucket" defaultValue={saved?.bucket} required {...verbatim} />
-        <Field
-          label="Folder"
-          hint="For a bucket that has other things too."
-          name="folder"
-          defaultValue={saved?.folder}
-          placeholder="plainship"
-          {...verbatim}
-        />
-        <Field
-          label="Access key"
-          name="access_key"
-          defaultValue={saved?.access_key}
-          required
-          {...verbatim}
-        />
-        <Field
-          label="Secret key"
-          name="secret_key"
-          type="password"
-          placeholder={saved ? 'Saved' : ''}
-          required={!saved}
-          autoComplete="new-password"
-        />
-      </div>
+      <StorageFields saved={saved} />
       <ErrorText text={error} />
       <div className="save">
         <button className="pill dark" disabled={busy}>

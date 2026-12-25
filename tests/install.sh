@@ -91,6 +91,10 @@ tar -xzf "$ARCHIVE"
 mv plainship this-version
 THIS="$(./this-version version)"
 publish "$THIS" this-version
+# Two that are made below from this one. The panel only asks once a day.
+NEWER="$(echo "$THIS" | tr 0-9 9)"
+BROKEN="${NEWER%9}8"
+echo "[{\"tag_name\":\"v$NEWER\"},{\"tag_name\":\"v$BROKEN\"}]" >releases/api.json
 
 # The machines of CI can need their own port 443 to reach GitHub.
 PORTS='--http-port 8080 --https-port 8443'
@@ -99,6 +103,12 @@ cat >/etc/systemd/system/plainship.service.d/override.conf <<END
 [Service]
 ExecStart=
 ExecStart=/usr/local/bin/plainship serve --data $DATA $PORTS
+Environment=PLAINSHIP_RELEASES_API=$PLAINSHIP_RELEASES/api.json
+END
+mkdir -p /etc/systemd/system/plainship-upgrade.service.d
+cat >/etc/systemd/system/plainship-upgrade.service.d/override.conf <<END
+[Service]
+Environment=PLAINSHIP_RELEASES=$PLAINSHIP_RELEASES
 END
 
 # The installer came in 0.9.0. What is older ran like any other program.
@@ -166,6 +176,7 @@ if [ "$BEFORE" = 1.0.0 ] || [ "$BEFORE" = 1.0.1 ]; then
   step "Back to $BEFORE, which must leave the new containers alone"
   plainship revert
   [ "$(plainship version)" = "$BEFORE" ]
+  [ ! -e /etc/systemd/system/plainship-upgrade.path ] # It knows nothing about it.
   wait_for 'the earlier version' version "$BEFORE"
   sleep 20
   wait_for 'the database' 'state notes' running
@@ -179,8 +190,6 @@ fi
 step 'An upgrade that does not start goes back on its own'
 # Every text keeps its length, so that the binary stays whole. A short text would
 # not work, because the compiler can turn it into instructions.
-NEWER="$(echo "$THIS" | tr 0-9 9)"
-BROKEN="${NEWER%9}8"
 PATTERN="$(echo "$THIS" | sed 's/\./\\./g')"
 LC_ALL=C sed "s/$PATTERN/$BROKEN/g; s/FROM users/FROM uzers/g" this-version >broken
 grep -q 'FROM uzers' broken
@@ -234,6 +243,45 @@ check_visits
 kill "$VISITOR"
 VISITOR=
 
+step 'The panel asks for another version, and has no rights of its own'
+# ask <what> <how it ends>
+ask() {
+  api POST /upgrade -d "$1"
+  wait_for 'the answer' "api GET /upgrade | jq -r .report.state" "$2"
+}
+[ "$(api GET /upgrade | jq -r .managed)" = true ]
+ask "{\"version\":\"$BROKEN\"}" failed
+api GET /upgrade | jq -r .report.error | grep uzers
+[ "$(running)" = "$THIS" ]
+ask "{\"version\":\"$NEWER\"}" succeeded
+[ "$(running)" = "$NEWER" ]
+[ "$(systemctl show plainship -p User --value)" = plainship ]
+[ "$(api GET /upgrade | jq -r .previous)" = "$THIS" ]
+ask '{"revert":true}' succeeded
+[ "$(running)" = "$THIS" ]
+[ "$(api GET /upgrade | jq -r .previous)" = null ]
+[ "$(rows)" = 1000 ]
+[ "$(docker ps -q --filter name=plainship-site-)" = "$SITE" ]
+
+step 'Someone who took over the panel cannot ask for anything else'
+echo "upgrade $NEWER" >"$WORK/not-yours"
+as_panel() {
+  runuser -u plainship -- sh -c "$1"
+  wait_for 'someone to read it' 'ls /run/plainship | wc -l' 0
+  wait_for 'the end of it' 'systemctl is-active plainship-upgrade' failed
+  [ "$(running)" = "$THIS" ]
+  systemctl reset-failed plainship-upgrade
+}
+as_panel "ln -s '$WORK/not-yours' /run/plainship/request"
+[ "$(cat "$WORK/not-yours")" = "upgrade $NEWER" ]
+as_panel "echo 'upgrade $THIS' >/run/plainship/next && mv /run/plainship/next /run/plainship/request"
+as_panel "echo 'upgrade $NEWER; touch $WORK/taken' >/run/plainship/next && mv /run/plainship/next /run/plainship/request"
+[ ! -e "$WORK/taken" ]
+if runuser -u plainship -- sh -c 'echo {} >/run/plainship-upgrade/report'; then
+  echo 'Only root should write there.'
+  exit 1
+fi
+
 step 'A damaged download changes nothing'
 echo damaged >>"releases/download/v$NEWER/$NAME"
 if plainship upgrade; then exit 1; fi
@@ -261,9 +309,10 @@ echo "$MEMORY MB"
 [ "$MEMORY" -lt 50 ]
 
 step 'A new server, where only root gets the setup link'
-systemctl stop plainship
+systemctl disable --now plainship plainship-upgrade.path
 docker ps -aq | xargs docker rm -f >/dev/null
-rm -rf /var/lib/plainship /usr/local/bin/plainship /etc/systemd/system/plainship.service
+rm -rf /var/lib/plainship /usr/local/bin/plainship /etc/systemd/system/plainship.service \
+  /etc/systemd/system/plainship-upgrade.path /etc/systemd/system/plainship-upgrade.service
 systemctl daemon-reload
 SINCE="$(date '+%Y-%m-%d %H:%M:%S')"
 ./this-version install >said

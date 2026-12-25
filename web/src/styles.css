@@ -1202,13 +1202,6 @@ details {
   }
 }
 
-.fine {
-  margin-top: 14px;
-  color: var(--soft);
-  font-size: 0.9rem;
-  text-align: center;
-}
-
 /* Before signing in */
 
 .entrance {

@@ -324,11 +324,16 @@ impl Storage {
 
     /// Every file in the folder.
     pub async fn list(&self) -> Result<Vec<Found>> {
+        self.list_in("").await
+    }
+
+    /// The files whose names start like this, after the folder.
+    pub async fn list_in(&self, start: &str) -> Result<Vec<Found>> {
         let mut found = Vec::new();
         let mut token = None;
         for _ in 0..MAX_PAGES {
             let mut action = self.bucket.list_objects_v2(Some(&self.credentials));
-            action.with_prefix(self.key(""));
+            action.with_prefix(self.key(start));
             if let Some(token) = token.take() {
                 action.with_continuation_token(token);
             }

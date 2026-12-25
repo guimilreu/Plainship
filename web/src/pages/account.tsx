@@ -3,6 +3,7 @@ import { api } from '../api'
 import { ErrorText, Field, verbatim } from '../form'
 import { useAction, useTitle } from '../hooks'
 import { Panel } from '../panel'
+import { BringBack } from './bring-back'
 
 /** The token travels after the #, which browsers never send to a server. */
 const setupToken = () => new URLSearchParams(location.hash.slice(1)).get('setup')
@@ -23,6 +24,7 @@ export function Account({ setup, onDone }: { setup: boolean; onDone: () => void 
     addEventListener('hashchange', update)
     return () => removeEventListener('hashchange', update)
   }, [])
+  const [bringingBack, setBringingBack] = useState(false)
   useTitle(setup ? 'Set up' : 'Sign in')
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
@@ -43,6 +45,7 @@ export function Account({ setup, onDone }: { setup: boolean; onDone: () => void 
     finish()
   }
   const finish = () => {
+    setBringingBack(false)
     history.replaceState(null, '', location.pathname)
     onDone()
   }
@@ -56,12 +59,14 @@ export function Account({ setup, onDone }: { setup: boolean; onDone: () => void 
         <div className="account">
           <h1>Open your setup link</h1>
           <p>
-            Plainship prints it every time it starts, so only someone with access to the server can
-            create the account. Look for the line that begins with “Create your account”.
+            Only someone with access to the server can create the account. To see the link, run this
+            on the server: <code>sudo cat /var/lib/plainship/setup-link</code>
           </p>
         </div>
       ) : credentials ? (
         <CodeForm {...credentials} onDone={finish} onBack={() => setCredentials(null)} />
+      ) : setup && token && bringingBack ? (
+        <BringBack token={token} onBack={() => setBringingBack(false)} onDone={finish} />
       ) : (
         <form className="account" onSubmit={submit}>
           <h1>{setup ? 'Your server is ready for takeoff' : 'Welcome back'}</h1>
@@ -88,6 +93,14 @@ export function Account({ setup, onDone }: { setup: boolean; onDone: () => void 
           <button className="pill dark" disabled={busy}>
             {setup ? 'Create account' : 'Sign in'}
           </button>
+          {setup && (
+            <p>
+              Did you lose a server that had Plainship?{' '}
+              <button type="button" className="link" onClick={() => setBringingBack(true)}>
+                Bring back a server
+              </button>
+            </p>
+          )}
         </form>
       )}
     </main>

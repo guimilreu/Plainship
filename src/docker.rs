@@ -205,6 +205,11 @@ impl Engine {
         }
     }
 
+    /// What tells this installation from others on the same Docker.
+    pub fn instance(&self) -> &str {
+        &self.instance
+    }
+
     /// Downloads an image. When that fails and the image is already here,
     /// returns why it failed, because an image built on this server is in no
     /// registry.
@@ -546,6 +551,15 @@ impl Engine {
             Some(builder) if builder.running => self.stop(&builder.id).await,
             _ => Ok(()),
         }
+    }
+
+    /// What BuildKit keeps between builds is only there to make them faster. Not
+    /// to be called during one.
+    pub async fn forget_builder(&self) -> Result<()> {
+        if let Some(builder) = self.service(&self.builder_name(), LABEL_BUILDER).await? {
+            self.remove(&builder.id).await?;
+        }
+        self.remove_volume(&self.builder_name()).await
     }
 
     pub async fn create_proxy(&self, spec: &ProxySpec<'_>) -> Result<String> {

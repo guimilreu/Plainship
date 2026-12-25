@@ -123,7 +123,26 @@ impl Metrics {
         *self.0.thresholds.lock().unwrap() = thresholds;
     }
 
-    /// What is running out, in words, if anything has been for a while.
+    /// Whether the disk is almost full, in words. It is apart from the rest,
+    /// because a busy CPU must not hide it.
+    pub fn disk_problem(&self) -> Option<String> {
+        let share = self
+            .0
+            .pressure
+            .lock()
+            .unwrap()
+            .get(&(SERVER, Kind::Disk))
+            .map(|pressure| (pressure.share * 100.0).round())?;
+        let usage = self.latest(SERVER)?;
+        let free = bytes(usage.disk_limit - usage.disk);
+        Some(format!(
+            "The disk is {share}% full, with {free} free. Apps and databases stop working when it \
+             fills up. Open Settings and look at Disk, which says what uses it and can remove what \
+             nobody needs. If that is not enough, get a larger disk."
+        ))
+    }
+
+    /// What else is running out, in words, if anything has been for a while.
     pub fn problem(&self, target: i64) -> Option<String> {
         let pressure = self.0.pressure.lock().unwrap();
         let usage = self.latest(target)?;
@@ -134,12 +153,6 @@ impl Metrics {
                 .map(|pressure| (pressure.share * 100.0).round())
         };
         let what = if target == SERVER { "The server" } else { "It" };
-        if let Some(share) = long(Kind::Disk, 0) {
-            let free = bytes(usage.disk_limit - usage.disk);
-            return Some(format!(
-                "The disk is {share}% full, with {free} free. Apps stop working when it fills up."
-            ));
-        }
         if let Some(share) = long(Kind::Memory, MEMORY_PATIENCE) {
             let limit = bytes(usage.memory_limit);
             return Some(format!("{what} uses {share}% of its {limit} of memory."));
@@ -529,7 +542,7 @@ fn parse_network(dev: &str) -> (i64, i64) {
     total
 }
 
-async fn disk_usage(path: &Path) -> Option<(i64, i64)> {
+pub async fn disk_usage(path: &Path) -> Option<(i64, i64)> {
     let output = Command::new("df")
         .arg("-Pk")
         .arg(path)
@@ -629,6 +642,31 @@ mod tests {
             900
         );
         assert_eq!(metrics.at(1, start - 5).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_full_disk_is_a_problem_of_its_own() {
+        let metrics = Metrics::new(test_store("metrics").await, Path::new("/"));
+        let measure = |disk: i64| {
+            let usage = Usage {
+                memory: 95,
+                memory_limit: 100,
+                disk: disk << 30,
+                disk_limit: 100 << 30,
+                ..Usage::default()
+            };
+            let found = HashMap::from([(SERVER, usage)]);
+            metrics.measure_pressure(&found, now() - MEMORY_PATIENCE);
+            *metrics.0.latest.lock().unwrap() = found;
+        };
+        measure(84);
+        assert_eq!(metrics.disk_problem(), None);
+        measure(86);
+        let problem = metrics.disk_problem().unwrap();
+        assert!(problem.starts_with("The disk is 86% full, with 14.0 GB free."));
+        assert!(metrics.problem(SERVER).unwrap().contains("memory"));
+        measure(70);
+        assert_eq!(metrics.disk_problem(), None);
     }
 
     #[tokio::test]

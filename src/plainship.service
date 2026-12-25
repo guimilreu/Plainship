@@ -37,6 +37,10 @@ ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/plainship
+# Where the panel asks for another version. See plainship-upgrade.service.
+RuntimeDirectory=plainship
+RuntimeDirectoryMode=0700
+Environment=PLAINSHIP_REQUESTS=/run/plainship
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 RestrictRealtime=yes

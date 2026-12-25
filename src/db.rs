@@ -13,6 +13,8 @@ use sqlx::{
     },
 };
 
+pub const FILE: &str = "plainship.db";
+
 /// Opens the database in `dir`, creating both when they do not exist.
 pub async fn open(dir: &Path) -> io::Result<SqlitePool> {
     fs::DirBuilder::new()
@@ -24,7 +26,7 @@ pub async fn open(dir: &Path) -> io::Result<SqlitePool> {
 
     // What it says must still be true after a power failure. A deploy that it
     // forgot, for example, would leave data that nobody knows about.
-    let options = options(dir, "plainship.db").synchronous(SqliteSynchronous::Full);
+    let options = options(dir, FILE).synchronous(SqliteSynchronous::Full);
     let pool = connect(options, 4).await?;
     migrate(&pool).await?;
     Ok(pool)
@@ -89,6 +91,19 @@ async fn migrate_logs(pool: &SqlitePool) -> io::Result<()> {
 
 async fn migrate(pool: &SqlitePool) -> io::Result<()> {
     sqlx::migrate!().run(pool).await.map_err(io::Error::other)
+}
+
+/// The last change to the structure that this version knows.
+pub fn latest() -> i64 {
+    let migrations = sqlx::migrate!();
+    migrations.iter().map(|m| m.version).max().unwrap_or(0)
+}
+
+pub fn remove(file: &Path) -> io::Result<()> {
+    match fs::remove_file(file) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
 }
 
 /// The last change to its structure, which says which versions can read it.

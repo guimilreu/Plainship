@@ -520,6 +520,21 @@ fn problems(overview: &Overview) -> Vec<Problem> {
             PATIENCE,
         ),
         general(
+            "disk",
+            "The disk is almost full",
+            &overview.disk_problem,
+            Kind::Usage,
+            0,
+        ),
+        // The key has no colon, because Docker says nothing about this one.
+        general(
+            "panel",
+            "The panel has no good backup",
+            &overview.backup_problem,
+            Kind::Backup,
+            0,
+        ),
+        general(
             &format!("usage:{SERVER}"),
             "The server is running out of room",
             &overview.server_problem,
@@ -601,8 +616,8 @@ fn resolved(overview: &Overview, key: &str, before: &str, now: i64) -> Option<Me
     let (kind, id) = key.split_once(':').unwrap_or((key, "0"));
     let kind = match kind {
         "deploy" => return None,
-        "usage" => Kind::Usage,
-        "backup" => Kind::Backup,
+        "usage" | "disk" => Kind::Usage,
+        "backup" | "panel" => Kind::Backup,
         "task" => return task_resolved(overview, id, before, now),
         _ => Kind::Crash,
     };
@@ -622,6 +637,8 @@ fn resolved(overview: &Overview, key: &str, before: &str, now: i64) -> Option<Me
             (Some(app), Kind::Crash) => format!("{} is running again", app.name),
             (Some(app), Kind::Backup) => format!("{} has a good backup again", app.name),
             (Some(app), _) => format!("{} is back within its limits", app.name),
+            (None, Kind::Backup) => "The panel has a good backup again".into(),
+            (None, _) if key == "disk" => "The disk has room again".into(),
             (None, _) => "The server is fine again".into(),
         },
         text: format!("Before: {before}."),
@@ -854,6 +871,38 @@ mod tests {
                 "The task “job-7” of app-1 works again".to_owned(),
             ),
         ];
+        assert_eq!(told, expected);
+    }
+
+    #[tokio::test]
+    async fn the_disk_is_told_apart_from_the_rest() {
+        let alerts = alerts().await;
+        let busy = Overview {
+            server_problem: Some("The server uses 95% of its memory.".into()),
+            ..Overview::default()
+        };
+        let full = Overview {
+            disk_problem: Some("The disk is 90% full.".into()),
+            backup_problem: Some("The last backup of the panel failed.".into()),
+            ..busy.clone()
+        };
+        let mut told = Vec::new();
+        for (at, overview) in [(0, &busy), (5, &full), (10, &busy), (10 + QUIET, &busy)] {
+            for (_, message) in alerts.compare(overview, at).await.unwrap() {
+                told.push((at, message.title));
+            }
+        }
+        let expected = [
+            (0, "The server is running out of room"),
+            (5, "The disk is almost full"),
+            (5, "The panel has no good backup"),
+            (10 + QUIET, "The disk has room again"),
+            (10 + QUIET, "The panel has a good backup again"),
+        ];
+        let expected = expected.map(|(at, title)| (at, title.to_owned()));
+        told.sort();
+        let mut expected = expected.to_vec();
+        expected.sort();
         assert_eq!(told, expected);
     }
 

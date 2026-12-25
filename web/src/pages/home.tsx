@@ -12,20 +12,24 @@ import {
   needsAttention,
   poseOf,
 } from '../status'
+import { Returns, useReturns } from '../recovery'
 import { useTime } from '../time'
 import { UsagePanel, bytes } from '../usage'
 
 export function Home() {
   const { overview } = useLive()
   const { at } = useTime()
+  const recovery = useReturns()
   useTitle('Apps')
   if (!overview) return <Loading />
 
   const { apps } = overview
+  const isNow = at === null
   const sorted = apps.toSorted((a, b) => +needsAttention(b) - +needsAttention(a))
   return (
     <>
-      <Summary overview={overview} />
+      <Summary overview={overview} isMoving={isNow && recovery.isMoving} />
+      {isNow && <Returns {...recovery} />}
       {apps.length > 0 && (
         <ul className="grid below">
           {sorted.map((app) => (
@@ -33,7 +37,7 @@ export function Home() {
               <Tile app={app} />
             </li>
           ))}
-          {at === null && (
+          {isNow && (
             <li>
               <Link href="/new" className="tile add">
                 <PlusIcon weight="bold" />
@@ -63,8 +67,8 @@ function Tile({ app }: { app: AppStatus }) {
   )
 }
 
-function Summary({ overview }: { overview: Overview }) {
-  const { docker_error, proxy_error, server_problem, usage, apps } = overview
+function Summary({ overview, isMoving }: { overview: Overview; isMoving: boolean }) {
+  const { docker_error, proxy_error, server_problem, disk_problem, usage, apps } = overview
   const { at } = useTime()
   const troubled = apps.filter(needsAttention)
   const deploying = apps.find((app) => app.state === 'deploying')
@@ -106,6 +110,20 @@ function Summary({ overview }: { overview: Overview }) {
           </Link>
         </div>
       </Panel>
+    )
+  }
+  if (isMoving) {
+    return (
+      <Message usage={usage} pose="warming" title="Your apps are coming back">
+        <p data-clear>Each one gets its data first, and starts after that.</p>
+      </Message>
+    )
+  }
+  if (disk_problem) {
+    return (
+      <Message usage={usage} pose="flying" title="The disk is almost full">
+        <p data-clear>{disk_problem}</p>
+      </Message>
     )
   }
   if (server_problem) {

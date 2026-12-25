@@ -12,13 +12,13 @@ const ACCESS_KEY: &str = "plainship-test";
 const SECRET_KEY: &str = "only-for-this-test";
 
 /// A real S3 server.
-struct Storage {
+pub struct Storage {
     container: String,
     url: String,
 }
 
 impl Storage {
-    async fn start() -> Self {
+    pub async fn start() -> Self {
         let container = docker(&[
             "run",
             "--detach",
@@ -50,7 +50,7 @@ impl Storage {
         panic!("the storage did not start");
     }
 
-    fn destination(&self) -> Value {
+    pub fn destination(&self) -> Value {
         json!({
             "endpoint": self.url,
             "region": "",
@@ -69,17 +69,17 @@ impl Drop for Storage {
 }
 
 impl Panel {
-    async fn put(&self, path: &str, body: Value) -> StatusCode {
+    pub async fn put(&self, path: &str, body: Value) -> StatusCode {
         self.send(Method::PUT, path, body).await.0
     }
 
-    async fn connection(&self, name: &str) -> String {
+    pub async fn connection(&self, name: &str) -> String {
         let details = self.get(&format!("/api/apps/{name}")).await;
         details["connection"].as_str().unwrap().to_owned()
     }
 
     /// Makes a backup and waits until it was tested.
-    async fn back_up(&self, name: &str) -> Value {
+    pub async fn back_up(&self, name: &str) -> Value {
         let path = format!("/api/apps/{name}/backups");
         assert_eq!(self.post(&path, Value::Null).await, StatusCode::ACCEPTED);
         for _ in 0..240 {
@@ -102,7 +102,7 @@ impl Panel {
         self.wait_deploy(name, last.as_i64().unwrap(), state).await
     }
 
-    async fn create_database(&self, name: &str, kind: &str, version: &str) {
+    pub async fn create_database(&self, name: &str, kind: &str, version: &str) {
         let app = json!({
             "name": name, "database": kind, "version": version, "memory_mb": 256,
         });
@@ -110,7 +110,7 @@ impl Panel {
         self.wait_state(name, "running").await;
     }
 
-    async fn delete(&self, name: &str) {
+    pub async fn delete(&self, name: &str) {
         let path = format!("/api/apps/{name}");
         let (status, body) = self.send(Method::DELETE, &path, Value::Null).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
@@ -127,11 +127,11 @@ fn sql(url: &str, query: &str) -> String {
     ask(POSTGRES, "psql", &[url, "-qtAc", query])
 }
 
-fn redis(url: &str, command: &[&str]) -> String {
+pub fn redis(url: &str, command: &[&str]) -> String {
     ask(REDIS, "redis-cli", &[&["-u", url], command].concat())
 }
 
-fn volumes(name: &str) -> usize {
+pub fn volumes(name: &str) -> usize {
     let filter = format!("name=-{name}-");
     docker(&["volume", "ls", "-q", "--filter", &filter])
         .lines()

@@ -148,7 +148,7 @@ pub struct Apps {
     pub proxy: Proxy,
     pub github: GitHub,
     pub journals: Journals,
-    builder: Builder,
+    pub builder: Builder,
     /// Two operations on the same app would fight over its container.
     locks: Arc<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
     steps: Arc<Mutex<HashMap<i64, Step>>>,
@@ -789,6 +789,26 @@ impl Apps {
     fn set_step(&self, app: &App, step: Step) {
         self.steps.lock().unwrap().insert(app.id, step);
         self.changed.notify_one();
+    }
+
+    /// Whether something is going on that a restart of the panel would end.
+    pub async fn is_busy(&self) -> Result<bool> {
+        let found = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM deploys WHERE status = 'active')
+             OR EXISTS (SELECT 1 FROM backups WHERE status = 'active')
+             OR EXISTS (SELECT 1 FROM recovery WHERE status IN ('waiting', 'active'))",
+        );
+        Ok(found.fetch_one(&self.db).await?)
+    }
+
+    /// The images that Plainship brought to this server for some app.
+    pub async fn own_images(&self) -> Result<HashSet<String>> {
+        let found: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT image_id FROM deploys WHERE own_image = 1 AND image_id IS NOT NULL",
+        )
+        .fetch_all(&self.db)
+        .await?;
+        Ok(found.into_iter().collect())
     }
 
     pub fn step(&self, app_id: i64) -> Option<Step> {

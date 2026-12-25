@@ -36,6 +36,8 @@ const DRAIN: Duration = Duration::from_secs(10);
 const DEFAULT_PORT: i64 = 3000;
 /// Versions that can come back at once, because their image is still here.
 const KEPT_IMAGES: usize = 5;
+/// The same, after someone asked for more space.
+const SPARED_IMAGES: usize = 2;
 const KEPT_DEPLOYS: i64 = 50;
 /// How long to wait before trying again what has to work in the end.
 const RETRY: Duration = Duration::from_secs(5);
@@ -807,6 +809,18 @@ impl Apps {
             self.journals.remove(id);
         }
 
+        let (deploys, kept) = self.deploys_with_images(app, KEPT_IMAGES).await?;
+        self.remove_images(&deploys, &kept).await?;
+        self.remove_unknown_images(app).await
+    }
+
+    /// The deploys whose image is here, and the images of the last `keep`
+    /// versions among them.
+    async fn deploys_with_images(
+        &self,
+        app: &App,
+        keep: usize,
+    ) -> Result<(Vec<Deploy>, HashSet<String>)> {
         let deploys: Vec<Deploy> = sqlx::query_as(
             "SELECT * FROM deploys WHERE app_id = ? AND image_id IS NOT NULL ORDER BY id DESC",
         )
@@ -817,15 +831,48 @@ impl Apps {
         for deploy in &deploys {
             let wanted = match deploy.status.as_str() {
                 "active" => true,
-                "succeeded" => kept.len() < KEPT_IMAGES,
+                "succeeded" => kept.len() < keep,
                 _ => false,
             };
             if wanted {
                 kept.extend(deploy.image_id.clone());
             }
         }
-        self.remove_images(&deploys, &kept).await?;
-        self.remove_unknown_images(app).await
+        Ok((deploys, kept))
+    }
+
+    /// The images that `forget_spare_images` would remove.
+    pub async fn spare_images(&self) -> Result<HashSet<String>> {
+        let (mut spare, mut needed) = (HashSet::new(), HashSet::new());
+        for app in self.list().await? {
+            let (deploys, kept) = self.deploys_with_images(&app, SPARED_IMAGES).await?;
+            for deploy in deploys {
+                let Some(id) = deploy.image_id else { continue };
+                if deploy.own_image && !kept.contains(&id) {
+                    spare.insert((app.id, id));
+                } else {
+                    needed.insert(id);
+                }
+            }
+        }
+        // One that another app also ran stays, whoever has it.
+        let apps = |id: &str| spare.iter().filter(|(_, other)| other == id).count();
+        let is_spare = |id: &&String| !needed.contains(*id) && apps(id) == 1;
+        Ok(spare
+            .iter()
+            .map(|(_, id)| id)
+            .filter(is_spare)
+            .cloned()
+            .collect())
+    }
+
+    /// Removes the versions that nobody needs soon, when the disk is full. The
+    /// one that runs and the one before it stay.
+    pub async fn forget_spare_images(&self, app: &App) -> Result<()> {
+        // A deploy could be about to use one of them.
+        let _guard = self.lock(app).await?;
+        let (deploys, kept) = self.deploys_with_images(app, SPARED_IMAGES).await?;
+        self.remove_images(&deploys, &kept).await
     }
 
     /// Removes images of deploys that were canceled while Docker stored them.

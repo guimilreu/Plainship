@@ -1,0 +1,16 @@
+# Written by `plainship install`, which replaces it on every upgrade.
+# Runs as root for a moment, when the panel asks for another version. It reads
+# one small file, and only accepts a newer version or the one before.
+
+[Unit]
+Description=Another version of Plainship
+Documentation=https://github.com/guimilreu/Plainship
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/plainship requested
+TimeoutStartSec=1800
+# The panel reads there how it went, and only root writes.
+RuntimeDirectory=plainship-upgrade
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes

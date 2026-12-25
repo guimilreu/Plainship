@@ -5,6 +5,7 @@ mod assistant;
 mod data;
 mod github;
 mod inside;
+mod operation;
 mod security;
 mod telemetry;
 
@@ -51,13 +52,21 @@ impl Panel {
     }
 
     fn start_with(data: PathBuf, github: Option<&str>) -> Self {
+        let envs: Vec<_> = github
+            .map(|api| ("PLAINSHIP_GITHUB_API", api))
+            .into_iter()
+            .collect();
+        Self::start_at(data, "127.0.0.1:0", &envs)
+    }
+
+    fn start_at(data: PathBuf, address: &str, envs: &[(&str, &str)]) -> Self {
         let (http_port, https_port) = (free_port(), free_port());
         let mut process = Command::new(env!("CARGO_BIN_EXE_plainship"))
-            .args(["serve", "--addr", "127.0.0.1:0", "--data"])
+            .args(["serve", "--addr", address, "--data"])
             .arg(&data)
             .args(["--http-port", &http_port.to_string()])
             .args(["--https-port", &https_port.to_string()])
-            .envs(github.map(|api| ("PLAINSHIP_GITHUB_API", api)))
+            .envs(envs.iter().copied())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();

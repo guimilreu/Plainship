@@ -1,0 +1,12 @@
+# Written by `plainship install`, which replaces it on every upgrade.
+# Notices when the panel asks for another version.
+
+[Unit]
+Description=Requests from Plainship for another version
+Documentation=https://github.com/guimilreu/Plainship
+
+[Path]
+PathExists=/run/plainship/request
+
+[Install]
+WantedBy=multi-user.target

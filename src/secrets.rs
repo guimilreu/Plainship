@@ -48,6 +48,10 @@ impl Secrets {
         Ok(Self(cipher))
     }
 
+    pub fn from_key(key: [u8; 32]) -> Self {
+        Self(XChaCha20Poly1305::new(&key.into()))
+    }
+
     #[cfg(test)]
     pub fn test() -> Self {
         Self(XChaCha20Poly1305::new(&[7; 32].into()))
@@ -56,10 +60,15 @@ impl Secrets {
     /// `context` says what the value is for. Decrypting requires the same one,
     /// so a value moved to another place in the database is refused.
     pub fn encrypt(&self, context: &str, value: &str) -> Result<Vec<u8>> {
+        self.seal(context.as_bytes(), value.as_bytes())
+    }
+
+    /// The same, for what is not text.
+    pub fn seal(&self, context: &[u8], value: &[u8]) -> Result<Vec<u8>> {
         let nonce = random::<NONCE_BYTES>().map_err(|err| Error::Internal(err.to_string()))?;
         let payload = Payload {
-            msg: value.as_bytes(),
-            aad: context.as_bytes(),
+            msg: value,
+            aad: context,
         };
         let encrypted = self
             .0
@@ -76,22 +85,24 @@ impl Secrets {
                     .into(),
             )
         };
-        let (nonce, encrypted) = stored
-            .split_first_chunk::<NONCE_BYTES>()
+        let value = self
+            .open_sealed(context.as_bytes(), stored)
             .ok_or_else(unreadable)?;
+        String::from_utf8(value).map_err(|_| unreadable())
+    }
+
+    /// What `seal` returned, unless the key or the context is another one.
+    pub fn open_sealed(&self, context: &[u8], stored: &[u8]) -> Option<Vec<u8>> {
+        let (nonce, encrypted) = stored.split_first_chunk::<NONCE_BYTES>()?;
         let payload = Payload {
             msg: encrypted,
-            aad: context.as_bytes(),
+            aad: context,
         };
-        let value = self
-            .0
-            .decrypt(&XNonce::from(*nonce), payload)
-            .map_err(|_| unreadable())?;
-        String::from_utf8(value).map_err(|_| unreadable())
+        self.0.decrypt(&XNonce::from(*nonce), payload).ok()
     }
 }
 
-fn random<const N: usize>() -> io::Result<[u8; N]> {
+pub fn random<const N: usize>() -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(io::Error::other)?;
     Ok(bytes)

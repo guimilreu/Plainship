@@ -67,6 +67,8 @@ export interface Overview {
   proxy_error: string | null
   /** Set when the server is running out of something. */
   server_problem: string | null
+  /** Set when the disk is almost full. */
+  disk_problem: string | null
   usage: Usage | null
   apps: AppStatus[]
 }
@@ -210,6 +212,74 @@ export interface Task extends TaskPlan {
   id: number
   next_at: number
   last: TaskRun | null
+}
+
+/** An app on its way back from the backup of another server. */
+export interface Return {
+  name: string
+  kind: Kind
+  status: 'waiting' | 'active' | 'succeeded' | 'failed'
+  has_data: boolean
+  backup_at: number | null
+  error: string | null
+}
+
+/** What a backup of a panel would bring back. */
+export interface PanelPreview {
+  key: string
+  at: number
+  version: string
+  email: string | null
+  apps: { name: string; kind: Kind; has_data: boolean; backup_at: number | null }[]
+  copies: { key: string; at: string }[]
+}
+
+export interface PanelBackupStatus {
+  enabled: boolean
+  /** Whether there is a storage for it. */
+  ready: boolean
+  last: { at: number; error: string | null; good_at: number | null; size: number | null } | null
+}
+
+export interface Release {
+  version: string
+  notes: string
+  at: string
+}
+
+export interface UpgradeStatus {
+  version: string
+  /** Whether the panel can install another version. */
+  managed: boolean
+  check: boolean
+  checked_at: number | null
+  error: string | null
+  releases: Release[]
+  previous: string | null
+  report: {
+    state: 'active' | 'succeeded' | 'failed'
+    reverts: boolean
+    version: string
+    error: string | null
+    at: number
+  } | null
+}
+
+/** All of it in bytes. */
+export interface DiskReport {
+  total: number
+  free: number
+  parts: {
+    apps: number
+    old_versions: number
+    builds: number
+    data: number
+    panel: number
+    other_docker: number
+    everything_else: number
+  }
+  /** What can go. `versions` is how many. */
+  spare: { old_versions: number; versions: number; builds: number }
 }
 
 export interface Variable {
@@ -378,6 +448,25 @@ export const api = {
   destination: () => request<Destination | undefined>('GET', '/backups'),
   setDestination: (destination: Destination) => request<void>('PUT', '/backups', destination),
   forgetDestination: () => request<void>('DELETE', '/backups'),
+  lookForPanel: (token: string, destination: Destination, code: string, key?: string) =>
+    request<PanelPreview>('POST', '/recovery/look', { token, destination, code, key }),
+  bringPanelBack: (token: string, destination: Destination, code: string, key: string) =>
+    request<void>('POST', '/recovery/start', { token, destination, code, key }),
+  returns: () => request<Return[]>('GET', '/recovery'),
+  retryReturn: (name: string, empty: boolean) =>
+    request<void>('POST', `/recovery/apps/${encodeURIComponent(name)}`, { empty }),
+  dismissReturns: () => request<void>('DELETE', '/recovery'),
+  panelBackup: () => request<PanelBackupStatus>('GET', '/panel/backup'),
+  setPanelBackup: (enabled: boolean) =>
+    request<{ code: string | null }>('PUT', '/panel/backup', { enabled }),
+  backUpPanel: () => request<void>('POST', '/panel/backup/run'),
+  upgrades: () => request<UpgradeStatus>('GET', '/upgrade'),
+  setUpgradeCheck: (check: boolean) => request<void>('PUT', '/upgrade', { check }),
+  upgrade: (wish: { version: string } | { revert: true }) =>
+    request<void>('POST', '/upgrade', wish),
+  disk: () => request<DiskReport>('GET', '/disk'),
+  cleanDisk: () =>
+    request<{ freed: number; skipped: string[]; report: DiskReport }>('POST', '/disk/clean'),
   addDomain: (name: string, domain: string) =>
     request<void>('POST', app(name, '/domains'), { domain }),
   removeDomain: (name: string, domain: string) =>

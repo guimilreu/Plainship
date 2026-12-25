@@ -8,6 +8,7 @@ mod backups;
 mod builder;
 mod cron;
 mod db;
+mod disk;
 mod docker;
 mod error;
 mod files;
@@ -19,19 +20,23 @@ mod journal;
 mod logs;
 mod metrics;
 mod monitor;
+mod panel_backup;
 mod programs;
 mod proxy;
+mod recovery;
 mod secrets;
 mod server;
 mod settings;
 mod storage;
 mod tasks;
 mod terminals;
+mod upgrade;
 
 use std::{
     env, io,
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{Command, ExitCode},
     sync::Arc,
 };
 
@@ -50,6 +55,7 @@ use crate::{
     assistant::Assistant,
     auth::Auth,
     backups::Backups,
+    disk::Disk,
     docker::Engine,
     files::Files,
     github::GitHub,
@@ -59,12 +65,15 @@ use crate::{
     logs::Logs,
     metrics::Metrics,
     monitor::Monitor,
+    panel_backup::PanelBackups,
     programs::Programs,
     proxy::{Proxy, SOCKET_FILE},
+    recovery::Recovery,
     secrets::Secrets,
     settings::Sealed,
     tasks::Tasks,
     terminals::Terminals,
+    upgrade::Upgrades,
 };
 
 // Loopback by default: exposing the panel must be an explicit choice.
@@ -120,6 +129,8 @@ async fn main() -> ExitCode {
         ["upgrade"] => install::upgrade(None).await,
         ["upgrade", version] => install::upgrade(Some(version)).await,
         ["revert"] => install::revert().await,
+        // Not in the usage, because only plainship-upgrade.service needs it.
+        ["requested"] => install::requested().await,
         ["reset-password"] => reset_password(Path::new(install::DATA)).await,
         ["reset-password", "--data", data] => reset_password(Path::new(data)).await,
         _ => return usage(),
@@ -179,6 +190,7 @@ async fn serve(options: Options) -> io::Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
 
+    recovery::finish(&options.data)?;
     let db = db::open(&options.data).await?;
     let instance = auth::token().map_err(io::Error::other)?;
     let instance = db::setting_or(&db, "instance", &instance[..16])
@@ -238,12 +250,30 @@ async fn serve(options: Options) -> io::Result<()> {
     let terminals = Terminals::new(programs.clone());
     let tasks = Tasks::new(state.clone(), programs.clone());
     let backups = Backups::new(
-        state,
+        state.clone(),
         engine.clone(),
         apps.clone(),
         metrics.clone(),
         sealed.clone(),
     );
+    let restart = CancellationToken::new();
+    let panel_backups = PanelBackups::new(
+        state.clone(),
+        &options.data,
+        sealed.clone(),
+        apps.clone(),
+        backups.clone(),
+    );
+    let recovery = Recovery::new(
+        state,
+        &options.data,
+        engine.clone(),
+        apps.clone(),
+        backups.clone(),
+        restart.clone(),
+    );
+    let upgrades = Upgrades::new(sealed.clone()).map_err(io::Error::other)?;
+    let disk = Disk::new(engine.clone(), apps.clone(), &options.data).map_err(io::Error::other)?;
     let logs = Logs::open(db::open_logs(&options.data).await?, sealed)
         .await
         .map_err(io::Error::other)?;
@@ -256,12 +286,16 @@ async fn serve(options: Options) -> io::Result<()> {
         history: History::open(store).await.map_err(io::Error::other)?,
         alerts,
         tasks: tasks.clone(),
+        panel_backups: panel_backups.clone(),
     };
     let (overview_tx, overview) = watch::channel(None);
     tokio::spawn(monitor.clone().watch(overview_tx));
     tokio::spawn(proxy.watch());
     tokio::spawn(backups.clone().watch());
     tokio::spawn(tasks.clone().watch());
+    tokio::spawn(panel_backups.clone().watch());
+    tokio::spawn(recovery.clone().watch());
+    tokio::spawn(upgrades.clone().watch());
 
     let closing = CancellationToken::new();
     let assistant = Assistant::open(
@@ -286,6 +320,10 @@ async fn serve(options: Options) -> io::Result<()> {
         terminals: terminals.clone(),
         tasks: tasks.clone(),
         commands: Semaphore::new(MAX_COMMANDS),
+        panel_backups,
+        recovery,
+        upgrades,
+        disk,
         overview,
         closing: closing.clone(),
     });
@@ -300,10 +338,12 @@ async fn serve(options: Options) -> io::Result<()> {
         .into_future(),
     );
     server::notify_ready()?;
+    let ending = restart.clone();
     let served = server::serve(listener, router, async move {
         tokio::select! {
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
+            () = ending.cancelled() => {}
         }
         closing.cancel();
     })
@@ -312,6 +352,13 @@ async fn serve(options: Options) -> io::Result<()> {
     // Even when a request was stuck, because an app can be waiting for its files
     // to be copied, and programs inside of the apps have to end.
     tokio::join!(backups.close(), terminals.close(), tasks.close());
+    if restart.is_cancelled() {
+        // The same process, so that systemd and whoever started it see no end.
+        // Nothing of what this panel knew is left in memory after that.
+        return Err(Command::new(env::current_exe()?)
+            .args(env::args_os().skip(1))
+            .exec());
+    }
     served
 }
 

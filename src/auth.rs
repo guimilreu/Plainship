@@ -9,7 +9,10 @@ use std::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -64,6 +67,8 @@ pub struct Auth {
     setup_token: Mutex<Option<String>>,
     /// Where the setup link is, for whoever can read the files of the panel.
     setup_file: PathBuf,
+    /// Whether another panel is about to take the place of this one.
+    replaced: AtomicBool,
     attempts: Attempts,
     /// The two-factor key that someone is adding to an app right now.
     pending: Mutex<Option<two_factor::Pending>>,
@@ -86,6 +91,7 @@ impl Auth {
             secrets,
             setup_token: Mutex::new(setup_token),
             setup_file: data.join(SETUP_FILE),
+            replaced: AtomicBool::new(false),
             attempts: Attempts::default(),
             pending: Mutex::default(),
             ended: Notify::new(),
@@ -131,15 +137,7 @@ impl Auth {
     ) -> Result<String> {
         let email = valid_email(email)?;
         valid_password(password)?;
-        let expected = self.setup_token().ok_or_else(|| {
-            Error::Conflict("Plainship is already set up. Sign in instead.".into())
-        })?;
-        self.attempts.check(ip)?;
-        if !same(token, &expected) {
-            return Err(Error::Forbidden(
-                "This setup link is not valid. Restart Plainship to get another one.",
-            ));
-        }
+        self.check_setup(ip, token)?;
 
         let password_hash = self.hash_password(password).await?;
         // The guard decides who wins if two people open the link at once.
@@ -158,9 +156,33 @@ impl Auth {
             // It leads nowhere now.
             eprintln!("error: could not remove the setup link: {err}");
         }
-        self.attempts.succeeded(ip);
         self.record(Who::Person, ip, "Created the account").await;
         self.open_session(inserted).await
+    }
+
+    /// Whether someone has the setup link, and it still leads somewhere.
+    pub fn check_setup(&self, ip: IpAddr, token: &str) -> Result<()> {
+        let expected = self.setup_token().ok_or_else(|| {
+            Error::Conflict("Plainship is already set up. Sign in instead.".into())
+        })?;
+        self.attempts.check(ip)?;
+        if !same(token, &expected) {
+            return Err(Error::Forbidden(
+                "This setup link is not valid. Restart Plainship to get another one.",
+            ));
+        }
+        self.attempts.succeeded(ip);
+        if self.replaced.load(Ordering::SeqCst) {
+            return Err(Error::Conflict(
+                "Another panel is coming back here. Wait a moment, and sign in.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Nobody can create an account that would be lost a moment later.
+    pub fn set_replaced(&self, replaced: bool) {
+        self.replaced.store(replaced, Ordering::SeqCst);
     }
 
     /// Opens no session until everything is right. The password comes again with

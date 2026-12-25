@@ -98,7 +98,10 @@ fn sentence(method: &Method, route: &str) -> Option<&'static str> {
         ("PUT", "/api/panel/backup") => "Changed the backup of the panel",
         ("POST", "/api/panel/backup/run") => "Backed up the panel",
         ("POST", "/api/disk/clean") => "Freed space on the disk",
-        ("POST", "/api/upgrade") => "Started an upgrade of Plainship",
+        ("POST", "/api/upgrade") => "Started to install another version of Plainship",
+        ("PUT", "/api/upgrade") => "Changed whether Plainship looks for new versions",
+        ("DELETE", "/api/recovery") => "Closed the report of the recovery",
+        ("POST", "/api/recovery/apps/{name}") => "Tried to bring back {name} again",
         ("PUT", "/api/alerts") => "Changed the alerts",
         ("POST", "/api/alerts/test") => "Sent a test alert",
         ("PUT", "/api/retention") => "Changed how long logs are kept",
@@ -217,7 +220,14 @@ mod tests {
 
     /// The ones that work without a session. They write down what matters by
     /// themselves.
-    const PUBLIC: [&str; 4] = ["/api/setup", "/api/sign-in", "/api/github/webhook", "/mcp"];
+    const PUBLIC: [&str; 6] = [
+        "/api/setup",
+        "/api/sign-in",
+        "/api/github/webhook",
+        "/mcp",
+        "/api/recovery/look",
+        "/api/recovery/start",
+    ];
 
     /// The routes in the source of a file that do more than read, because the
     /// router cannot be asked.

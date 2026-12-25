@@ -27,9 +27,9 @@ use crate::{
     journal::Journal,
 };
 
-const IMAGE: &str = "moby/buildkit:v0.35.2-rootless";
+pub const IMAGE: &str = "moby/buildkit:v0.35.2-rootless";
 /// Builds repositories that have no Dockerfile.
-const RAILPACK: &str = "ghcr.io/railwayapp/railpack-frontend:v0.46.2";
+pub const RAILPACK: &str = "ghcr.io/railwayapp/railpack-frontend:v0.46.2";
 const WORK: &str = "/work";
 /// The task of the container that plans a build.
 const PLAN: &str = "plan";
@@ -108,6 +108,16 @@ impl Builder {
     pub async fn turn(&self) -> Result<OwnedSemaphorePermit> {
         let turn = self.turn.clone().acquire_owned().await;
         turn.map_err(|err| Error::Internal(err.to_string()))
+    }
+
+    /// Removes what earlier builds left to make the next ones faster. Returns
+    /// whether it could, because it does not wait for a build.
+    pub async fn forget(&self) -> Result<bool> {
+        let Ok(_turn) = self.turn.clone().try_acquire_owned() else {
+            return Ok(false);
+        };
+        self.engine.forget_builder().await?;
+        Ok(true)
     }
 
     /// Builds the code in `archive`, a compressed tar as GitHub makes them.

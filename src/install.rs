@@ -7,7 +7,7 @@
 use std::{
     env, fs, io,
     os::unix::{
-        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -21,17 +21,33 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::{
     auth::{self, SETUP_FILE},
-    db,
+    db::{self, now, remove},
+    upgrade::{REPORT_FILE, REQUEST_FILE, Report, ReportState, Request, Version, reports},
 };
 
 pub const DATA: &str = "/var/lib/plainship";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BINARY: &str = "/usr/local/bin/plainship";
 const UNIT: &str = "/etc/systemd/system/plainship.service";
+/// Where the panel asks for another version, as `UNIT` says.
+const REQUESTS: &str = "/run/plainship";
+/// What starts `requested`, and with which rights.
+const UPGRADE_UNITS: [(&str, &str); 2] = [
+    (
+        "/etc/systemd/system/plainship-upgrade.path",
+        include_str!("plainship-upgrade.path"),
+    ),
+    (
+        "/etc/systemd/system/plainship-upgrade.service",
+        include_str!("plainship-upgrade.service"),
+    ),
+];
 const APPARMOR: &str = "/etc/apparmor.d/plainship-builder";
 /// For downloads and the previous version. Only root can write here, because
 /// root runs what is inside.
 const LIBRARY: &str = "/usr/local/lib/plainship";
+/// Tells the panel, which cannot look in there, which version it can go back to.
+pub const PREVIOUS_VERSION: &str = "/usr/local/lib/plainship.previous";
 const USER: &str = "plainship";
 const RELEASES: &str = "https://github.com/guimilreu/Plainship/releases";
 
@@ -57,7 +73,10 @@ impl Previous {
         fs::copy(BINARY, &self.binary)?;
         fs::copy(UNIT, &self.unit)?;
         remove(&self.state)?;
-        db::copy(&state(), &self.state).await
+        db::copy(&state(), &self.state).await?;
+        let version = version_of(&self.binary).unwrap_or_default();
+        fs::write(PREVIOUS_VERSION, format!("{version}\n"))?;
+        fs::set_permissions(PREVIOUS_VERSION, fs::Permissions::from_mode(0o644))
     }
 
     fn is_whole(&self) -> bool {
@@ -67,9 +86,14 @@ impl Previous {
     }
 
     fn forget(&self) -> io::Result<()> {
-        [&self.binary, &self.unit, &self.state]
-            .into_iter()
-            .try_for_each(|file| remove(file))
+        [
+            Path::new(PREVIOUS_VERSION),
+            &self.binary,
+            &self.unit,
+            &self.state,
+        ]
+        .into_iter()
+        .try_for_each(remove)
     }
 }
 
@@ -185,13 +209,78 @@ pub async fn upgrade(version: Option<&str>) -> io::Result<()> {
     }
     println!("Installing Plainship {found}.");
     drop(lock);
-    let installed = Command::new(&next).arg("install").status()?.success();
+    let output = Command::new(&next)
+        .arg("install")
+        .stdout(Stdio::inherit())
+        .output()?;
     remove(&next)?;
-    if installed {
-        Ok(())
-    } else {
-        Err(io::Error::other("The upgrade was not finished."))
+    if output.status.success() {
+        return Ok(());
     }
+    let said = String::from_utf8_lossy(&output.stderr);
+    let said = said.trim();
+    Err(io::Error::other(match said.strip_prefix("error: ") {
+        Some(reason) => reason,
+        None if said.is_empty() => "The upgrade was not finished.",
+        None => said,
+    }))
+}
+
+/// Does what the panel asked for, which runs with fewer rights than this. What
+/// it wrote is only a wish: this decides again if it is a good one.
+pub async fn requested() -> io::Result<()> {
+    if !is_root() {
+        return Err(io::Error::other("Only the service starts this."));
+    }
+    let requests = Path::new(REQUESTS);
+    let reports = reports(requests);
+    // How it went the last time is not an answer to this one.
+    remove(&reports.join(REPORT_FILE))?;
+    let request = Request::take(&requests.join(REQUEST_FILE), &reports.join(REQUEST_FILE))?;
+    let report = |state, error| {
+        let report = Report {
+            state,
+            reverts: request == Request::Revert,
+            version: installed_version().unwrap_or_default(),
+            error,
+            at: now(),
+        };
+        write_report(&reports, &report)
+    };
+    report(ReportState::Active, None)?;
+    let result = match request {
+        Request::Revert => revert().await,
+        Request::Upgrade(version) => {
+            let installed = installed_version().and_then(|text| Version::parse(&text));
+            if installed.is_some_and(|installed| installed >= version) {
+                Err(io::Error::other(format!(
+                    "Plainship {version} is not newer than the one that is installed."
+                )))
+            } else {
+                upgrade(Some(&version.to_string())).await
+            }
+        }
+    };
+    match &result {
+        Ok(()) => report(ReportState::Succeeded, None)?,
+        Err(err) => report(ReportState::Failed, Some(err.to_string()))?,
+    }
+    result
+}
+
+/// Only root and the panel can read it, because it can have lines of its
+/// journal.
+fn write_report(dir: &Path, report: &Report) -> io::Result<()> {
+    let next = dir.join("report.next");
+    remove(&next)?;
+    let mut file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o640)
+        .open(&next)?;
+    serde_json::to_writer(&mut file, report)?;
+    run("chgrp", &[USER, &next.to_string_lossy()])?;
+    fs::rename(next, dir.join(REPORT_FILE))
 }
 
 /// Goes back to the version before the last upgrade.
@@ -222,7 +311,16 @@ async fn go_back(previous: &Previous) -> io::Result<()> {
     if db::version(&state()).await.ok() != Some(before) {
         // Whole before anything is moved, because the disk can be full.
         let next = Path::new(DATA).join("plainship.db.next");
-        fs::copy(&previous.state, &next)?;
+        remove(&next)?;
+        // The service can write in this directory, and must not be able to
+        // choose, with a link, which file this replaces.
+        let mut file = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&next)?;
+        io::copy(&mut fs::File::open(&previous.state)?, &mut file)?;
+        file.sync_all()?;
         let newer = Path::new(DATA).join("plainship.db.newer");
         fs::rename(state(), &newer)?;
         for ending in ["-wal", "-shm"] {
@@ -239,14 +337,24 @@ async fn go_back(previous: &Previous) -> io::Result<()> {
     let next = format!("{UNIT}.next");
     fs::copy(&previous.unit, &next)?;
     fs::rename(next, UNIT)?;
+    if !fs::read_to_string(UNIT)?.contains(REQUESTS) {
+        // That version does not know what these are for.
+        succeeds("systemctl", &["disable", "--now", "plainship-upgrade.path"]);
+        for (file, _) in UPGRADE_UNITS {
+            remove(Path::new(file))?;
+        }
+    }
     start()?;
     previous.forget()
 }
 
+fn is_root() -> bool {
+    fs::metadata("/proc/self").is_ok_and(|process| process.uid() == 0)
+}
+
 /// Checks what every command needs, and keeps two from running at once.
 fn prepare() -> io::Result<fs::File> {
-    let is_root = fs::metadata("/proc/self").is_ok_and(|process| process.uid() == 0);
-    if !is_root {
+    if !is_root() {
         return Err(io::Error::other("Run this as root, with sudo."));
     }
     if !Path::new("/run/systemd/system").exists() {
@@ -271,6 +379,9 @@ fn put_in_place() -> io::Result<()> {
     own_data()?;
     allow_builder();
     replace(&env::current_exe()?, BINARY)?;
+    for (file, content) in UPGRADE_UNITS {
+        fs::write(file, content)?;
+    }
     fs::write(UNIT, include_str!("plainship.service"))
 }
 
@@ -293,6 +404,13 @@ fn allow_builder() {
 fn start() -> io::Result<()> {
     run("systemctl", &["daemon-reload"])?;
     run("systemctl", &["enable", "--quiet", "plainship"])?;
+    if Path::new(UPGRADE_UNITS[0].0).exists() {
+        // The panel works without it, and says so when someone needs it.
+        let path = "plainship-upgrade.path";
+        succeeds("systemctl", &["enable", "--quiet", path]);
+        succeeds("systemctl", &["reset-failed", path, "plainship-upgrade"]);
+        succeeds("systemctl", &["restart", path]);
+    }
     // Forgets earlier failures, after which systemd refuses to try.
     succeeds("systemctl", &["reset-failed", "plainship"]);
     if succeeds("systemctl", &["restart", "plainship"]) {
@@ -349,13 +467,6 @@ fn replace(from: &Path, to: &str) -> io::Result<()> {
     fs::copy(from, &next)?;
     fs::set_permissions(&next, fs::Permissions::from_mode(0o755))?;
     fs::rename(next, to)
-}
-
-fn remove(file: &Path) -> io::Result<()> {
-    match fs::remove_file(file) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
-        _ => Ok(()),
-    }
 }
 
 fn installed_version() -> Option<String> {

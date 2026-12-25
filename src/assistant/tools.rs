@@ -857,12 +857,13 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "upgrade",
-        title: "Upgrade Plainship",
-        about: "Installs the newest version of Plainship.",
+        title: "Upgrade Plainship to {version}",
+        about: "Installs a newer version of Plainship, one of those in show_upgrade.",
         warning: "The panel restarts. Your apps keep running.",
         method: Method::POST,
         path: "/api/upgrade",
         level: Level::Confirm,
+        fields: &[text("version", "Like 1.2.0.")],
         ..DEFAULTS
     },
     Tool {
@@ -1218,7 +1219,7 @@ mod tests {
     use super::*;
 
     /// Routes that change something and that no tool may reach, with the reason.
-    const NEVER: [(&str, &str); 14] = [
+    const NEVER: [(&str, &str); 16] = [
         ("POST /api/sign-out", "sessions belong to people"),
         ("PUT /api/password", "decides who gets in"),
         ("POST /api/two-factor", "decides who gets in"),
@@ -1227,7 +1228,12 @@ mod tests {
         ("POST /api/two-factor/off", "decides who gets in"),
         ("PUT /api/alerts", "takes a password"),
         ("PUT /api/backups", "takes a secret key"),
-        ("PUT /api/panel/backup", "takes a passphrase"),
+        ("PUT /api/panel/backup", "answers with the recovery code"),
+        (
+            "PUT /api/upgrade",
+            "the person decides what leaves the server",
+        ),
+        ("/api/recovery", "belongs to whoever brings back a server"),
         ("POST /api/github/manifest", "only works in a browser"),
         ("POST /api/github/connect", "only works in a browser"),
         ("/api/assistant", "its own settings, keys and confirmations"),
@@ -1239,16 +1245,10 @@ mod tests {
     ];
 
     /// Routes that other parts of 1.1.0 bring.
-    const COMING: [&str; 10] = [
+    const COMING: [&str; 4] = [
         "GET /api/catalog",
         "POST /api/catalog/{id}",
         "PUT /api/apps/{name}/domains/{domain}",
-        "GET /api/disk",
-        "POST /api/disk/clean",
-        "GET /api/upgrade",
-        "POST /api/upgrade",
-        "GET /api/panel/backup",
-        "POST /api/panel/backup/run",
         "GET /api/sessions",
     ];
 

@@ -9,6 +9,7 @@ mod data;
 mod github;
 mod inside;
 mod mcp;
+mod operation;
 mod telemetry;
 mod two_factor;
 
@@ -38,13 +39,17 @@ use crate::{
     assistant::Assistant,
     auth::Auth,
     backups::Backups,
+    disk::Disk,
     error::{Error, Result},
     files::Files,
     logs::Logs,
     monitor::{Monitor, Overview},
+    panel_backup::PanelBackups,
     programs::Programs,
+    recovery::Recovery,
     tasks::Tasks,
     terminals::Terminals,
+    upgrade::Upgrades,
 };
 
 pub struct Panel {
@@ -61,6 +66,10 @@ pub struct Panel {
     pub tasks: Tasks,
     /// How many commands can run at the same time.
     pub commands: Semaphore,
+    pub panel_backups: PanelBackups,
+    pub recovery: Recovery,
+    pub upgrades: Upgrades,
+    pub disk: Disk,
     /// Nothing until Docker answers for the first time.
     pub overview: watch::Receiver<Option<Overview>>,
     /// Ends the open streams, which would otherwise hold up a restart.
@@ -172,6 +181,24 @@ pub fn router(panel: Arc<Panel>) -> Router {
         )
         .route("/api/apps/{name}/tasks/{id}/runs", get(inside::task_runs))
         .route("/api/upcoming", get(inside::upcoming))
+        .route(
+            "/api/panel/backup",
+            get(operation::panel_backup).put(operation::set_panel_backup),
+        )
+        .route("/api/panel/backup/run", post(operation::run_panel_backup))
+        .route(
+            "/api/recovery",
+            get(operation::returns).delete(operation::dismiss_returns),
+        )
+        .route("/api/recovery/apps/{name}", post(operation::retry_return))
+        .route(
+            "/api/upgrade",
+            get(operation::upgrades)
+                .put(operation::set_upgrades)
+                .post(operation::upgrade),
+        )
+        .route("/api/disk", get(operation::disk))
+        .route("/api/disk/clean", post(operation::clean_disk))
         .route("/api/github", get(github::show).delete(github::disconnect))
         .route("/api/github/manifest", post(github::manifest))
         .route("/api/github/connect", post(github::connect))
@@ -190,6 +217,14 @@ pub fn router(panel: Arc<Panel>) -> Router {
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/api/session", get(account::session))
         .route("/api/setup", post(account::set_up).layer(small()))
+        .route(
+            "/api/recovery/look",
+            post(operation::look_for_panel).layer(small()),
+        )
+        .route(
+            "/api/recovery/start",
+            post(operation::bring_panel_back).layer(small()),
+        )
         .route("/api/sign-in", post(account::sign_in).layer(small()))
         .route(
             "/api/github/webhook",

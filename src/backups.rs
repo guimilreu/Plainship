@@ -31,7 +31,7 @@ use crate::{
     storage::{Destination, Storage, compress, decompress, read_tar},
 };
 
-const SETTINGS: &str = "backups";
+pub const SETTINGS: &str = "backups";
 const REFRESH: Duration = Duration::from_secs(30);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(20);
 const RECORD_AGAIN: Duration = Duration::from_secs(5);
@@ -370,7 +370,9 @@ impl Backups {
             .id;
         let image = self.image(app).await?;
         let pause = app.kind == Kind::App && self.schedule(app).await?.pause;
-        let key = job.storage.key(&name(app, now())?);
+        let key = job
+            .storage
+            .key(&name(app, self.0.engine.instance(), now())?);
         let read = CancellationToken::new();
         let reading = read.clone().drop_guard();
         let sent = async {
@@ -622,14 +624,20 @@ fn is_due(schedule: &Schedule, last: Option<&Record>, created_at: i64, now: i64)
 }
 
 /// Says what it is, even for someone who only has the storage.
-fn name(app: &App, at: i64) -> Result<String> {
-    let id = &auth::token()?[..6];
+fn name(app: &App, instance: &str, at: i64) -> Result<String> {
+    let id = format!("{}{}", origin(instance), &auth::token()?[..4]);
     let at = utc(at).replace(':', "-");
     Ok(format!("{}/{at}-{id}.{}", app.name, app.kind.extension()))
 }
 
+/// The part of a name that says which server made it, so that a server that
+/// takes its place does not bring back the data of another one.
+pub fn origin(instance: &str) -> &str {
+    instance.get(..6).unwrap_or(instance)
+}
+
 /// The app and the time in a name, if it is a backup of this kind.
-fn parse_name(name: &str, kind: Kind) -> Option<(String, String)> {
+pub fn parse_name(name: &str, kind: Kind) -> Option<(String, String)> {
     let (app, file) = name.split_once('/')?;
     let start = file.strip_suffix(kind.extension())?.strip_suffix('.')?;
     let (at, _) = start.rsplit_once('-')?;

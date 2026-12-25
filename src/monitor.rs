@@ -18,6 +18,7 @@ use crate::{
     error::Result,
     history::History,
     metrics::{Metrics, SERVER, Usage},
+    panel_backup::PanelBackups,
     tasks::{LastResult, Tasks},
 };
 
@@ -91,6 +92,10 @@ pub struct Overview {
     pub proxy_error: Option<String>,
     /// Set when the server is running out of something.
     pub server_problem: Option<String>,
+    /// Set when the disk is almost full.
+    pub disk_problem: Option<String>,
+    /// Why there is no good backup of the panel, when there should be one.
+    pub backup_problem: Option<String>,
     /// What the whole server uses.
     pub usage: Option<Usage>,
     pub apps: Vec<AppStatus>,
@@ -111,6 +116,7 @@ pub struct Monitor {
     pub history: History,
     pub alerts: Alerts,
     pub tasks: Tasks,
+    pub panel_backups: PanelBackups,
 }
 
 impl Monitor {
@@ -304,6 +310,8 @@ impl Monitor {
             docker_error: None,
             proxy_error: apps.proxy.problem(),
             server_problem: self.metrics.problem(SERVER),
+            disk_problem: self.metrics.disk_problem(),
+            backup_problem: self.panel_backups.problem().await?,
             usage: self.metrics.latest(SERVER),
             apps: list,
         })
