@@ -388,8 +388,12 @@ pub fn encode(path: &[u8]) -> String {
 
 /// The value of `path` in the query of an address, byte by byte.
 pub fn decode(query: &str) -> Option<Vec<u8>> {
+    value_of("path", query)
+}
+
+pub fn value_of(field: &str, query: &str) -> Option<Vec<u8>> {
     let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
-    let (_, value) = pairs.find(|(name, _)| *name == "path")?;
+    let (_, value) = pairs.find(|(name, _)| *name == field)?;
     let mut bytes = value.bytes();
     let mut path = Vec::new();
     while let Some(byte) = bytes.next() {

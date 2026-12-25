@@ -181,6 +181,7 @@ async fn reset_password(data: &Path) -> io::Result<()> {
     let email = reset.email;
     println!("Sign in with {email} and this password, then change it in the settings:\n");
     println!("  {}", reset.password);
+    println!("\nEveryone was signed out, and the access tokens of MCP clients were removed.");
     if reset.had_two_factor {
         println!("\nTwo-factor sign-in is off now. You can turn it on again in the settings.");
     }

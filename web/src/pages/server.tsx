@@ -479,7 +479,7 @@ function Password() {
   return (
     <form className="card" onSubmit={save}>
       <h2>Password</h2>
-      <p>Changing it signs you out everywhere else.</p>
+      <p>Changing it signs you out everywhere else, and ends the access of MCP clients.</p>
       <div className="fields">
         <Field
           label="Current password"

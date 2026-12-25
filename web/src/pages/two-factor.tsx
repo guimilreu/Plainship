@@ -83,7 +83,7 @@ export function TwoFactor() {
         </div>
         <Field
           label="Code"
-          hint="The 6 digits that the app shows now. Turning it on signs you out everywhere else."
+          hint="The 6 digits that the app shows now. Turning it on signs you out everywhere else, and ends the access of MCP clients."
           name="code"
           inputMode="numeric"
           required

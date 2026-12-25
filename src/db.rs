@@ -6,7 +6,7 @@ use std::{
 };
 
 use sqlx::{
-    SqlitePool,
+    ConnectOptions, Connection, SqlitePool,
     sqlite::{
         SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions,
         SqliteSynchronous,
@@ -127,6 +127,23 @@ pub async fn copy(file: &Path, to: &Path) -> io::Result<()> {
         .map_err(io::Error::other);
     pool.close().await;
     copied.map(|_| ())
+}
+
+/// Takes the conversations with the assistant out of a copy. They are encrypted,
+/// so they do not compress, and nobody needs them to bring back a server.
+pub async fn leave_out_conversations(file: &Path) -> sqlx::Result<()> {
+    let mut db = file_options(file)
+        .journal_mode(SqliteJournalMode::Delete)
+        .connect()
+        .await?;
+    for query in [
+        "DELETE FROM approvals",
+        "DELETE FROM conversations",
+        "VACUUM",
+    ] {
+        sqlx::query(query).execute(&mut db).await?;
+    }
+    db.close().await
 }
 
 /// Returns the stored value, or stores and returns the one given.

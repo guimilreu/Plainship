@@ -11,7 +11,7 @@ use serde::Serialize;
 use sha1::Sha1;
 use sqlx::{Sqlite, Transaction};
 
-use super::{Auth, hash, internal, same};
+use super::{Auth, end_access, hash, internal, same};
 use crate::{
     db::now,
     error::{Error, Result},
@@ -26,6 +26,9 @@ const RECOVERY_CODES: usize = 10;
 const RECOVERY_BYTES: usize = 10;
 /// How long someone has to scan the code and write the first one.
 const PENDING: Duration = Duration::from_secs(15 * 60);
+/// How many codes the account can try, from all addresses together.
+const MAX_CODES: usize = 20;
+const CODES_WINDOW: Duration = Duration::from_secs(60 * 60);
 const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 /// A key that no code proved yet.
@@ -141,10 +144,7 @@ impl Auth {
             return Err(already_on());
         }
         let codes = replace_codes(&mut tx, user_id).await?;
-        sqlx::query("DELETE FROM sessions WHERE user_id = ?")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
+        end_access(&mut tx, user_id).await?;
         tx.commit().await?;
         *self.pending.lock().unwrap() = None;
         self.ended.notify_waiters();
@@ -210,6 +210,9 @@ impl Auth {
                 _ => Second::Recovery,
             });
         }
+        // Only someone with the password gets here, so a stranger cannot use this
+        // to keep the owner out. The recovery codes above are too long to guess.
+        self.count_code()?;
         let secret = self.secrets.decrypt(&context(user_id), &sealed)?;
         let secret = from_base32(&secret)
             .ok_or_else(|| Error::Internal("The stored two-factor key is damaged.".into()))?;
@@ -226,8 +229,25 @@ impl Auth {
         .await?;
         Ok(match used.rows_affected() {
             0 => Second::Wrong,
-            _ => Second::App,
+            _ => {
+                self.wrong_codes.lock().unwrap().clear();
+                Second::App
+            }
         })
+    }
+
+    /// Counts a code before it is known whether it is right, like `Attempts`.
+    /// Many addresses together must not get more tries than one.
+    fn count_code(&self) -> Result<()> {
+        let mut codes = self.wrong_codes.lock().unwrap();
+        codes.retain(|at| at.elapsed() < CODES_WINDOW);
+        if codes.len() >= MAX_CODES {
+            return Err(Error::Conflict(
+                "Too many wrong codes. Try again in an hour, or use a recovery code.".into(),
+            ));
+        }
+        codes.push(Instant::now());
+        Ok(())
     }
 }
 
@@ -488,6 +508,38 @@ mod tests {
         let entries = activity.list(&visitor).await.unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].times, i64::from(Attempts::ALLOWED) - 1);
+    }
+
+    #[tokio::test]
+    async fn many_addresses_get_no_more_tries_than_one() {
+        let (auth, _, _, recovery) = turned_on().await;
+        let wrong = |n: usize| {
+            let from = IpAddr::from([10, 0, 0, n as u8]);
+            auth.sign_in(from, EMAIL, PASSWORD, Some("000000"))
+        };
+        for n in 0..MAX_CODES {
+            assert!(matches!(wrong(n).await, Err(Error::Unauthorized(_))));
+        }
+        assert!(matches!(wrong(MAX_CODES).await, Err(Error::Conflict(_))));
+        let entered = auth.sign_in(IP, EMAIL, PASSWORD, Some(&recovery[0])).await;
+        assert!(matches!(entered.unwrap(), SignIn::Done(_)));
+    }
+
+    #[tokio::test]
+    async fn a_new_password_ends_the_access_of_programs() {
+        let (auth, ..) = turned_on().await;
+        sqlx::query(
+            "INSERT INTO access_tokens (name, token_hash, created_at) VALUES ('x', x'00', 0)",
+        )
+        .execute(&auth.db)
+        .await
+        .unwrap();
+        reset_password(&auth.db).await.unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM access_tokens")
+            .fetch_one(&auth.db)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[tokio::test]

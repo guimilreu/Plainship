@@ -6,7 +6,7 @@
 
 use std::{
     fs::{self, File},
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufWriter, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -43,6 +43,7 @@ const EXTENSION: &str = "panel";
 const MAGIC: &str = "plainship panel backup ";
 const FORMAT: &str = "1";
 const MAX_HEADER: usize = 1024;
+const MB: u64 = 1024 * 1024;
 /// Far more than a panel with hundreds of apps needs. All of it is in memory
 /// for a moment.
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -150,8 +151,14 @@ impl Key {
 /// Encrypts the database in `file` and the key of its secrets.
 fn pack(key: &Key, header: &Header, secret_key: &[u8; 32], file: &Path) -> Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(secret_key.to_vec(), Compression::new(6));
-    let mut file = BufReader::new(File::open(file).map_err(internal)?);
-    io::copy(&mut file, &mut encoder).map_err(internal)?;
+    let mut file = File::open(file).map_err(internal)?;
+    // It is all in memory, so it has to stop before it is too much.
+    while encoder.get_ref().len() <= MAX_BYTES {
+        let read = io::copy(&mut (&mut file).take(MB), &mut encoder).map_err(internal)?;
+        if read == 0 {
+            break;
+        }
+    }
     let content = encoder.finish().map_err(internal)?;
     if content.len() > MAX_BYTES {
         return Err(Error::Internal(
@@ -418,6 +425,10 @@ impl PanelBackups {
             at: now(),
         };
         let (key, file) = (key.clone(), copy.clone());
+        let copied = match copied {
+            Ok(_) => db::leave_out_conversations(&copy).await,
+            Err(err) => Err(err),
+        };
         let packed = match copied {
             Ok(_) => tokio::task::spawn_blocking(move || pack(&key, &header, &secret_key, &file))
                 .await

@@ -108,7 +108,7 @@ const POINTS: Field = number(
 );
 const MEMORY: Field = number("memory_mb", "Memory limit, in MB. 512 is a good start.");
 const TASK: Field = number("id", "The task, from list_tasks.");
-const PLAN: &str = r#"{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"string"},"cron":{"type":"string"},"minutes":{"type":"integer"},"paused":{"type":"boolean"}},"required":["name","command","cron"]}"#;
+const PLAN: &str = r#"{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"string"},"cron":{"type":"string"},"minutes":{"type":"integer"},"paused":{"type":"boolean"}},"required":["name","command","cron"],"additionalProperties":false}"#;
 const PLANNED: &str = "The command runs in the shell of the container. cron has the 5 usual fields, \
                        in UTC, so convert from the time zone of the person. minutes is how long a \
                        run can take, 60 when left out.";
@@ -252,9 +252,10 @@ pub static TOOLS: &[Tool] = &[
         title: "Create {name} from {repo}",
         about: "Creates an app from a repository on GitHub, and deploys it. The name has small \
                 letters, numbers and hyphens.",
+        warning: "Its code runs on this server, next to your other apps. Only use code that you trust.",
         method: Method::POST,
         path: "/api/apps",
-        level: Level::Change,
+        level: Level::Confirm,
         fields: &[
             APP,
             MEMORY,
@@ -271,9 +272,10 @@ pub static TOOLS: &[Tool] = &[
         name: "create_app_from_image",
         title: "Create {name} from the image {image}",
         about: "Creates an app from a public Docker image, and deploys it.",
+        warning: "Its code runs on this server, next to your other apps. Only use images that you trust.",
         method: Method::POST,
         path: "/api/apps",
-        level: Level::Change,
+        level: Level::Confirm,
         fields: &[
             APP,
             MEMORY,
@@ -320,9 +322,10 @@ pub static TOOLS: &[Tool] = &[
         about: "Installs an app of the catalog, with the databases that it needs. Leave out the \
                 values that are passwords or keys: the panel makes them, or the person types them \
                 in the form of the catalog.",
+        warning: "It runs on this server and uses its memory and disk. With a domain, anyone can open it.",
         method: Method::POST,
         path: "/api/catalog/{id}",
-        level: Level::Change,
+        level: Level::Confirm,
         fields: &[
             text("id", "The id in list_catalog."),
             text("name", "The name for the new app."),
@@ -541,9 +544,10 @@ pub static TOOLS: &[Tool] = &[
         title: "Add {domain} to {name}",
         about: "Makes an app answer at a domain, with HTTPS. The person has to point the domain \
                 to this server where they bought it.",
+        warning: "Anyone who knows the domain can open the app.",
         method: Method::POST,
         path: "/api/apps/{name}/domains",
-        level: Level::Change,
+        level: Level::Confirm,
         fields: &[APP, text("domain", "Like shop.example.com.")],
         ..DEFAULTS
     },
@@ -1064,8 +1068,16 @@ impl Tool {
         let Value::Object(input) = input else {
             return Vec::new();
         };
+        // These requests replace everything, also what they do not mention.
+        let replaces = self.method == Method::PUT && self.answer == Answer::Json;
+        let left_out = self
+            .fields
+            .iter()
+            .filter(|field| replaces && input.get(field.name).is_none_or(Value::is_null))
+            .map(|field| (field.name.replace('_', " "), "back to the default".into()));
         input
             .iter()
+            .filter(|(_, value)| !(replaces && value.is_null()))
             .filter(|(name, value)| {
                 let in_title = self.title.contains(&format!("{{{name}}}"));
                 // A long value is cut in the title.
@@ -1082,6 +1094,7 @@ impl Tool {
                 }
                 value => vec![(name.replace('_', " "), plain(value))],
             })
+            .chain(left_out)
             .map(|(name, value)| (visible(&name), visible(&value)))
             .collect()
     }
@@ -1150,6 +1163,10 @@ fn fits(schema: &Value, value: &Value) -> bool {
         Value::Object(values) if schema["additionalProperties"].is_object() => values
             .values()
             .all(|value| fits(&schema["additionalProperties"], value)),
+        // What a person would be shown, but does nothing.
+        Value::Object(values) if schema["additionalProperties"] == false => values
+            .keys()
+            .all(|name| schema["properties"].get(name).is_some()),
         Value::Array(values) => values.iter().all(|value| fits(&schema["items"], value)),
         _ => true,
     };
@@ -1344,6 +1361,10 @@ mod tests {
             "set_folders",
             "upgrade",
             "clean_disk",
+            "create_app_from_repository",
+            "create_app_from_image",
+            "install_from_catalog",
+            "add_domain",
         ] {
             assert_eq!(find(name).unwrap().level, Level::Confirm, "{name}");
         }
@@ -1398,6 +1419,12 @@ mod tests {
             ),
             ("set_folders", json!({ "name": "shop", "folders": [1] })),
             (
+                "create_task",
+                json!({ "name": "shop", "task": {
+                    "name": "a", "command": "b", "cron": "0 0 * * *", "safe": true
+                } }),
+            ),
+            (
                 "create_database",
                 json!({ "name": "db", "memory_mb": 1, "database": "x", "version": "1" }),
             ),
@@ -1426,5 +1453,9 @@ mod tests {
         let input = json!({ "name": "shop", "command": "echo \u{202e}hi" });
         let details = find("run_command").unwrap().details(&input);
         assert_eq!(details[0].1, "echo \\u{202e}hi");
+        let input = json!({ "name": "shop", "repo": "acme/shop", "branch": null });
+        let details = find("set_source").unwrap().details(&input);
+        assert!(details.contains(&("branch".into(), "back to the default".into())));
+        assert!(details.contains(&("root dir".into(), "back to the default".into())));
     }
 }

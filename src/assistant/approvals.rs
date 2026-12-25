@@ -331,6 +331,9 @@ mod tests {
             input[name] = match field["type"].as_str().unwrap_or("string") {
                 "integer" => json!(1),
                 "boolean" => json!(true),
+                "object" if name == "task" => {
+                    json!({ "name": "a", "command": "b", "cron": "0 0 * * *" })
+                }
                 "object" => json!({ "A": "b" }),
                 "array" => json!(["/a"]),
                 _ => json!("shop"),

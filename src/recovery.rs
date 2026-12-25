@@ -647,6 +647,8 @@ async fn change(staged: &Staged, planned: Vec<Planned>, engine: &Engine) -> Resu
     let mut tx = staged.db.begin().await?;
     for query in [
         "DELETE FROM sessions",
+        // Other programs reached the old server with these.
+        "DELETE FROM access_tokens",
         // Apps that did not come back the last time still have to.
         "UPDATE apps SET stopped = 0 WHERE id IN
          (SELECT app_id FROM recovery WHERE status <> 'succeeded' AND starts = 1)",

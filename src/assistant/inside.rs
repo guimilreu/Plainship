@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
 
+use crate::files::value_of;
+
 use super::{
     Assistant,
     approvals::{Agreed, Asker},
@@ -98,6 +100,9 @@ impl Assistant {
         match answer {
             Ok(mut answer) => {
                 redactor.json(&mut answer);
+                if tool.name == "read_logs" {
+                    leave_out_hidden_matches(&mut answer, &call.path);
+                }
                 Outcome {
                     text: cut(&match answer {
                         // A log or a file.
@@ -239,6 +244,22 @@ impl Assistant {
             redactor.hide("api_key", &key);
         }
         Ok(redactor)
+    }
+}
+
+/// The search looks at the lines as they are. One that only matched inside of
+/// something hidden would tell what is there, a letter at a time.
+fn leave_out_hidden_matches(answer: &mut Value, path: &str) {
+    let query = path.split_once('?').map_or("", |(_, query)| query);
+    let Some(query) = value_of("query", query) else {
+        return;
+    };
+    let query = String::from_utf8_lossy(&query).trim().to_ascii_lowercase();
+    if let Some(lines) = answer["lines"].as_array_mut() {
+        lines.retain(|line| {
+            let text = line["text"].as_str().unwrap_or_default();
+            text.to_ascii_lowercase().contains(&query)
+        });
     }
 }
 
@@ -384,6 +405,22 @@ mod tests {
         );
         let outcome = run(router, "list_variables", json!({ "name": "shop" })).await;
         assert_eq!(outcome.text, r#"["MODE"]"#);
+    }
+
+    #[test]
+    fn a_search_does_not_tell_what_is_hidden() {
+        let found = |query: &str| {
+            let mut answer = json!({ "newest": 9, "lines": [
+                { "id": 1, "text": "url is [hidden]" },
+                { "id": 2, "text": "An ERROR here" },
+            ] });
+            leave_out_hidden_matches(&mut answer, &format!("/api/apps/shop/logs{query}"));
+            answer["lines"].as_array().unwrap().len()
+        };
+        assert_eq!(found("?query=postgres%3Aa"), 0);
+        assert_eq!(found("?until=1&query=%20error+"), 1);
+        assert_eq!(found("?until=1"), 2);
+        assert_eq!(found(""), 2);
     }
 
     #[tokio::test]

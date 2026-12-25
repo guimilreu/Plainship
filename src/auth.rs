@@ -70,6 +70,8 @@ pub struct Auth {
     /// Whether another panel is about to take the place of this one.
     replaced: AtomicBool,
     attempts: Attempts,
+    /// When someone with the right password wrote a wrong code, from anywhere.
+    wrong_codes: Mutex<Vec<Instant>>,
     /// The two-factor key that someone is adding to an app right now.
     pending: Mutex<Option<two_factor::Pending>>,
     /// Tells the open streams to look at their session again.
@@ -93,6 +95,7 @@ impl Auth {
             setup_file: data.join(SETUP_FILE),
             replaced: AtomicBool::new(false),
             attempts: Attempts::default(),
+            wrong_codes: Mutex::default(),
             pending: Mutex::default(),
             ended: Notify::new(),
             hashing: Semaphore::new(2),
@@ -405,7 +408,8 @@ async fn hash_password(password: &str) -> Result<String> {
     .map_err(internal)
 }
 
-/// Ends every session too.
+/// Ends every session too, and the access of other programs. Whoever got in
+/// before could have left one of those behind.
 async fn set_password(
     tx: &mut Transaction<'_, Sqlite>,
     user_id: i64,
@@ -416,8 +420,15 @@ async fn set_password(
         .bind(user_id)
         .execute(&mut **tx)
         .await?;
+    end_access(tx, user_id).await
+}
+
+async fn end_access(tx: &mut Transaction<'_, Sqlite>, user_id: i64) -> Result<()> {
     sqlx::query("DELETE FROM sessions WHERE user_id = ?")
         .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM access_tokens")
         .execute(&mut **tx)
         .await?;
     Ok(())

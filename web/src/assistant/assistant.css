@@ -351,7 +351,12 @@
   }
 }
 
-/* What a person has to decide */
+/* What a person has to decide. Nothing of it can be out of sight. */
+
+.assistant .decide dd {
+  max-height: none;
+  overflow: visible;
+}
 
 .decide {
   display: grid;
