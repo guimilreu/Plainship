@@ -327,12 +327,8 @@ async fn an_app_from_deploy_to_removal() {
     let path = format!("/api/apps/{app}/deploy");
     assert_eq!(panel.post(&path, broken).await, StatusCode::ACCEPTED);
     let failed = panel.wait_state(&app, "deploy_failed").await;
-    assert!(
-        failed["reason"]
-            .as_str()
-            .unwrap()
-            .contains("did not stay up")
-    );
+    let reason = failed["reason"].as_str().unwrap();
+    assert!(reason.contains("did not stay up"), "{reason}");
     assert_eq!(containers(&app), first);
 
     // A good version replaces it.

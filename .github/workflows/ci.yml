@@ -35,6 +35,9 @@ jobs:
       # `plainship install` does it on a server.
       - run: sudo install -m 644 src/plainship-builder.apparmor /etc/apparmor.d/plainship-builder
       - run: sudo apparmor_parser --replace /etc/apparmor.d/plainship-builder
+      # The tests run several panels on one Docker, and each one removes the images
+      # that it brought. What was here before stays.
+      - run: printf '%s\n' nginx:1.29-alpine alpine:3.22 postgres:17-alpine postgres:18-alpine redis:8-alpine | xargs -P 3 -n 1 docker pull --quiet
       - run: cargo test --locked --test e2e -- --ignored
       - run: npm test
         working-directory: web
