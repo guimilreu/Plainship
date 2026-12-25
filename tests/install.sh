@@ -172,7 +172,7 @@ BUILDER="$(docker ps -q --filter name=plainship-builder-)"
 docker inspect -f '{{.HostConfig.SecurityOpt}}' "$BUILDER"
 [ "$(docker inspect -f '{{.HostConfig.Privileged}} {{.Config.User}}' "$BUILDER")" = 'false 1000:1000' ]
 
-if [ "$BEFORE" = 1.0.0 ] || [ "$BEFORE" = 1.0.1 ]; then
+if [ "$BEFORE" = 1.0.0 ] || [ "$BEFORE" = 1.0.1 ] || [ "$BEFORE" = 1.0.2 ]; then
   step "Back to $BEFORE, which must leave the new containers alone"
   plainship revert
   [ "$(plainship version)" = "$BEFORE" ]
