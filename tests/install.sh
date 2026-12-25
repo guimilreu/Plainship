@@ -123,6 +123,8 @@ else
   step "Install $BEFORE"
   env -u PLAINSHIP_RELEASES sh "$HERE/install.sh" "$BEFORE"
   journalctl -u plainship -o cat >log
+  # Since 1.0.2, only root gets the link.
+  grep -q setup= log || cat "$DATA/setup-link" >>log
 fi
 wait_for 'the setup link' "grep -c setup= log" 1
 TOKEN="$(sed -n 's/.*setup=//p' log)"
@@ -289,7 +291,7 @@ if sh "$HERE/install.sh"; then exit 1; fi
 [ "$(version)" = "$THIS" ]
 
 step 'A new password'
-PASSWORD="$(plainship reset-password | tail -1 | tr -d ' ')"
+PASSWORD="$(plainship reset-password | sed -n 's/^  //p')"
 if api GET /panel; then
   echo 'The old session should have ended.'
   exit 1

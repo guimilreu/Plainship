@@ -793,7 +793,7 @@ main:focus {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 4px clamp(16px, 2.4vw, 32px);
+  gap: 4px clamp(16px, 2vw, 26px);
   margin-bottom: 24px;
 
   & a {

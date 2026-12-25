@@ -49,6 +49,15 @@ Plainship is built around four commitments:
   <img src="docs/images/launch-light.png" alt="Launching an app from GitHub: a rocket fires its engines while Plainship builds it and shows the last line of the build">
 </picture>
 
+### Ask for it
+
+Say what you want, and the assistant does it, with an AI key of your own. The panel, and not the model, stops everything risky until you agree. Or choose from 21 apps that install in one click.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/assistant-dark.png">
+  <img src="docs/images/assistant-light.png" alt="The assistant next to the ready-made apps: asked for a blog, it suggests WordPress and waits for a confirmation that shows the domain">
+</picture>
+
 ### Go back to the moment it broke
 
 Drag the chart, and the whole panel goes back with it: states, usage, logs, and deploys, as they were at that minute.
@@ -105,7 +114,7 @@ An API, a CLI, Docker Compose, teams, and multiple servers [come later](docs/PLA
 | Notifications | Paid plans | Included |
 | Database backups | Paid plans | Included, and tested by restoring them |
 | Multiple users | Paid plans | Planned after 1.0.0, free |
-| One-click templates | More than 890, free | 22, free |
+| One-click templates | More than 890, free | 21, free |
 | API, CLI, and MCP | Available, free | MCP. The others are planned |
 | Containers | Docker Swarm | Plain Docker |
 

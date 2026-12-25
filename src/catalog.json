@@ -365,31 +365,6 @@
     ]
   },
   {
-    "id": "metabase",
-    "name": "Metabase",
-    "category": "data",
-    "description": "Ask questions about the data in your databases, and share the charts.",
-    "url": "https://www.metabase.com",
-    "image": "metabase/metabase:v0.66.3.3",
-    "port": 3000,
-    "health_path": "/api/health",
-    "memory_mb": 1536,
-    "database": { "kind": "postgres", "versions": ["17", "16"], "memory_mb": 256 },
-    "env": {
-      "MB_DB_TYPE": "postgres",
-      "MB_DB_HOST": "{database.host}",
-      "MB_DB_PORT": "{database.port}",
-      "MB_DB_USER": "{database.user}",
-      "MB_DB_PASS": "{database.password}",
-      "MB_DB_DBNAME": "{database.name}",
-      "MB_ENCRYPTION_SECRET_KEY": "{secret}"
-    },
-    "after": [
-      "Open it now and create your account. Until you do, anyone who finds the address can.",
-      "To look at a database of this server, use what its Connect page says."
-    ]
-  },
-  {
     "id": "nocodb",
     "name": "NocoDB",
     "category": "data",
