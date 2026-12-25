@@ -566,6 +566,8 @@ test('the assistant restarts an app, and deletes one only after a yes', async ({
 
   await message.fill('Delete it anyway')
   await chat.getByRole('button', { name: 'Send' }).click()
+  // A click right after the question appears does not count.
+  await expect(question).toBeVisible()
   await page.waitForTimeout(600)
   await question.getByRole('button', { name: 'Confirm' }).click()
   await expect(page.getByRole('heading', { name: `There is no ${app} here` })).toBeVisible({
