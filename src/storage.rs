@@ -7,11 +7,15 @@ use std::{
 
 use axum::body::Bytes;
 use flate2::{
-    Compression,
+    Compression, GzBuilder,
     write::{GzEncoder, MultiGzDecoder},
 };
 use futures_util::{Stream, TryStreamExt, stream};
-use reqwest::{Client, Method, Response, StatusCode, Url, header::ETAG, redirect::Policy};
+use reqwest::{
+    Client, Method, Response, StatusCode, Url,
+    header::{ETAG, RANGE},
+    redirect::Policy,
+};
 use rusty_s3::{
     Bucket, Credentials, S3Action, UrlStyle,
     actions::{CreateMultipartUpload, ListObjectsV2},
@@ -45,6 +49,10 @@ const RETRIES: [Duration; 3] = [
     Duration::from_secs(2),
     Duration::from_secs(15),
 ];
+/// Comes before the size of the content, at the end of a backup.
+const SIZE: &str = "plainship-size:";
+/// It is in the last bytes, however many digits it has.
+const SIZE_WITHIN: usize = 64;
 /// A page of a list has up to 1000 files.
 const MAX_PAGES: usize = 20;
 
@@ -312,6 +320,22 @@ impl Storage {
         )))
     }
 
+    /// How large a backup is without its compression. `None` when it does not
+    /// say.
+    pub async fn content_size(&self, key: &str) -> Result<Option<i64>> {
+        let action = self.bucket.get_object(Some(&self.credentials), key);
+        let request = self
+            .http
+            .get(action.sign(SIGNED_FOR))
+            .header(RANGE, format!("bytes=-{SIZE_WITHIN}"))
+            .timeout(TIMEOUT);
+        let response = accepted(request.send().await.map_err(unreachable)?).await?;
+        if response.status() != StatusCode::PARTIAL_CONTENT {
+            return Ok(None);
+        }
+        Ok(written_size(&body_bytes(response).await?))
+    }
+
     pub async fn delete(&self, key: &str) -> Result<()> {
         let action = self.bucket.delete_object(Some(&self.credentials), key);
         let url = action.sign(SIGNED_FOR);
@@ -414,7 +438,16 @@ fn refused(status: StatusCode, body: &str) -> Error {
 /// The longest list has a thousand files, which takes less than this.
 const MAX_TEXT: usize = 8 * 1024 * 1024;
 
-async fn text(mut response: Response) -> Result<String> {
+async fn text(response: Response) -> Result<String> {
+    let text = body_bytes(response).await?;
+    // Google answers like Amazon does, under a name of its own.
+    Ok(String::from_utf8_lossy(&text).replace(
+        "http://doc.s3.amazonaws.com/2006-03-01",
+        "http://s3.amazonaws.com/doc/2006-03-01/",
+    ))
+}
+
+async fn body_bytes(mut response: Response) -> Result<Vec<u8>> {
     let mut text = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
         text.extend_from_slice(&chunk);
@@ -422,11 +455,16 @@ async fn text(mut response: Response) -> Result<String> {
             return Err(strange("it is too long"));
         }
     }
-    // Google answers like Amazon does, under a name of its own.
-    Ok(String::from_utf8_lossy(&text).replace(
-        "http://doc.s3.amazonaws.com/2006-03-01",
-        "http://s3.amazonaws.com/doc/2006-03-01/",
-    ))
+    Ok(text)
+}
+
+/// The size of the content, from the last bytes of a backup.
+fn written_size(end: &[u8]) -> Option<i64> {
+    let at = end
+        .windows(SIZE.len())
+        .rposition(|w| w == SIZE.as_bytes())?;
+    let digits = end[at + SIZE.len()..].split(|&byte| byte == 0).next()?;
+    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 fn unreachable(err: reqwest::Error) -> Error {
@@ -445,24 +483,33 @@ fn strange(err: impl std::fmt::Display) -> Error {
     ))
 }
 
+/// The result is an ordinary gzip file with a second part, which is empty and
+/// says how much was in the first. What gzip itself writes is only right up to
+/// 4 GB.
 pub fn compress(
     content: impl Stream<Item = Result<Bytes>> + Send + Unpin,
 ) -> impl Stream<Item = Result<Bytes>> + Send + Unpin {
     let encoder = GzEncoder::new(Vec::new(), Compression::new(6));
     Box::pin(stream::try_unfold(
-        Some((content, encoder)),
+        Some((content, encoder, 0)),
         |state| async move {
-            let Some((mut content, mut encoder)) = state else {
+            let Some((mut content, mut encoder, mut size)) = state else {
                 return Ok(None);
             };
             while let Some(chunk) = content.try_next().await? {
                 encoder.write_all(&chunk).map_err(damaged)?;
+                size += chunk.len();
                 if !encoder.get_ref().is_empty() {
                     let ready = std::mem::take(encoder.get_mut());
-                    return Ok(Some((Bytes::from(ready), Some((content, encoder)))));
+                    return Ok(Some((Bytes::from(ready), Some((content, encoder, size)))));
                 }
             }
             let last = encoder.finish().map_err(damaged)?;
+            let last = GzBuilder::new()
+                .comment(format!("{SIZE}{size}"))
+                .write(last, Compression::none())
+                .finish()
+                .map_err(damaged)?;
             Ok(Some((Bytes::from(last), None)))
         },
     ))
@@ -600,6 +647,25 @@ mod tests {
 
     async fn all(content: impl Stream<Item = Result<Bytes>>) -> Result<Vec<u8>> {
         Ok(content.try_collect::<Vec<_>>().await?.concat())
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_backup_says_how_large_it_is() {
+        for size in [0, 100_000] {
+            let packed = all(compress(chunks(&[&vec![7; size]]))).await.unwrap();
+            let end = &packed[packed.len().saturating_sub(SIZE_WITHIN)..];
+            assert_eq!(written_size(end), Some(size as i64));
+            assert_eq!(
+                all(decompress(chunks(&[&packed]))).await.unwrap().len(),
+                size
+            );
+        }
+        let largest = format!("{SIZE}{}\0", i64::MAX);
+        assert!(largest.len() + 15 < SIZE_WITHIN);
+        assert_eq!(written_size(largest.as_bytes()), Some(i64::MAX));
+        for other in ["", "plainship-size:", "plainship-size:-\0", "size:12\0"] {
+            assert_eq!(written_size(other.as_bytes()), None);
+        }
     }
 
     #[tokio::test]

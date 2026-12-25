@@ -982,13 +982,19 @@ impl Engine {
         })))
     }
 
+    /// Where Docker keeps everything, on the computer that it runs on.
+    pub async fn root_dir(&self) -> Result<Option<String>> {
+        Ok(self.docker.info().await?.docker_root_dir)
+    }
+
     /// Runs a program inside a container with `input`, and fails if it does.
+    /// Returns the end of what it printed.
     pub async fn feed(
         &self,
         id: &str,
         command: &[&str],
         mut input: impl Stream<Item = Result<Bytes>> + Unpin,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let config = ExecConfig {
             attach_stdin: Some(true),
             attach_stdout: Some(true),
@@ -1035,7 +1041,7 @@ impl Engine {
             result = &mut read => result?,
         }
         match self.exit_code(&exec).await? {
-            0 => Ok(()),
+            0 => Ok(printed),
             code => Err(failure(code, &printed)),
         }
     }

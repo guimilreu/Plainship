@@ -16,6 +16,7 @@ import {
   type Schedule,
   api,
 } from '../api'
+import { DATABASES } from '../databases'
 import { ErrorText, Field, verbatim } from '../form'
 import { scrollToTop, useAction, useLive } from '../hooks'
 import { MARKS, ago } from '../status'
@@ -116,7 +117,7 @@ function ConnectApp({ database, url }: { database: AppStatus; url: string }) {
             <Field
               label="Variable"
               name="key"
-              defaultValue={database.kind === 'redis' ? 'REDIS_URL' : 'DATABASE_URL'}
+              defaultValue={database.kind === 'app' ? '' : DATABASES[database.kind].variable}
               pattern="[A-Za-z_][A-Za-z0-9_]*"
               title="Letters, numbers, and underscores"
               required
@@ -166,9 +167,9 @@ export function Backups({ app }: { app: AppStatus }) {
       await action()
       await load()
     })
-  const restore = (key: string) => {
-    act(() => api.restore(name, key))
-    scrollToTop()
+  const restore = async (key: string) => {
+    // The reason of a refusal is here, and not at the top.
+    if (await act(() => api.restore(name, key))) scrollToTop()
   }
   const cannotRestore = busy || active || app.state === 'deploying'
 

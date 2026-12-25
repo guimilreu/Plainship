@@ -552,7 +552,7 @@ pub async fn disk_usage(path: &Path) -> Option<(i64, i64)> {
     parse_disk(&String::from_utf8(output.stdout).ok()?)
 }
 
-fn parse_disk(df: &str) -> Option<(i64, i64)> {
+pub fn parse_disk(df: &str) -> Option<(i64, i64)> {
     // Counted from the end, because the name of the disk can have spaces.
     let values: Vec<&str> = df.lines().nth(1)?.split_whitespace().rev().collect();
     let kilobytes = |i: usize| values.get(i)?.parse::<i64>().ok();

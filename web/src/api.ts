@@ -2,7 +2,7 @@ export type State = 'running' | 'high_usage' | 'deploying' | 'deploy_failed' | '
 export type Step = 'queued' | 'downloading' | 'building' | 'restoring' | 'starting' | 'checking'
 
 /** Databases are apps that Plainship takes care of. */
-export type Kind = 'app' | 'postgres' | 'redis'
+export type Kind = 'app' | 'postgres' | 'mysql' | 'mariadb' | 'mongodb' | 'redis'
 
 export interface Deploy {
   id: number

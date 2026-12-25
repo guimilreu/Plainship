@@ -13,6 +13,7 @@ import {
 } from '@phosphor-icons/react'
 import type { ReactNode } from 'react'
 import type { AppStatus, Deploy, State, Step } from './api'
+import { DATABASES } from './databases'
 import type { Pose } from './panel'
 
 const STATES: Record<State, { label: string; color: string; pose: Pose }> = {
@@ -111,8 +112,8 @@ export const shortImage = (image: string) =>
 /** `PostgreSQL 18`, or the image of an app. */
 export function about({ kind, image }: AppStatus): string {
   if (kind === 'app') return shortImage(image)
-  const version = /:(\d+)/.exec(image)?.[1] ?? ''
-  return `${{ postgres: 'PostgreSQL', redis: 'Redis' }[kind]} ${version}`
+  const version = /:([\d.]+)/.exec(image)?.[1] ?? ''
+  return `${DATABASES[kind].label} ${version}`
 }
 
 /** What runs now, or would run if it was started. */

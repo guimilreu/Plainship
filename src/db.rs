@@ -180,3 +180,133 @@ async fn empty_pool() -> SqlitePool {
         .await
         .unwrap()
 }
+
+#[cfg(test)]
+mod tests {
+    use sqlx::migrate::Migrator;
+
+    use super::*;
+
+    const FILLED: &str = "
+        INSERT INTO users VALUES (1, 'ana@example.com', 'hash', 1);
+        INSERT INTO apps (id, name, image, memory_mb, stopped, created_at, cpu_millis, port,
+                          health_path, repo, branch, installation_id, root_dir, dockerfile,
+                          auto_deploy, kind)
+            VALUES (1, 'shop', '', 512, 1, 10, 500, 8080, '/health', 'ana/shop', 'main', 7,
+                    'web', 'Dockerfile.prod', 0, 'app'),
+                   (2, 'shop-db', 'postgres:18-alpine', 256, 0, 11, NULL, NULL,
+                    NULL, NULL, NULL, NULL, '', NULL, 1, 'postgres'),
+                   (9, 'gone', 'nginx', 64, 0, 12, NULL, NULL,
+                    NULL, NULL, NULL, NULL, '', NULL, 1, 'app');
+        DELETE FROM apps WHERE id = 9;
+        INSERT INTO deploys (id, app_id, image, status, started_at)
+            VALUES (3, 1, 'shop:3', 'succeeded', 20), (4, 2, 'postgres', 'active', 21);
+        INSERT INTO env VALUES (1, 'KEY', x'00ff'), (2, 'POSTGRES_PASSWORD', x'01');
+        INSERT INTO domains VALUES ('shop.example.com', 1), ('panel.example.com', NULL);
+        INSERT INTO volumes VALUES ('data-1', 1, '/data', NULL, NULL),
+                                   ('data-2', 2, '/var/lib/postgresql', 4, 30);
+        INSERT INTO backup_schedules VALUES (2, 24, 180, 14, 1);
+        INSERT INTO backups (id, app_id, scheduled, status, key, started_at)
+            VALUES (5, 2, 1, 'succeeded', 'shop-db/a.postgres.sql.gz', 40);";
+    const TABLES: [&str; 8] = [
+        "users",
+        "apps",
+        "deploys",
+        "env",
+        "domains",
+        "volumes",
+        "backup_schedules",
+        "backups",
+    ];
+
+    fn up_to(version: i64) -> Migrator {
+        let mut migrator = sqlx::migrate!();
+        migrator
+            .migrations
+            .to_mut()
+            .retain(|m| m.version <= version);
+        migrator
+    }
+
+    /// Every row of a table, with the columns in the order of their names.
+    async fn rows(pool: &SqlitePool, table: &str) -> Vec<String> {
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info(?) ORDER BY name")
+                .bind(table)
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        let values: Vec<_> = columns.iter().map(|c| format!("quote({c})")).collect();
+        let query = format!("SELECT concat_ws('|', {}) FROM {table}", values.join(", "));
+        sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn everything(pool: &SqlitePool) -> Vec<Vec<String>> {
+        let mut all = Vec::new();
+        for table in TABLES {
+            all.push(rows(pool, table).await);
+        }
+        all
+    }
+
+    #[tokio::test]
+    async fn new_kinds_of_databases_lose_no_data() {
+        let pool = empty_pool().await;
+        up_to(4).run(&pool).await.unwrap();
+        sqlx::raw_sql(FILLED).execute(&pool).await.unwrap();
+        let before = everything(&pool).await;
+        assert!(before.iter().all(|rows| !rows.is_empty()));
+
+        up_to(5).run(&pool).await.unwrap();
+        assert_eq!(everything(&pool).await, before);
+
+        // It also survives stopping right before it is written down.
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 5")
+            .execute(&pool)
+            .await
+            .unwrap();
+        up_to(5).run(&pool).await.unwrap();
+        assert_eq!(everything(&pool).await, before);
+
+        let on: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(on, 1);
+        let broken = sqlx::query("PRAGMA foreign_key_check").fetch_all(&pool);
+        assert!(broken.await.unwrap().is_empty());
+        let sound: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(sound, "ok");
+
+        // The last app had the number 9, and Docker may still have parts of it.
+        let insert = "INSERT INTO apps (name, kind, image, memory_mb, created_at)
+                      VALUES (?, ?, '', 512, 1) RETURNING id";
+        for (id, kind) in [(10, "mysql"), (11, "mariadb"), (12, "mongodb")] {
+            let new: i64 = sqlx::query_scalar(insert)
+                .bind(kind)
+                .bind(kind)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(new, id);
+        }
+        let unknown = sqlx::query(insert).bind("x").bind("oracle").execute(&pool);
+        assert!(unknown.await.is_err());
+
+        // The other tables follow the new one.
+        sqlx::query("DELETE FROM apps WHERE id = 2")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(rows(&pool, "backups").await.is_empty());
+        assert_eq!(rows(&pool, "deploys").await.len(), 1);
+        let orphan = "INSERT INTO env VALUES (2, 'KEY', x'00')";
+        assert!(sqlx::query(orphan).execute(&pool).await.is_err());
+    }
+}

@@ -456,7 +456,7 @@ impl Apps {
                     .into_iter()
                     .map(|Variable { key, value }| format!("{key}={value}"))
                     .collect(),
-                command: data::command(app),
+                command: data::command(app.kind, app.memory_mb),
                 folders: &folders,
             })
             .await?;

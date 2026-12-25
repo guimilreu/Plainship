@@ -11,7 +11,7 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-use super::{App, Apps, Deploy, MIN_MEMORY_MB, env_context, taken, valid_memory, valid_name};
+use super::{App, Apps, Deploy, env_context, mongo, mysql, taken, valid_memory, valid_name};
 use crate::{
     auth,
     db::now,
@@ -36,6 +36,9 @@ pub enum Kind {
     App,
     Postgres,
     Redis,
+    Mysql,
+    Mariadb,
+    Mongodb,
 }
 
 impl Kind {
@@ -45,6 +48,9 @@ impl Kind {
             Self::App => "files.tar.gz",
             Self::Postgres => "postgres.sql.gz",
             Self::Redis => "redis.rdb.gz",
+            Self::Mysql => "mysql.sql.gz",
+            Self::Mariadb => "mariadb.sql.gz",
+            Self::Mongodb => "mongodb.archive.gz",
         }
     }
 
@@ -53,6 +59,10 @@ impl Kind {
             Self::App => &[],
             Self::Postgres => &["18", "17", "16", "15", "14"],
             Self::Redis => &["8", "7"],
+            // Only the ones that get corrections for years.
+            Self::Mysql => &["9.7", "8.4"],
+            Self::Mariadb => &["12.3", "11.8", "11.4", "10.11"],
+            Self::Mongodb => &["9.0", "8.0", "7.0"],
         }
     }
 
@@ -63,15 +73,39 @@ impl Kind {
             Self::Postgres if version >= "18" => "/var/lib/postgresql",
             Self::Postgres => "/var/lib/postgresql/data",
             Self::App | Self::Redis => "/data",
+            Self::Mysql | Self::Mariadb => "/var/lib/mysql",
+            Self::Mongodb => "/data/db",
         }
+    }
+
+    /// How many bytes a backup with this much in it takes once it is restored,
+    /// at the very least.
+    pub fn room_for(self, content: i64) -> i64 {
+        const MB: i64 = 1024 * 1024;
+        let (times, empty) = match self {
+            Self::App => (1, 0),
+            // The file of the backup, and the one that Redis writes from it.
+            Self::Redis => (2, 0),
+            Self::Postgres => (1, 50 * MB),
+            Self::Mysql | Self::Mariadb | Self::Mongodb => (1, 200 * MB),
+        };
+        content.saturating_mul(times).saturating_add(empty)
     }
 
     pub fn valid_memory(self, memory_mb: i64) -> Result<()> {
         valid_memory(memory_mb)?;
-        if self == Self::Postgres && memory_mb < 4 * MIN_MEMORY_MB {
-            return Err(Error::Invalid(
-                "Give PostgreSQL at least 256 MB of memory.".into(),
-            ));
+        let (name, least) = match self {
+            Self::App | Self::Redis => return Ok(()),
+            Self::Postgres => ("PostgreSQL", 256),
+            Self::Mariadb => ("MariaDB", 256),
+            Self::Mysql => ("MySQL", 512),
+            // With less, it is killed while it starts.
+            Self::Mongodb => ("MongoDB", 512),
+        };
+        if memory_mb < least {
+            return Err(Error::Invalid(format!(
+                "Give {name} at least {least} MB of memory."
+            )));
         }
         Ok(())
     }
@@ -113,7 +147,7 @@ pub struct Loaded {
 }
 
 impl Loaded {
-    fn whole(contents: Option<String>) -> Self {
+    pub(super) fn whole(contents: Option<String>) -> Self {
         Self {
             contents,
             missing: Vec::new(),
@@ -134,12 +168,33 @@ impl Apps {
         if !kind.versions().contains(&version) {
             return Err(Error::Invalid("There is no such version.".into()));
         }
+        if kind == Kind::Mongodb {
+            mongo::refuse_old_processor().await?;
+        }
         let (image, variables) = match kind {
             Kind::Postgres => (
                 format!("postgres:{version}-alpine"),
                 vec![
                     ("POSTGRES_PASSWORD", password()?),
                     ("POSTGRES_DB", "app".into()),
+                ],
+            ),
+            Kind::Mysql | Kind::Mariadb => (
+                match kind {
+                    Kind::Mysql => format!("mysql:{version}"),
+                    _ => format!("mariadb:{version}"),
+                },
+                vec![
+                    ("MYSQL_ROOT_PASSWORD", password()?),
+                    ("MYSQL_DATABASE", "app".into()),
+                ],
+            ),
+            Kind::Mongodb => (
+                format!("mongo:{version}"),
+                vec![
+                    ("MONGO_INITDB_ROOT_USERNAME", "root".into()),
+                    ("MONGO_INITDB_ROOT_PASSWORD", password()?),
+                    (mongo::HOST, name.into()),
                 ],
             ),
             // The programs in the image read it too, so nothing has to pass it.
@@ -189,6 +244,8 @@ impl Apps {
             Kind::App => return Ok(String::new()),
             Kind::Postgres => "POSTGRES_PASSWORD",
             Kind::Redis => "REDISCLI_AUTH",
+            Kind::Mysql | Kind::Mariadb => "MYSQL_ROOT_PASSWORD",
+            Kind::Mongodb => "MONGO_INITDB_ROOT_PASSWORD",
         };
         let found = self.env(app).await?.into_iter().find(|v| v.key == name);
         found
@@ -203,6 +260,11 @@ impl Apps {
             Kind::App => None,
             Kind::Postgres => Some(format!("postgres://postgres:{password}@{name}:5432/app")),
             Kind::Redis => Some(format!("redis://default:{password}@{name}:6379")),
+            // What apps use for both, because they speak the same language.
+            Kind::Mysql | Kind::Mariadb => Some(format!("mysql://root:{password}@{name}:3306/app")),
+            Kind::Mongodb => Some(format!(
+                "mongodb://root:{password}@{name}:27017/app?authSource=admin"
+            )),
         })
     }
 
@@ -655,6 +717,8 @@ impl Apps {
                 let (_, answer) = self.engine.exec(id, &["redis-cli", "ping"]).await?;
                 answer.contains("PONG")
             }
+            Kind::Mysql | Kind::Mariadb => self.mysql_answers(kind, id).await?,
+            Kind::Mongodb => self.mongo_answers(id).await?,
         })
     }
 
@@ -683,6 +747,8 @@ impl Apps {
                     self.engine.output(container, &command).await?,
                 ))
             }
+            Kind::Mysql | Kind::Mariadb => self.dump_mysql(app.kind, container).await?,
+            Kind::Mongodb => Box::new(self.dump_mongo(container).await?),
             Kind::App => {
                 let folders = copied(&self.folders(app.id).await?);
                 let id = self.helper(app, image, task, &folders).await?;
@@ -713,8 +779,21 @@ impl Apps {
 
     /// How many bytes a database takes on the disk.
     pub async fn database_size(&self, app: &App, container: &str) -> Result<Option<i64>> {
-        if app.kind != Kind::Postgres {
-            return Ok(None);
+        match app.kind {
+            Kind::App | Kind::Redis => return Ok(None),
+            Kind::Postgres => {}
+            Kind::Mysql | Kind::Mariadb | Kind::Mongodb => {
+                let folders = self.folders(app.id).await?;
+                let Some(folder) = folders.first() else {
+                    return Ok(None);
+                };
+                // It fails when a file goes away meanwhile, and still counts.
+                let (_, text) = self
+                    .engine
+                    .exec(container, &["du", "-sk", &folder.path])
+                    .await?;
+                return Ok(kilobytes(&text).map(|kb| kb * 1024));
+            }
         }
         let query = "SELECT sum(pg_database_size(oid))::bigint FROM pg_database";
         Ok(self.query(container, "postgres", query).await?.parse().ok())
@@ -748,6 +827,8 @@ impl Apps {
             Kind::App => Box::pin(self.load_files(to, backup)),
             Kind::Postgres => Box::pin(self.load_postgres(to, backup)),
             Kind::Redis => Box::pin(self.load_redis(to, backup)),
+            Kind::Mysql | Kind::Mariadb => Box::pin(self.load_mysql(to, backup)),
+            Kind::Mongodb => Box::pin(self.load_mongo(to, backup)),
         };
         let loaded = loaded.await;
         self.engine.clean_up(Some(to.task)).await?;
@@ -909,7 +990,7 @@ impl Apps {
         Ok(Loaded::whole(Some(count(keys(&keyspace), "key"))))
     }
 
-    async fn start_helper(
+    pub(super) async fn start_helper(
         &self,
         to: &Target<'_>,
         folders: &[Folder],
@@ -933,7 +1014,7 @@ impl Apps {
         Ok(id)
     }
 
-    async fn wait_for_database(&self, kind: Kind, id: &str) -> Result<()> {
+    pub(super) async fn wait_for_database(&self, kind: Kind, id: &str) -> Result<()> {
         let started = Instant::now();
         while started.elapsed() < START_TIMEOUT {
             // An error means that it already ended, or did not start yet.
@@ -952,9 +1033,12 @@ impl Apps {
 }
 
 /// What to run instead of what the image says.
-pub(super) fn command(app: &App) -> Option<Vec<String>> {
-    if app.kind != Kind::Redis {
-        return None;
+pub(super) fn command(kind: Kind, memory_mb: i64) -> Option<Vec<String>> {
+    match kind {
+        Kind::App | Kind::Postgres => return None,
+        Kind::Redis => {}
+        Kind::Mysql | Kind::Mariadb => return Some(mysql::arguments(memory_mb, kind)),
+        Kind::Mongodb => return Some(mongo::command()),
     }
     // Refusing to store more is better than being killed, and saving needs
     // some memory too. The password stays out of what Docker shows, and out of
@@ -963,7 +1047,7 @@ pub(super) fn command(app: &App) -> Option<Vec<String>> {
         "exec docker-entrypoint.sh redis-server - --appendonly yes --maxmemory {}mb <<END\n\
          requirepass $REDISCLI_AUTH\n\
          END\n",
-        app.memory_mb * 3 / 4
+        memory_mb * 3 / 4
     );
     Some(vec!["sh".into(), "-c".into(), script])
 }
@@ -976,9 +1060,14 @@ fn password() -> Result<String> {
     Ok(auth::token()?[..32].to_owned())
 }
 
-fn count(number: i64, thing: &str) -> String {
+pub(super) fn count(number: i64, thing: &str) -> String {
     let plural = if number == 1 { "" } else { "s" };
     format!("{number} {thing}{plural}")
+}
+
+/// The total of `du`, which comes after its complaints.
+fn kilobytes(du: &str) -> Option<i64> {
+    du.lines().last()?.split_whitespace().next()?.parse().ok()
 }
 
 /// The number of keys in all databases, from `INFO keyspace`.
@@ -1225,6 +1314,28 @@ mod tests {
         for path in ["", "/", "data", "/a/../etc", "/a//b", "/proc", "/a b"] {
             assert!(folders(&[path]).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn each_database_has_enough_memory_to_start() {
+        for (kind, least) in [
+            (Kind::Redis, 64),
+            (Kind::Postgres, 256),
+            (Kind::Mariadb, 256),
+            (Kind::Mysql, 512),
+            (Kind::Mongodb, 512),
+        ] {
+            assert!(kind.valid_memory(least).is_ok(), "{kind:?}");
+            assert!(kind.valid_memory(least - 1).is_err(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_size_of_a_folder_survives_complaints() {
+        assert_eq!(kilobytes("210708\t/var/lib/mysql\n"), Some(210_708));
+        let gone = "du: cannot access '/data/db/x': No such file\n12\t/data/db\n";
+        assert_eq!(kilobytes(gone), Some(12));
+        assert_eq!(kilobytes(""), None);
     }
 
     #[test]

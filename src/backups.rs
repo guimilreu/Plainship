@@ -28,6 +28,7 @@ use crate::{
     error::{Error, Result},
     metrics::{Metrics, SERVER},
     settings::Sealed,
+    space,
     storage::{Destination, Storage, compress, decompress, read_tar},
 };
 
@@ -234,7 +235,21 @@ impl Backups {
 
     pub async fn restore(&self, app: &App, key: String) -> Result<()> {
         let storage = self.storage().await?;
+        // When the storage does not answer, the restore says it better.
+        if let Ok(Some(content)) = storage.content_size(&key).await
+            && let Some(free) = self.free_space(app).await?
+        {
+            space::refuse_if_full("This backup", app.kind.room_for(content), free)?;
+        }
         self.0.apps.restore(app, Backup { storage, key }).await
+    }
+
+    async fn free_space(&self, app: &App) -> Result<Option<i64>> {
+        let container = self.0.apps.container(app.id).await?.filter(|c| c.running);
+        let folders = self.0.apps.folders(app.id).await?;
+        let inside = container.as_ref().zip(folders.first());
+        let inside = inside.map(|(container, folder)| (&*container.id, &*folder.path));
+        Ok(space::free(&self.0.engine, inside).await)
     }
 
     pub fn cancel(&self, app: &App) -> Result<()> {
@@ -467,7 +482,8 @@ impl Backups {
             return Ok(Some(format!("{files} file{plural}")));
         }
         let container = apps.container(app.id).await?;
-        if app.kind == Kind::Redis
+        // Another one of these takes as much memory as the first.
+        if app.kind != Kind::Postgres
             && let Some(container) = &container
             && let Some(own) = self.0.metrics.latest(app.id)
             && let Some(server) = self.0.metrics.latest(SERVER)
@@ -478,8 +494,8 @@ impl Backups {
         }
         if let Some(container) = container
             && let Some(size) = apps.database_size(app, &container.id).await?
-            && let Some(usage) = self.0.metrics.latest(SERVER)
-            && usage.disk_limit - usage.disk < 2 * size
+            && let Some(free) = self.free_space(app).await?
+            && !space::fits(2 * size, free)
         {
             return Ok(None);
         }

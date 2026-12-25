@@ -3,6 +3,7 @@
 
 mod assistant;
 mod data;
+mod databases;
 mod github;
 mod inside;
 mod operation;

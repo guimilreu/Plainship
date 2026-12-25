@@ -1,7 +1,8 @@
-import { DatabaseIcon, RocketLaunchIcon, StackIcon } from '@phosphor-icons/react'
+import { RocketLaunchIcon } from '@phosphor-icons/react'
 import { type FormEvent, useCallback, useEffect, useState } from 'react'
 import { Link } from 'wouter'
-import { type Kind as AppKind, type Repository, api } from '../api'
+import { type Repository, api } from '../api'
+import { DATABASES, type Database } from '../databases'
 import { verbatim } from '../form'
 import { useAction, useDeployLog, useLive, useTitle } from '../hooks'
 import { Panel, type Pose } from '../panel'
@@ -33,12 +34,6 @@ const sameRepository = (a: string, b: string) => {
 type Stage = 'what' | 'name' | 'launching' | 'launched'
 type Kind = 'repository' | 'image' | 'database'
 
-const DATABASES = {
-  postgres: { label: 'PostgreSQL', icon: DatabaseIcon, versions: ['18', '17', '16', '15', '14'] },
-  redis: { label: 'Redis', icon: StackIcon, versions: ['8', '7'] },
-} satisfies Partial<Record<AppKind, unknown>>
-type Database = keyof typeof DATABASES
-
 export function NewApp() {
   const { overview } = useLive()
   const { busy, error, run, forget } = useAction()
@@ -58,6 +53,8 @@ export function NewApp() {
   const taken = stage === 'name' && app !== undefined
   const failed = stage === 'launching' && app?.state !== 'running' && app?.state !== 'deploying'
 
+  // The other options would be refused.
+  const least = kind === 'database' ? DATABASES[database].leastMemory : 0
   const choose = (from: string) => {
     setFrom(from)
     setName(suggestName(from))
@@ -126,10 +123,11 @@ export function NewApp() {
                   <button
                     key={key}
                     type="button"
-                    className="pill ghost big"
+                    className="pill ghost"
                     onClick={() => {
                       setDatabase(key)
                       setVersion(versions[0]!)
+                      setMemoryMb((mb) => Math.max(mb, DATABASES[key].leastMemory))
                       choose(key)
                     }}
                   >
@@ -208,7 +206,7 @@ export function NewApp() {
           </p>
           <fieldset className="segments">
             <legend className="visually-hidden">Memory limit</legend>
-            {MEMORY.map((mb) => (
+            {MEMORY.filter((mb) => mb >= least).map((mb) => (
               <label key={mb}>
                 <input
                   type="radio"

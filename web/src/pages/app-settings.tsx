@@ -2,6 +2,7 @@ import { ArrowSquareOutIcon, PlusIcon, TrashIcon } from '@phosphor-icons/react'
 import { type ChangeEvent, type ClipboardEvent, type FormEvent, useEffect, useState } from 'react'
 import { useLocation } from 'wouter'
 import { type AppDetails, type AppStatus, type Source, type Variable, api } from '../api'
+import { DATABASES } from '../databases'
 import { toDomain } from '../domain'
 import { parseEnv } from '../env'
 import { Confirm, ErrorText, Field, verbatim } from '../form'
@@ -411,7 +412,7 @@ function Resources({ app, details, refresh }: Props) {
           name="memory"
           type="number"
           inputMode="numeric"
-          min={64}
+          min={app.kind === 'app' ? 64 : DATABASES[app.kind].leastMemory}
           step={1}
           defaultValue={settings.memory_mb}
           required

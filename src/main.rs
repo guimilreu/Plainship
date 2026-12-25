@@ -27,6 +27,7 @@ mod recovery;
 mod secrets;
 mod server;
 mod settings;
+mod space;
 mod storage;
 mod tasks;
 mod terminals;

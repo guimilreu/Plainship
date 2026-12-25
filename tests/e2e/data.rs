@@ -18,6 +18,17 @@ pub struct Storage {
 }
 
 impl Storage {
+    /// Stores a file that no panel made.
+    pub async fn put(&self, key: &str, content: Vec<u8>) {
+        let url = self.url.parse().unwrap();
+        let bucket = Bucket::new(url, UrlStyle::Path, BUCKET, "us-east-1").unwrap();
+        let credentials = Credentials::new(ACCESS_KEY, SECRET_KEY);
+        let put = bucket.put_object(Some(&credentials), key);
+        let url = put.sign(Duration::from_secs(60));
+        let sent = Client::new().put(url).body(content).send().await.unwrap();
+        assert!(sent.status().is_success());
+    }
+
     pub async fn start() -> Self {
         let container = docker(&[
             "run",
@@ -95,7 +106,7 @@ impl Panel {
     }
 
     /// Does something that ends in a deploy, and waits for it.
-    async fn change(&self, name: &str, path: &str, body: Value, state: &str) -> i64 {
+    pub async fn change(&self, name: &str, path: &str, body: Value, state: &str) -> i64 {
         let last = self.get(&format!("/api/apps/{name}")).await["deploys"][0]["id"].clone();
         let path = format!("/api/apps/{name}/{path}");
         assert_eq!(self.post(&path, body).await, StatusCode::ACCEPTED);
