@@ -17,6 +17,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    activity::Activity,
     apps::{
         App, Apps,
         data::{Backup, Kind, Target},
@@ -349,6 +350,12 @@ impl Backups {
         {
             eprintln!("error: could not record a backup of {}: {err}", app.name);
             sleep(RECORD_AGAIN).await;
+        }
+        if job.scheduled && status != "canceled" {
+            let text = format!("Backed up {} on schedule", app.name);
+            let activity = Activity::new(self.0.db.clone());
+            let worked = status == "succeeded";
+            activity.record_own(Some(&app.name), &text, worked).await;
         }
         cleaned?;
         self.forget_old(app, &job.storage).await

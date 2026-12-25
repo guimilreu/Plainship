@@ -1,11 +1,13 @@
 //! The panel's HTTP API and web interface.
 
 mod account;
+mod activity;
 mod apps;
 mod assets;
 mod data;
 mod github;
 mod telemetry;
+mod two_factor;
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -25,6 +27,7 @@ use tokio::{sync::watch, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    activity::Activity,
     apps::Apps,
     auth::Auth,
     backups::Backups,
@@ -38,6 +41,7 @@ pub struct Panel {
     pub apps: Apps,
     pub monitor: Monitor,
     pub logs: Logs,
+    pub activity: Activity,
     pub backups: Backups,
     /// Nothing until Docker answers for the first time.
     pub overview: watch::Receiver<Option<Overview>>,
@@ -51,6 +55,14 @@ pub fn router(panel: Arc<Panel>) -> Router {
     let private = Router::new()
         .route("/api/sign-out", post(account::sign_out))
         .route("/api/password", put(account::change_password))
+        .route(
+            "/api/two-factor",
+            get(two_factor::show).post(two_factor::start),
+        )
+        .route("/api/two-factor/confirm", post(two_factor::confirm))
+        .route("/api/two-factor/codes", post(two_factor::renew_codes))
+        .route("/api/two-factor/off", post(two_factor::turn_off))
+        .route("/api/activity", get(activity::list))
         .route("/api/live", get(apps::live))
         .route("/api/apps", post(apps::create))
         .route("/api/apps/{name}", get(apps::show))
@@ -110,6 +122,11 @@ pub fn router(panel: Arc<Panel>) -> Router {
         .route("/api/github/manifest", post(github::manifest))
         .route("/api/github/connect", post(github::connect))
         .route("/api/github/repositories", get(github::repositories))
+        .route_layer(middleware::from_fn_with_state(
+            panel.clone(),
+            activity::record,
+        ))
+        // After the one before, so that it comes first.
         .route_layer(middleware::from_fn_with_state(
             panel.clone(),
             require_session,

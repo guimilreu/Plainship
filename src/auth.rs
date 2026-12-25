@@ -1,5 +1,7 @@
 //! First-run setup, passwords, and sessions.
 
+mod two_factor;
+
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
@@ -16,15 +18,19 @@ use argon2::{
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
+use sqlx::{Sqlite, SqlitePool, Transaction};
 use tokio::{
     sync::{Notify, Semaphore, SemaphorePermit},
     time::timeout,
 };
 
+use self::two_factor::Second;
+pub use self::two_factor::{NewKey, Status};
 use crate::{
+    activity::{Activity, Entry, Who},
     db::now,
     error::{Error, Result},
+    secrets::Secrets,
 };
 
 pub const SESSION_SECONDS: i64 = 30 * 24 * 60 * 60;
@@ -34,14 +40,33 @@ const MIN_PASSWORD: usize = 12;
 const MAX_PASSWORD: usize = 256;
 pub const SETUP_FILE: &str = "setup-link";
 
+/// How far someone got with an email and a password.
+pub enum SignIn {
+    /// With the new session.
+    Done(String),
+    /// They are right, and a code has to come with them.
+    NeedsCode,
+}
+
+/// What `plainship reset-password` did.
+pub struct Reset {
+    pub email: String,
+    pub password: String,
+    pub had_two_factor: bool,
+}
+
 pub struct Auth {
     db: SqlitePool,
+    secrets: Secrets,
+    activity: Activity,
     /// Present only while the panel has no administrator. It lives in memory
     /// and changes on every start.
     setup_token: Mutex<Option<String>>,
     /// Where the setup link is, for whoever can read the files of the panel.
     setup_file: PathBuf,
     attempts: Attempts,
+    /// The two-factor key that someone is adding to an app right now.
+    pending: Mutex<Option<two_factor::Pending>>,
     /// Tells the open streams to look at their session again.
     ended: Notify,
     /// Each hash takes about 19 MB, so parallel attempts are limited to keep
@@ -50,16 +75,19 @@ pub struct Auth {
 }
 
 impl Auth {
-    pub async fn new(db: SqlitePool, data: &Path) -> Result<Self> {
+    pub async fn new(db: SqlitePool, data: &Path, secrets: Secrets) -> Result<Self> {
         let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
             .fetch_one(&db)
             .await?;
         let setup_token = if users == 0 { Some(token()?) } else { None };
         Ok(Self {
+            activity: Activity::new(db.clone()),
             db,
+            secrets,
             setup_token: Mutex::new(setup_token),
             setup_file: data.join(SETUP_FILE),
             attempts: Attempts::default(),
+            pending: Mutex::default(),
             ended: Notify::new(),
             hashing: Semaphore::new(2),
         })
@@ -131,10 +159,19 @@ impl Auth {
             eprintln!("error: could not remove the setup link: {err}");
         }
         self.attempts.succeeded(ip);
+        self.record(Who::Person, ip, "Created the account").await;
         self.open_session(inserted).await
     }
 
-    pub async fn sign_in(&self, ip: IpAddr, email: &str, password: &str) -> Result<String> {
+    /// Opens no session until everything is right. The password comes again with
+    /// the code, so there is nothing to remember about someone in between.
+    pub async fn sign_in(
+        &self,
+        ip: IpAddr,
+        email: &str,
+        password: &str,
+        code: Option<&str>,
+    ) -> Result<SignIn> {
         self.attempts.check(ip)?;
         let user: Option<(i64, String, String)> =
             sqlx::query_as("SELECT id, email, password_hash FROM users LIMIT 1")
@@ -151,10 +188,39 @@ impl Auth {
         let password_matches =
             password.len() <= MAX_PASSWORD && self.verify_password(password, password_hash).await?;
         if !password_matches || !known_email.eq_ignore_ascii_case(email.trim()) {
+            let text = "Tried to sign in with a wrong email or password";
+            self.record(Who::Visitor, ip, text).await;
             return Err(Error::Unauthorized("Wrong email or password."));
         }
+        let text = match self.use_code(id, code).await? {
+            Second::NotNeeded | Second::App => "Signed in",
+            Second::Recovery => "Signed in with a recovery code",
+            // It still counts as an attempt, or knowing the password would be
+            // enough to guess codes forever.
+            Second::Missing => return Ok(SignIn::NeedsCode),
+            Second::Wrong => {
+                let text = "Tried to sign in with the right password and a wrong code";
+                self.record(Who::Visitor, ip, text).await;
+                return Err(Error::Unauthorized(
+                    "That code is not right, or it was used before. Write the newest one.",
+                ));
+            }
+        };
         self.attempts.succeeded(ip);
-        self.open_session(id).await
+        let session = self.open_session(id).await?;
+        self.record(Who::Person, ip, text).await;
+        Ok(SignIn::Done(session))
+    }
+
+    async fn record(&self, who: Who, ip: IpAddr, text: &str) {
+        let entry = Entry {
+            who,
+            address: Some(ip),
+            app: None,
+            text,
+            worked: who != Who::Visitor,
+        };
+        self.activity.record(entry).await;
     }
 
     /// Waits until some session ends.
@@ -185,52 +251,38 @@ impl Auth {
         new: &str,
     ) -> Result<String> {
         valid_password(new)?;
-        self.attempts.check(ip)?;
-        let (id, password_hash): (i64, String) = sqlx::query_as(
-            "SELECT users.id, users.password_hash FROM sessions
-             JOIN users ON users.id = sessions.user_id WHERE sessions.token_hash = ?",
-        )
-        .bind(hash(session).as_slice())
-        .fetch_one(&self.db)
-        .await?;
-        if current.len() > MAX_PASSWORD || !self.verify_password(current, password_hash).await? {
-            return Err(Error::Invalid("The current password is not right.".into()));
-        }
-        self.attempts.succeeded(ip);
-        self.set_password(id, new).await?;
+        let id = self.check_password(ip, session, current).await?;
+        let password_hash = self.hash_password(new).await?;
+        let mut tx = self.db.begin().await?;
+        set_password(&mut tx, id, &password_hash).await?;
+        tx.commit().await?;
+        self.ended.notify_waiters();
         self.open_session(id).await
     }
 
-    /// For someone who can no longer sign in, but controls the server.
-    pub async fn reset_password(&self) -> Result<(String, String)> {
-        let user: Option<(i64, String)> = sqlx::query_as("SELECT id, email FROM users LIMIT 1")
-            .fetch_optional(&self.db)
-            .await?;
-        let Some((id, email)) = user else {
-            return Err(Error::Conflict(
-                "There is no account yet. Restart Plainship to get a setup link.".into(),
-            ));
-        };
-        let password = token()?[..24].to_owned();
-        self.set_password(id, &password).await?;
-        Ok((email, password))
+    /// Asks someone who is signed in for the password again. Returns who it is.
+    async fn check_password(&self, ip: IpAddr, session: &str, password: &str) -> Result<i64> {
+        self.attempts.check(ip)?;
+        let (id, password_hash) = self.user_of(session).await?;
+        if password.len() > MAX_PASSWORD || !self.verify_password(password, password_hash).await? {
+            return Err(Error::Invalid("The current password is not right.".into()));
+        }
+        self.attempts.succeeded(ip);
+        Ok(id)
     }
 
-    async fn set_password(&self, user_id: i64, new: &str) -> Result<()> {
-        let password_hash = self.hash_password(new).await?;
-        let mut tx = self.db.begin().await?;
-        sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
-            .bind(password_hash)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM sessions WHERE user_id = ?")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        self.ended.notify_waiters();
-        Ok(())
+    /// The assistant and MCP clients have no session, so they get no further.
+    async fn user_of(&self, session: &str) -> Result<(i64, String)> {
+        sqlx::query_as(
+            "SELECT users.id, users.password_hash FROM sessions
+             JOIN users ON users.id = sessions.user_id
+             WHERE sessions.token_hash = ? AND sessions.expires_at > ?",
+        )
+        .bind(hash(session).as_slice())
+        .bind(now())
+        .fetch_optional(&self.db)
+        .await?
+        .ok_or(Error::Unauthorized("Sign in to continue."))
     }
 
     pub async fn sign_out(&self, token: &str) -> Result<()> {
@@ -265,15 +317,7 @@ impl Auth {
 
     async fn hash_password(&self, password: &str) -> Result<String> {
         let _turn = self.hashing_turn().await?;
-        let password = password.to_owned();
-        tokio::task::spawn_blocking(move || {
-            Argon2::default()
-                .hash_password(password.as_bytes())
-                .map(|hash| hash.to_string())
-        })
-        .await
-        .map_err(internal)?
-        .map_err(internal)
+        hash_password(password).await
     }
 
     async fn verify_password(&self, password: &str, hash: String) -> Result<bool> {
@@ -288,6 +332,73 @@ impl Auth {
         .await
         .map_err(internal)?
     }
+}
+
+/// For someone who can no longer sign in, but controls the server. It needs
+/// nothing else to work, not even the key that opens the secrets.
+pub async fn reset_password(db: &SqlitePool) -> Result<Reset> {
+    let user: Option<(i64, String)> = sqlx::query_as("SELECT id, email FROM users LIMIT 1")
+        .fetch_optional(db)
+        .await?;
+    let Some((id, email)) = user else {
+        return Err(Error::Conflict(
+            "There is no account yet. Restart Plainship to get a setup link.".into(),
+        ));
+    };
+    let password = token()?[..24].to_owned();
+    let password_hash = hash_password(&password).await?;
+    let mut tx = db.begin().await?;
+    set_password(&mut tx, id, &password_hash).await?;
+    let had_two_factor = two_factor::forget(&mut tx, id).await?;
+    tx.commit().await?;
+    let text = if had_two_factor {
+        "Reset the password and turned off two-factor sign-in"
+    } else {
+        "Reset the password"
+    };
+    let entry = Entry {
+        who: Who::Person,
+        address: None,
+        app: None,
+        text,
+        worked: true,
+    };
+    Activity::new(db.clone()).record(entry).await;
+    Ok(Reset {
+        email,
+        password,
+        had_two_factor,
+    })
+}
+
+async fn hash_password(password: &str) -> Result<String> {
+    let password = password.to_owned();
+    tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(password.as_bytes())
+            .map(|hash| hash.to_string())
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)
+}
+
+/// Ends every session too.
+async fn set_password(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+    password_hash: &str,
+) -> Result<()> {
+    sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+        .bind(password_hash)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 fn valid_email(email: &str) -> Result<&str> {
@@ -394,13 +505,13 @@ mod tests {
     use super::*;
     use crate::db::test_pool;
 
-    const IP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    const EMAIL: &str = "ana@example.com";
-    const PASSWORD: &str = "a long enough password";
+    pub const IP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    pub const EMAIL: &str = "ana@example.com";
+    pub const PASSWORD: &str = "a long enough password";
     const NOWHERE: &str = "/there/is/no/such/directory";
 
-    async fn ready() -> (Auth, String) {
-        let auth = Auth::new(test_pool().await, Path::new(NOWHERE))
+    pub async fn ready() -> (Auth, String) {
+        let auth = Auth::new(test_pool().await, Path::new(NOWHERE), Secrets::test())
             .await
             .unwrap();
         let setup = auth.setup_token().unwrap();
@@ -408,14 +519,22 @@ mod tests {
         (auth, session)
     }
 
+    /// Signs in without two-factor.
+    async fn enter(auth: &Auth, ip: IpAddr, password: &str) -> Result<String> {
+        match auth.sign_in(ip, EMAIL, password, None).await? {
+            SignIn::Done(session) => Ok(session),
+            SignIn::NeedsCode => panic!("two-factor is off"),
+        }
+    }
+
     #[tokio::test]
     async fn guessing_at_once_is_guessing_too() {
-        let auth = Auth::new(test_pool().await, Path::new(NOWHERE))
+        let auth = Auth::new(test_pool().await, Path::new(NOWHERE), Secrets::test())
             .await
             .unwrap();
         let setup = auth.setup_token().unwrap();
         auth.set_up(IP, &setup, EMAIL, PASSWORD).await.unwrap();
-        let guesses = (0..20).map(|_| auth.sign_in(IP, EMAIL, "not the password"));
+        let guesses = (0..20).map(|_| enter(&auth, IP, "not the password"));
         let refused = futures_util::future::join_all(guesses).await;
         let checked = refused
             .iter()
@@ -431,12 +550,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_password_ends_the_other_sessions() {
-        let auth = Auth::new(test_pool().await, Path::new(NOWHERE))
+        let auth = Auth::new(test_pool().await, Path::new(NOWHERE), Secrets::test())
             .await
             .unwrap();
         let setup = auth.setup_token().unwrap();
         let other = auth.set_up(IP, &setup, EMAIL, PASSWORD).await.unwrap();
-        let mine = auth.sign_in(IP, EMAIL, PASSWORD).await.unwrap();
+        let mine = enter(&auth, IP, PASSWORD).await.unwrap();
         let new = "a completely new one";
         let wrong = auth.change_password(IP, &mine, "not the one", new).await;
         assert!(matches!(wrong, Err(Error::Invalid(_))));
@@ -448,20 +567,22 @@ mod tests {
         assert!(auth.session(&mine).await.unwrap().is_some());
         assert!(auth.session(&copied).await.unwrap().is_none());
         assert!(auth.session(&other).await.unwrap().is_none());
-        assert!(auth.sign_in(IP, EMAIL, PASSWORD).await.is_err());
-        auth.sign_in(IP, EMAIL, new).await.unwrap();
+        assert!(enter(&auth, IP, PASSWORD).await.is_err());
+        enter(&auth, IP, new).await.unwrap();
 
-        let (email, password) = auth.reset_password().await.unwrap();
-        assert_eq!(email, EMAIL);
+        let reset = reset_password(&auth.db).await.unwrap();
+        assert_eq!(reset.email, EMAIL);
         assert!(auth.session(&mine).await.unwrap().is_none());
-        auth.sign_in(IP, EMAIL, &password).await.unwrap();
+        enter(&auth, IP, &reset.password).await.unwrap();
     }
 
     #[tokio::test]
     async fn only_the_owner_reads_the_setup_link_until_it_is_used() {
         let dir = std::env::temp_dir().join(format!("plainship-setup-{}", token().unwrap()));
         fs::create_dir(&dir).unwrap();
-        let auth = Auth::new(test_pool().await, &dir).await.unwrap();
+        let auth = Auth::new(test_pool().await, &dir, Secrets::test())
+            .await
+            .unwrap();
         let addr = "127.0.0.1:4600".parse().unwrap();
         // Whatever an earlier run left there is replaced.
         fs::write(dir.join(SETUP_FILE), "old").unwrap();
@@ -480,7 +601,7 @@ mod tests {
 
     #[tokio::test]
     async fn setup_works_once() {
-        let auth = Auth::new(test_pool().await, Path::new(NOWHERE))
+        let auth = Auth::new(test_pool().await, Path::new(NOWHERE), Secrets::test())
             .await
             .unwrap();
         let setup = auth.setup_token().unwrap();
@@ -493,7 +614,7 @@ mod tests {
         let again = auth.set_up(IP, &setup, "eve@example.com", PASSWORD).await;
         assert!(matches!(again, Err(Error::Conflict(_))));
 
-        let restarted = Auth::new(auth.db.clone(), Path::new(NOWHERE))
+        let restarted = Auth::new(auth.db.clone(), Path::new(NOWHERE), Secrets::test())
             .await
             .unwrap();
         assert!(restarted.setup_token().is_none());
@@ -508,7 +629,7 @@ mod tests {
         auth.sign_out(&session).await.unwrap();
         assert!(auth.session(&session).await.unwrap().is_none());
 
-        let session = auth.sign_in(IP, EMAIL, PASSWORD).await.unwrap();
+        let session = enter(&auth, IP, PASSWORD).await.unwrap();
         sqlx::query("UPDATE sessions SET expires_at = ?")
             .bind(now() - 1)
             .execute(&auth.db)
@@ -521,14 +642,14 @@ mod tests {
     async fn guessing_is_slowed_down_per_address() {
         let (auth, _) = ready().await;
         for _ in 0..Attempts::ALLOWED {
-            let guess = auth.sign_in(IP, EMAIL, "not the password").await;
+            let guess = enter(&auth, IP, "not the password").await;
             assert!(matches!(guess, Err(Error::Unauthorized(_))));
         }
-        let correct = auth.sign_in(IP, EMAIL, PASSWORD).await;
+        let correct = enter(&auth, IP, PASSWORD).await;
         assert!(matches!(correct, Err(Error::TooManyAttempts)));
 
         let elsewhere = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-        assert!(auth.sign_in(elsewhere, EMAIL, PASSWORD).await.is_ok());
+        assert!(enter(&auth, elsewhere, PASSWORD).await.is_ok());
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 use axum::{
     Extension, Json,
     extract::{ConnectInfo, FromRequestParts, State},
-    http::{Extensions, HeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    http::{Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{BehindProxy, Panel, apps::Domain};
 use crate::{
-    auth::SESSION_SECONDS,
+    auth::{SESSION_SECONDS, SignIn},
     error::{Error, Result},
 };
 
@@ -31,6 +31,8 @@ pub struct Setup {
 pub struct Credentials {
     email: String,
     password: String,
+    /// From an authenticator app, or a recovery code.
+    code: Option<String>,
 }
 
 /// Tells the interface which screen to show first.
@@ -70,11 +72,19 @@ pub async fn sign_in(
     proxied: Option<Extension<BehindProxy>>,
     Json(credentials): Json<Credentials>,
 ) -> Result<Response> {
-    let session = panel
-        .auth
-        .sign_in(peer.ip(), &credentials.email, &credentials.password)
-        .await?;
-    with_cookie(&session, SESSION_SECONDS, proxied.is_some())
+    let Credentials {
+        email,
+        password,
+        code,
+    } = &credentials;
+    let auth = &panel.auth;
+    match auth
+        .sign_in(peer.ip(), email, password, code.as_deref())
+        .await?
+    {
+        SignIn::Done(session) => with_cookie(&session, SESSION_SECONDS, proxied.is_some()),
+        SignIn::NeedsCode => Ok(Json(json!({ "status": "needs_code" })).into_response()),
+    }
 }
 
 pub async fn sign_out(
@@ -136,6 +146,10 @@ pub async fn set_domain(
 }
 
 fn with_cookie(session: &str, max_age: i64, https: bool) -> Result<Response> {
+    Ok((StatusCode::NO_CONTENT, cookie(session, max_age, https)?).into_response())
+}
+
+pub fn cookie(session: &str, max_age: i64, https: bool) -> Result<[(HeaderName, HeaderValue); 1]> {
     let (name, secure) = if https {
         (COOKIE, "; Secure")
     } else {
@@ -144,7 +158,7 @@ fn with_cookie(session: &str, max_age: i64, https: bool) -> Result<Response> {
     let cookie =
         format!("{name}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}");
     let cookie = HeaderValue::from_str(&cookie).map_err(|err| Error::Internal(err.to_string()))?;
-    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
+    Ok([(header::SET_COOKIE, cookie)])
 }
 
 /// The session token sent by the browser.

@@ -15,7 +15,7 @@ interface Props {
 export function Layout({ onSignedOut, children }: Props) {
   const { connected, overview } = useLive()
   const [adding] = useRoute('/new')
-  const [settings] = useRoute('/settings')
+  const [settings] = useRoute('/settings/*?')
   const [location, navigate] = useLocation()
   const { error, run } = useAction()
   const signOut = async () => {

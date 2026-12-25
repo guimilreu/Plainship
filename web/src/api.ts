@@ -224,6 +224,31 @@ export interface LogLine {
   error: boolean
 }
 
+export type Who = 'person' | 'assistant' | 'mcp' | 'plainship' | 'visitor'
+
+export interface ActivityEntry {
+  id: number
+  at: number
+  who: Who
+  /** Null when it did not come through the network. */
+  address: string | null
+  app: string | null
+  text: string
+  worked: boolean
+  times: number
+}
+
+export interface TwoFactor {
+  enabled: boolean
+  /** How many are left. */
+  recovery_codes: number
+}
+
+export interface TwoFactorKey {
+  secret: string
+  account: string
+}
+
 export type Session =
   | { status: 'needs_setup' }
   | { status: 'signed_out' }
@@ -272,8 +297,18 @@ export const api = {
   session: () => request<Session>('GET', '/session'),
   setUp: (token: string, email: string, password: string) =>
     request<void>('POST', '/setup', { token, email, password }),
-  signIn: (email: string, password: string) =>
-    request<void>('POST', '/sign-in', { email, password }),
+  /** Answers when a code has to come too, and signs in otherwise. */
+  signIn: (email: string, password: string, code?: string) =>
+    request<{ status: 'needs_code' } | undefined>('POST', '/sign-in', { email, password, code }),
+  twoFactor: () => request<TwoFactor>('GET', '/two-factor'),
+  startTwoFactor: (password: string) => request<TwoFactorKey>('POST', '/two-factor', { password }),
+  confirmTwoFactor: (code: string) =>
+    request<{ recovery_codes: string[] }>('POST', '/two-factor/confirm', { code }),
+  renewRecoveryCodes: (password: string) =>
+    request<{ recovery_codes: string[] }>('POST', '/two-factor/codes', { password }),
+  turnOffTwoFactor: (password: string) => request<void>('POST', '/two-factor/off', { password }),
+  activity: (filter: { before?: number; who?: string; app?: string }) =>
+    request<ActivityEntry[]>('GET', `/activity?${params(filter)}`),
   changePassword: (current: string, password: string) =>
     request<void>('PUT', '/password', { current, new: password }),
   signOut: () => request<void>('POST', '/sign-out'),

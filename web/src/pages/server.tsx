@@ -1,5 +1,6 @@
 import { GithubLogoIcon } from '@phosphor-icons/react'
 import { type FormEvent, useCallback, useEffect, useState } from 'react'
+import { Link } from 'wouter'
 import {
   type Alerts as AlertSettings,
   type Destination,
@@ -12,6 +13,7 @@ import { toDomain } from '../domain'
 import { Confirm, ErrorText, Field, verbatim } from '../form'
 import { useAction, useTitle } from '../hooks'
 import { bytes } from '../usage'
+import { TwoFactor } from './two-factor'
 
 export function Server() {
   const [info, setInfo] = useState<PanelInfo | null>(null)
@@ -93,6 +95,14 @@ export function Server() {
       <Alerts />
       <Logs />
       <Password />
+      <TwoFactor />
+      <section className="card">
+        <h2>Activity</h2>
+        <p>What was done here in the last 90 days, by whom, and from where.</p>
+        <Link href="/settings/activity" className="pill">
+          See the activity
+        </Link>
+      </section>
       {info && <p className="fine">Plainship {info.version}</p>}
     </div>
   )

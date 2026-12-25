@@ -1,3 +1,4 @@
+mod activity;
 mod address;
 mod alerts;
 mod apps;
@@ -37,6 +38,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    activity::Activity,
     alerts::Alerts,
     apps::Apps,
     auth::Auth,
@@ -69,7 +71,8 @@ Commands for the service, which need root:
   install              Install this version as a service, or upgrade to it
   upgrade [<version>]  Download a version, the latest by default, and install it
   revert               Go back to the version before the last upgrade
-  reset-password       Give the administrator a new password
+  reset-password       Give the administrator a new password, and turn off
+                       two-factor sign-in
 
 Options for serve:
   --addr <host:port>   Where to listen (default: 127.0.0.1:4600)
@@ -147,12 +150,14 @@ async fn reset_password(data: &Path) -> io::Result<()> {
         let data = data.display();
         return Err(io::Error::other(format!("There is no panel in {data}.")));
     }
-    let auth = Auth::new(db::open(data).await?, data)
-        .await
-        .map_err(io::Error::other)?;
-    let (email, password) = auth.reset_password().await.map_err(io::Error::other)?;
+    let db = db::open(data).await?;
+    let reset = auth::reset_password(&db).await.map_err(io::Error::other)?;
+    let email = reset.email;
     println!("Sign in with {email} and this password, then change it in the settings:\n");
-    println!("  {password}");
+    println!("  {}", reset.password);
+    if reset.had_two_factor {
+        println!("\nTwo-factor sign-in is off now. You can turn it on again in the settings.");
+    }
     Ok(())
 }
 
@@ -180,14 +185,15 @@ async fn serve(options: Options) -> io::Result<()> {
     let apps = Apps::new(
         db.clone(),
         engine.clone(),
-        secrets,
+        secrets.clone(),
         proxy.clone(),
         github,
         Journals::open(options.data.join("deploys"))?,
     )
     .map_err(io::Error::other)?;
     let state = db.clone();
-    let auth = Auth::new(db, &options.data)
+    let activity = Activity::new(db.clone());
+    let auth = Auth::new(db, &options.data, secrets)
         .await
         .map_err(io::Error::other)?;
 
@@ -200,6 +206,10 @@ async fn serve(options: Options) -> io::Result<()> {
             "The link that creates your account is in {}",
             file.display()
         );
+    }
+
+    if let Err(err) = activity.note_version(env!("CARGO_PKG_VERSION")).await {
+        eprintln!("error: could not record the version: {err}");
     }
 
     let store = db::open_metrics(&options.data).await?;
@@ -239,6 +249,7 @@ async fn serve(options: Options) -> io::Result<()> {
         apps,
         monitor,
         logs,
+        activity,
         backups: backups.clone(),
         overview,
         closing: closing.clone(),

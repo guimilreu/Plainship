@@ -4,6 +4,7 @@ import { ApiError, api, type Session } from './api'
 import { LiveContext, useLiveSource } from './hooks'
 import { Layout } from './layout'
 import { Account } from './pages/account'
+import { ActivityPage } from './pages/activity'
 import { AppPage } from './pages/app-page'
 import { forgetDrafts } from './pages/app-settings'
 import { GitHub } from './pages/github'
@@ -74,6 +75,7 @@ function SignedIn({ onSignedOut }: { onSignedOut: () => void }) {
             <Route path="/new" component={NewApp} />
             <Route path="/github" component={GitHub} />
             <Route path="/settings" component={Server} />
+            <Route path="/settings/activity" component={ActivityPage} />
             <Route path="/apps/:name/:tab?">
               {({ name, tab }) => <AppPage key={name} name={name} tab={tab} />}
             </Route>

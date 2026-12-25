@@ -15,6 +15,7 @@ use super::{
     no_port, normalize_image, refuse_database,
 };
 use crate::{
+    activity::Activity,
     builder::{self, without_colors},
     db::now,
     docker::{Folder, Spec},
@@ -284,7 +285,14 @@ impl Apps {
             if !self.pushes.lock().unwrap().remove(&app.id) || !app.auto_deploy || app.stopped {
                 return;
             }
-            match self.deploy(&app, None).await {
+            let deployed = self.deploy(&app, None).await;
+            if !matches!(deployed, Err(Error::Conflict(_))) {
+                let text = format!("Deployed {name} after a push");
+                let activity = Activity::new(self.db.clone());
+                let worked = deployed.is_ok();
+                activity.record_own(Some(name), &text, worked).await;
+            }
+            match deployed {
                 // Whatever is happening looks for pushes when it ends.
                 Err(Error::Conflict(_)) => {
                     self.pushes.lock().unwrap().insert(app.id);

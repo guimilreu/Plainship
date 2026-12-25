@@ -30,6 +30,7 @@ import {
   useTitle,
 } from '../hooks'
 import { Panel } from '../panel'
+import { Activity } from './activity'
 import { Backups, Connect } from './app-data'
 import { Domains, Environment, Settings } from './app-settings'
 import { MARKS, STEPS, StateLabel, ago, headline, poseOf, running, versionOf } from '../status'
@@ -44,6 +45,7 @@ type Tab =
   | 'deploys'
   | 'domains'
   | 'environment'
+  | 'activity'
   | 'settings'
 /** What is known about the past. The others show how things are now. */
 const PAST_TABS: Tab[] = ['logs', 'history', 'deploys']
@@ -51,10 +53,10 @@ const PAST_TABS: Tab[] = ['logs', 'history', 'deploys']
 /** The first one is what people come for. */
 function tabsOf(app: AppStatus | undefined): Tab[] {
   if (app && app.kind !== 'app') {
-    return ['connect', 'logs', 'history', 'backups', 'deploys', 'settings']
+    return ['connect', 'logs', 'history', 'backups', 'deploys', 'activity', 'settings']
   }
   const backups: Tab[] = app?.folders.length ? ['backups'] : []
-  return ['logs', 'history', ...backups, 'deploys', 'domains', 'environment', 'settings']
+  return ['logs', 'history', ...backups, 'deploys', 'domains', 'environment', 'activity', 'settings']
 }
 
 export function AppPage({ name, tab }: { name: string; tab?: string }) {
@@ -125,6 +127,7 @@ export function AppPage({ name, tab }: { name: string; tab?: string }) {
             {current === 'logs' && <Logs app={app} />}
             {current === 'environment' && <Environment app={app} />}
             {current === 'history' && <History app={app} />}
+            {current === 'activity' && <Activity app={name} />}
             {current === 'backups' && <Backups app={app} />}
             {(current === 'connect' ||
               current === 'deploys' ||

@@ -78,7 +78,7 @@ export function TimeMachine({ children }: { children: ReactNode }) {
 
   // These screens change things, which only makes sense now.
   const [location] = useLocation()
-  const isPresentOnly = location === '/new' || location === '/settings'
+  const isPresentOnly = location === '/new' || location.startsWith('/settings')
   useEffect(() => {
     if (isPresentOnly) rewind(null)
   }, [isPresentOnly, rewind])

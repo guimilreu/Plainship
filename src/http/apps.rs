@@ -1,7 +1,7 @@
 use std::{collections::HashSet, convert::Infallible, sync::Arc, time::Duration};
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::StatusCode,
     response::sse::{Event, KeepAlive, Sse},
@@ -10,7 +10,7 @@ use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 
-use super::{Panel, account::Session, over};
+use super::{Panel, account::Session, activity::About, over};
 use crate::{
     apps::{Deploy, Settings, Source, Variable, data::Kind, refuse_database},
     docker::LogLine,
@@ -101,9 +101,9 @@ pub async fn live(
 pub async fn create(
     State(panel): State<Arc<Panel>>,
     Json(app): Json<NewApp>,
-) -> Result<StatusCode> {
+) -> Result<(StatusCode, Extension<About>)> {
     let (name, memory_mb) = (&app.name, app.memory_mb);
-    match app.from {
+    let app = match app.from {
         From::Database { database, version } => {
             let apps = &panel.apps;
             apps.create_database(name, database, &version, memory_mb)
@@ -112,7 +112,7 @@ pub async fn create(
         From::Image { image } => panel.apps.create(name, &image, memory_mb).await?,
         From::Source(source) => panel.apps.create_from(name, source, memory_mb).await?,
     };
-    Ok(StatusCode::CREATED)
+    Ok((StatusCode::CREATED, Extension(About(app.name))))
 }
 
 pub async fn show(

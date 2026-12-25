@@ -3,6 +3,7 @@
 
 mod data;
 mod github;
+mod security;
 mod telemetry;
 
 use std::{
